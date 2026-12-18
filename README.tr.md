@@ -77,7 +77,7 @@ ares-novacom --device tv --getkey
 Developer Mode uygulamasında görünen parolayı gir.
 
 ```bash
-ares-package app -o dist
+ares-package app service -o dist
 ```
 
 ```bash

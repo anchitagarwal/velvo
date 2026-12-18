@@ -13,6 +13,128 @@
     return [it.year, it.rating ? '★ ' + it.rating : ''].filter(function (x) { return x; }).join('  ·  ');
   }
 
+  function ratingLabels(value, compact) {
+    return ['IMDb ' + (value.imdb ? value.imdb + (compact ? '' : '/10') : '—'),
+      (compact ? 'RT ' : 'Rotten Tomatoes ') + (value.rt || '—')];
+  }
+
+  function cardRatings(card, item) {
+    if (item.type !== 'movie' || !A.movieRatings.enabled()) return;
+    card.setAttribute('data-movie-ratings', '');
+    card.movieForRatings = item;
+    card.appendChild(h('div', 'tile-ratings nt'));
+  }
+
+  var movieRatingTimer;
+  A.loadVisibleMovieRatings = function () {
+    clearTimeout(movieRatingTimer);
+    var entry = R.top();
+    if (!entry || !/^(home|movies|search|mylist|detail)$/.test(entry.name) || F.modal || !A.movieRatings.enabled()) return;
+    var screen = entry.el, nextRetry = 0;
+    function visible(card) {
+      if (!A.alive(entry) || entry.el !== screen || F.modal || !screen.contains(card) || !card.offsetParent) return false;
+      var bounds = card.getBoundingClientRect();
+      var viewport = A.parentWith(card, 'vs');
+      var clip = viewport ? viewport.getBoundingClientRect() : {left:0, right:1920, top:0, bottom:1080};
+      return bounds.bottom > Math.max(0, clip.top) && bounds.top < Math.min(1080, clip.bottom) &&
+        bounds.right > Math.max(entry.rail ? 150 : 0, clip.left) && bounds.left < Math.min(1920, clip.right);
+    }
+    A.$$('[data-movie-ratings]', screen).forEach(function (card) {
+      if (!visible(card) || card.movieRatingsLoading || card.movieRatingsRetries > 1) return;
+      if (card.movieRatingsRetryAt > Date.now()) {
+        if (!nextRetry || card.movieRatingsRetryAt < nextRetry) nextRetry = card.movieRatingsRetryAt;
+        return;
+      }
+      card.movieRatingsLoading = true;
+      var started = A.movieRatings.loadHome(card.movieForRatings, function (value, retryAt, deferred) {
+        card.movieRatingsLoading = false;
+        if (A.alive(entry) && entry.el === screen && screen.contains(card)) {
+          if (retryAt) {
+            card.movieRatingsRetryAt = retryAt;
+            card.movieRatingsRetries = (card.movieRatingsRetries || 0) + 1;
+          } else if (!deferred) {
+            card.removeAttribute('data-movie-ratings');
+            var line = A.$('.tile-ratings', card);
+            line.textContent = value ? ratingLabels(value, true).join(' · ') : 'Ratings unavailable';
+            line.setAttribute('aria-label', value ? ratingLabels(value, false).join(' · ') : line.textContent);
+            if (value && card.classList.contains('pc')) A.$('.pm', card).textContent = card.movieForRatings.year || '';
+          }
+        }
+        // Even a request from an old screen frees a slot for visible cards.
+        A.lazy();
+      }, function () { return visible(card); });
+      if (!started) card.movieRatingsLoading = false;
+    });
+    if (nextRetry) movieRatingTimer = setTimeout(function () {
+      if (A.alive(entry) && entry.el === screen) A.lazy();
+    }, Math.max(0, nextRetry - Date.now()));
+  };
+
+  // One browsing probe at a time. Switching screens cancels the transfer.
+  var previewTimer, stopPreview, previewToken = 0;
+  A.cancelTrackPreview = function () {
+    previewToken++;
+    clearTimeout(previewTimer);
+    // Let the incoming player subscribe to the same scan during this render.
+    if (stopPreview) setTimeout(stopPreview, 0);
+    stopPreview = null;
+  };
+
+  function previewTracks(url, ext, render) {
+    A.cancelTrackPreview();
+    var token = previewToken;
+    stopPreview = A.probe(url, ext, function (result) {
+      if (token === previewToken) render(result);
+    });
+  }
+
+  function preparePlayback(url, ext, seconds, render) {
+    if (!A.warmVod || !/^(mp4|mkv)$/i.test(ext) || !window.webOS || !window.webOS.service) {
+      if (render) previewTracks(url, ext, render);
+      return;
+    }
+    A.cancelTrackPreview();
+    var token = previewToken;
+    stopPreview = A.warmVod(url, seconds > 30 ? seconds : 0, function (tracks) {
+      if (token !== previewToken || !render) return;
+      if (tracks) render(tracks);
+      else previewTracks(url, ext, render);
+    });
+  }
+
+  function trackCard(card, kind, item, prefix) {
+    var badge = h('span', 'track-availability hidden nt');
+    (A.$('.im', card) || card).appendChild(badge);
+    function show(result, label) {
+      if (!result || result.status !== 'tamam') return;
+      badge.textContent = (label ? label + ' · ' : '') + A.t(result.subs.length ? 'CC' : 'Altyazı yok');
+      badge.classList.remove('hidden');
+    }
+    function check(media, label) {
+      if (!card.offsetParent || F.cur !== card) return;
+      var url = A.streamUrl(kind === 'show' ? 'series' : kind, media.id, media.ext);
+      if (url) previewTracks(url, media.ext, function (result) { show(result, label); });
+    }
+    if (kind !== 'show') {
+      var url = A.streamUrl(kind, item.id, item.ext);
+      if (url) show(A.peekProbe(url), prefix);
+    }
+    card.onfocusx = function () {
+      clearTimeout(previewTimer);
+      if (!badge.classList.contains('hidden')) return;
+      previewTimer = setTimeout(function () {
+        if (F.cur !== card || !card.offsetParent) return;
+        if (kind !== 'show') { check(item, prefix); return; }
+        var current = R.top();
+        A.api({ action: 'get_series_info', series_id: item.id }, function (err, info) {
+          if (err || !A.alive(current) || F.cur !== card) return;
+          var ep = A.seriesQueue(info)[0];
+          if (ep) check(ep, 'S' + ep.season + 'E' + ep.num);
+        });
+      }, 550);
+    };
+  }
+
   function posterCard(it, key, small) {
     var plat = (it.badges || []).filter(function (b) { return /Netflix|Disney|Prime|Apple|HBO|IMAX/.test(b); })[0];
     var src = A.img(it.poster, small ? 'w185' : 'w185');
@@ -22,7 +144,29 @@
       (it.rank ? '<span class="rank">' + esc(it.rank) + '</span>' : '') +
       (plat ? '<span class="plat">' + esc(plat) + '</span>' : '') + '</div>' +
       '<div class="pt nt">' + esc(it.title) + '</div><div class="pm">' + esc(metaLine(it)) + '</div>');
+    if (it.type === 'movie' || it.type === 'series') trackCard(e, it.type === 'movie' ? 'movie' : 'show', it);
+    cardRatings(e, it);
     return A.fc(e, key, function () { A.openItem(it); });
+  }
+
+  function removeFromContinue(key) {
+    if (!A.progress.hideFromContinue(key)) {
+      A.toast('Could not update Continue Watching');
+      return false;
+    }
+    A.toast('Removed from Continue Watching');
+    return true;
+  }
+
+  function addRemoveButton(buttons, key) {
+    if (!A.progress.continueList().some(function (item) { return item.key === key; })) return;
+    var remove = btn('', 'Remove from Continue Watching', 'd-remove-cw', function () {
+      if (!removeFromContinue(key)) return;
+      buttons.removeChild(remove);
+      F.set(F.byKey('d-play'));
+    }, 'remove-cw nt');
+    buttons.classList.add('with-remove');
+    buttons.appendChild(remove);
   }
 
   function landscapeCard(c, key) {
@@ -35,9 +179,51 @@
       '<div class="im"' + (src ? ' data-bg="' + esc(src) + '"' : '') + '><span class="play">' + A.icon.play + '</span>' +
       (pct > 0 ? '<span class="bar"><i style="width:' + pct + '%"></i></span>' : '') + '</div>' +
       '<div class="pt nt">' + esc(c.title) + '</div><div class="pm">' + esc(sub) + '</div>');
+    cardRatings(e, c);
+    var remove = A.fc(h('span', 'cw-remove nt', '×  Remove'), key + '-remove', function () {
+      if (!removeFromContinue(c.key)) return;
+      var row = A.parentWith(e, 'row'), track = e.parentNode;
+      var pos = Array.prototype.indexOf.call(track.children, e);
+      var remaining = A.progress.continueList();
+      if (remaining.length) {
+        var next = rowEl('Kaldığın yerden devam et', remaining.map(function (item) {
+          return landscapeCard(item, 'cw-' + item.key);
+        }), 'lrow');
+        row.parentNode.replaceChild(next, row);
+        F.set(A.$$('.lc', next)[Math.min(pos, remaining.length - 1)]);
+      } else {
+        row.parentNode.removeChild(row);
+        var fallback = F.byKey('hero-play') || A.$('.rows .fc');
+        if (fallback) F.set(fallback); else F.first();
+      }
+      A.lazy();
+    });
+    remove.setAttribute('aria-label', 'Remove from Continue Watching');
+    A.$('.im', e).appendChild(remove);
+    e.onnav = function (direction) {
+      if (direction !== 'up') return false;
+      F.set(remove);
+      return true;
+    };
+    remove.onnav = function (direction) {
+      if (direction === 'up') return false;
+      F.set(e);
+      if (direction !== 'down') F.move(direction);
+      return true;
+    };
+    e.onfocusx = function () {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(function () {
+        if (F.cur !== e || !e.offsetParent) return;
+        var series = c.type === 'series';
+        var url = A.streamUrl(series ? 'series' : 'movie', series ? c.epId : c.id, c.ext);
+        if (url) preparePlayback(url, c.ext, c.t);
+      }, 650);
+    };
+    e.onblurx = A.cancelTrackPreview;
     return A.fc(e, key, function () {
       if (c.type === 'series') A.playSeries({ id: c.id, title: c.title, poster: c.poster, backdrop: c.backdrop }, c.epId);
-      else A.playMovie({ id: c.id, title: c.title, ext: c.ext, poster: c.poster, backdrop: c.backdrop }, true);
+      else A.playMovie(c, true);
     });
   }
 
@@ -65,7 +251,7 @@
   };
 
   A.playMovie = function (m, resume) {
-    R.go('player', { item: { kind: 'movie', id: m.id, ext: m.ext, title: m.title, sub: [m.year, A.fmtDuration(m.durSec)].filter(Boolean).join(' · '),
+    R.go('player', { item: { kind: 'movie', id: m.id, ext: m.ext, title: m.title, year: m.year, imdbId: m.imdbId, badges: m.badges, sub: [m.year, A.fmtDuration(m.durSec)].filter(Boolean).join(' · '),
       poster: m.poster, backdrop: m.backdrop, resume: resume } });
   };
 
@@ -143,12 +329,15 @@
   // ---------------------------------------------------------------- ekran klavyesi (arama ve profil adı)
 
   function buildKeyboard(keys, type) {
-    'abcçdefgğhıijklmnoöprsştuüvyz0123456789'.split('').forEach(function (ch) {
+    var letters = A.lang === 'tr' ? 'abcçdefgğhıijklmnoöprsştuüvyz' : 'abcdefghijklmnopqrstuvwxyz';
+    (letters + '0123456789').split('').forEach(function (ch) {
       keys.appendChild(A.fc(h('span', 'key', ch), 'k-' + ch, function () { type(ch); }));
     });
-    keys.appendChild(A.fc(h('span', 'key w3', 'Boşluk'), 'k-sp', function () { type(' '); }));
-    keys.appendChild(A.fc(h('span', 'key w2', 'Sil'), 'k-del', function () { type('del'); }));
-    keys.appendChild(A.fc(h('span', 'key w2', 'Temizle'), 'k-clr', function () { type('clr'); }));
+    var actions = h('div', 'key-actions');
+    actions.appendChild(A.fc(h('span', 'key w3', A.t('Boşluk')), 'k-sp', function () { type(' '); }));
+    actions.appendChild(A.fc(h('span', 'key w2', A.t('Sil')), 'k-del', function () { type('del'); }));
+    actions.appendChild(A.fc(h('span', 'key w2', A.t('Temizle')), 'k-clr', function () { type('clr'); }));
+    keys.appendChild(actions);
     A.$('.key', keys).setAttribute('data-autofocus', '1');
   }
 
@@ -212,7 +401,7 @@
       buildKeyboard(A.$('.keys', el), function (ch) {
         if (ch === 'del') st.name = st.name.slice(0, -1);
         else if (ch === 'clr') st.name = '';
-        else if (st.name.length < 14) st.name += (st.name ? ch : ch === 'i' ? 'İ' : ch === 'ı' ? 'I' : ch.toUpperCase());
+        else if (st.name.length < 14) st.name += st.name ? ch : A.lang === 'tr' && ch === 'i' ? 'İ' : ch.toUpperCase();
         draw();
       });
       A.PROFILE_COLORS.forEach(function (c, i) {
@@ -299,11 +488,11 @@
       el.innerHTML =
         '<div class="bgimg"></div><div class="scrim-l"></div><div class="scrim-b"></div>' +
         '<div class="vs" style="left:150px; top:0; width:1770px; height:1080px;" data-toppad="96"><div class="vtrack" style="padding-left:40px">' +
-        '<div class="hero-info" style="left:40px"></div><div class="hero-space" style="height:640px"></div><div class="rows"></div>' +
+        '<div class="hero-space"><div class="hero-info"></div></div><div class="rows"></div>' +
         '</div></div>';
       var rows = A.$('.rows', el), heroBox = A.$('.hero-info', el), bg = A.$('.bgimg', el);
       entry.waitFocus = true;
-      var hero = { items: [], i: 0 };
+      var hero = { items: [], i: 0, buttonKey: 'hero-play' };
 
       function showHero(i) {
         var it = hero.items[i];
@@ -311,15 +500,19 @@
         hero.i = i;
         var src = A.img(it.backdrop, 'w1280');
         bg.style.opacity = 0;
-        setTimeout(function () { bg.style.backgroundImage = src ? 'url("' + src + '")' : ''; bg.style.opacity = 1; }, 250);
+        clearTimeout(hero.bgTimer);
+        hero.bgTimer = setTimeout(function () {
+          if (!A.alive(entry)) return;
+          bg.style.backgroundImage = src ? 'url("' + src + '")' : '';
+          bg.style.opacity = 1;
+        }, 250);
         var fav = A.fav.has(it.type, it.id);
         heroBox.innerHTML =
           '<div class="badges"><span class="badge acc nt">' + esc(it.catName || '') + '</span><span class="badge">' + (it.type === 'series' ? 'Dizi' : 'Film') + '</span></div>' +
           '<h1 class="t-hero clamp2 nt" style="margin-top:20px">' + esc(it.title) + '</h1>' +
           '<div class="meta nt" style="margin:22px 0 18px">' + [it.year, it.genre, it.rating ? '★ ' + it.rating : ''].filter(Boolean).map(esc).join('<span class="sep"></span>') + '</div>' +
           '<p class="plot clamp2 nt" style="width:960px">' + esc(it.plot || '') + '</p>' +
-          '<div style="margin-top:32px" class="hbtns"></div>' +
-          '<div class="dots" style="margin-top:34px">' + hero.items.map(function (x, j) { return '<i' + (j === i ? ' class="on"' : '') + '></i>'; }).join('') + '</div>';
+          '<div class="hbtns"></div>';
         var btns = A.$('.hbtns', heroBox);
         var bPlay = A.fc(h('span', 'btn', A.icon.play + 'İzle'), 'hero-play', function () {
           var pr = A.progress.get('s' + it.id);
@@ -333,13 +526,45 @@
           bFav.classList.toggle('on', on);
           A.toast(on ? 'Listeme eklendi' : 'Listemden çıkarıldı');
         });
-        [bPlay, bInfo, bFav].forEach(function (b) { b.setAttribute('data-top', '1'); btns.appendChild(b); });
-        // kumanda sağ/sol uçlarda vitrini döndürür
-        bPlay.onnav = function (d) { return false; };
-        bFav.onnav = function (d) {
-          if (d === 'right' && hero.items.length > 1) { showHero((hero.i + 1) % hero.items.length); setTimeout(function () { F.set(F.byKey('hero-fav')); }, 0); return true; }
+        var dots = A.fc(h('div', 'dots'), 'hero-dots');
+        dots.setAttribute('data-top', '1');
+        dots.setAttribute('aria-label', 'Carousel pages ' + (i + 1) + ' / ' + hero.items.length);
+        hero.items.forEach(function (item, j) {
+          var dot = h('i', j === i ? 'on' : '');
+          dot.addEventListener('click', function (e) {
+            e.stopPropagation();
+            F.set(dots);
+            if (j !== hero.i) showHero(j);
+          });
+          dots.appendChild(dot);
+        });
+        var buttons = [bPlay, bInfo, bFav];
+        buttons.forEach(function (b, index) {
+          b.setAttribute('data-top', '1');
+          btns.appendChild(b);
+          b.onfocusx = function () { hero.buttonKey = b.getAttribute('data-key'); };
+          b.onnav = function (dir) {
+            if (dir === 'down') { F.set(dots); return true; }
+            if (dir === 'right') {
+              if (buttons[index + 1]) F.set(buttons[index + 1]);
+              return true;
+            }
+            if (dir === 'left' && index > 0) { F.set(buttons[index - 1]); return true; }
+            return false;
+          };
+        });
+        dots.onnav = function (dir) {
+          if (dir === 'left' || dir === 'right') {
+            if (hero.items.length > 1) {
+              var step = dir === 'left' ? -1 : 1;
+              showHero((hero.i + step + hero.items.length) % hero.items.length);
+            }
+            return true;
+          }
+          if (dir === 'up') { F.set(F.byKey(hero.buttonKey)); return true; }
           return false;
         };
+        heroBox.appendChild(dots);
         var focusedKey = F.cur && F.cur.getAttribute('data-key');
         if (focusedKey && focusedKey.indexOf('hero-') === 0) F.set(F.byKey(focusedKey), { noScroll: true });
       }
@@ -348,7 +573,7 @@
       var cw = A.progress.continueList();
       if (cw.length) rows.appendChild(rowEl('Kaldığın yerden devam et', cw.map(function (c, i) { return landscapeCard(c, 'cw-' + c.key); }), 'lrow'));
       var favs = A.fav.list();
-      if (favs.length) rows.appendChild(rowEl('Listem', favs.slice(0, 30).map(function (f) { return posterCard(f, 'fav-' + f.type + f.id); })));
+      if (favs.length) rows.appendChild(rowEl('Listem', favs.slice(0, 30).map(function (f) { return posterCard(f, 'fav-' + f.type + f.id, false); })));
 
       var focusGiven = false;
       function giveFocus() {
@@ -367,7 +592,7 @@
           (function loadNext() {
             if (next >= conf.length || !A.alive(entry)) {
               // vitrine uygun (arka plan görselli) içerik yoksa boşluğu kapat; rafları yukarı al
-              if (!hero.items.length) { A.$('.hero-space', el).style.height = '90px'; bg.style.backgroundImage = ''; }
+              if (!hero.items.length) { A.$('.hero-space', el).classList.add('empty-hero'); bg.style.backgroundImage = ''; }
               giveFocus();
               return;
             }
@@ -375,10 +600,11 @@
             A.loadList(rc.type, rc.cat.id, function (err2, list) {
               if (!A.alive(entry)) return;
               if (!err2 && list && list.length) {
-                if (!rc.keepOrder) list = list.slice().sort(function (a, b) { return b.added - a.added; });
+                if (rc.type === 'movie') list = A.movieRatings.orderHome(list);
+                else if (!rc.keepOrder) list = list.slice().sort(function (a, b) { return b.added - a.added; });
                 list = list.slice(0, 30);
                 list.forEach(function (it) { it.catName = rc.cat.name; });
-                holder.appendChild(rowEl(rc.cat.name, list.map(function (it) { return posterCard(it, rc.cat.id + '-' + it.id); }), null, true));
+                holder.appendChild(rowEl(rc.cat.name, list.map(function (it) { return posterCard(it, rc.type + '-' + rc.cat.id + '-' + it.id, false); }), null, true));
                 if (rc.type === 'series' && !hero.items.length) {
                   var pool = list.filter(function (s) { return s.backdrop; }).slice(0, 15);
                   for (var j = pool.length - 1; j > 0; j--) { var r = Math.floor(Math.random() * (j + 1)), tmp = pool[j]; pool[j] = pool[r]; pool[r] = tmp; }
@@ -403,6 +629,13 @@
         if (A.$('.vtrack', el)._off) return;      // aşağı kaydırılmışken değiştirme
         showHero((hero.i + 1) % hero.items.length);
       }, 10000);
+    },
+    onKey: function (k) {
+      if ((k === A.KEY.BACK || k === A.KEY.ESC) && F.cur && F.cur.classList.contains('cw-remove')) {
+        F.set(A.parentWith(F.cur, 'lc'));
+        return true;
+      }
+      return false;
     },
     leave: function () { clearInterval(A.screens.home.timer); }
   };
@@ -433,13 +666,19 @@
     });
   }
 
-  function addLangBadges(box, url, ext) {
-    if (String(ext).toLowerCase() !== 'mkv') return;
+  function addLangBadges(box, url, ext, seconds, episodeLabel) {
     box.innerHTML = '<span class="badge line">Ses ve altyazı okunuyor…</span>';
-    A.probe(url, ext, function (pr) {
-      if (!box.parentNode) return;
-      if (pr.status !== 'tamam') { box.innerHTML = ''; return; }
-      box.innerHTML = A.langBadges(pr).map(function (b) { return '<span class="badge' + (b.tr ? ' ok' : '') + '">' + esc(b.text) + '</span>'; }).join('');
+    preparePlayback(url, ext, seconds, function (pr) {
+      if (!box.offsetParent) return;
+      if (pr.status !== 'tamam') {
+        box.innerHTML = '<span class="badge line">Altyazı durumu doğrulanamadı</span>';
+        return;
+      }
+      var badges = A.langBadges(pr);
+      if (!pr.subs.length) badges.push({ text: 'Gömülü altyazı yok' });
+      else if (!badges.some(function (b) { return b.text.indexOf('altyazı') >= 0; })) badges.push({ text: 'Gömülü altyazı var' });
+      box.innerHTML = (episodeLabel ? '<span class="badge line">' + esc(episodeLabel) + '</span>' : '') +
+        badges.map(function (b) { return '<span class="badge' + (b.tr ? ' ok' : '') + '">' + esc(b.text) + '</span>'; }).join('');
     });
   }
 
@@ -490,7 +729,9 @@
       function renderMovie(d) {
         var i = d.info, md = d.movie_data || {};
         var c = A.clean(md.name || i.name || base.title);
-        var it = A.extend({}, base, { type: 'movie', id: p.id, title: c.title || base.title, year: c.year || String(i.releasedate || '').slice(0, 4),
+        var ratingItem = A.movieRatings.fromDetails(base, d);
+        var it = A.extend({}, base, { type: 'movie', id: p.id, title: c.title || base.title, year: ratingItem.year || base.year,
+          imdbId: ratingItem.imdbId,
           ext: md.container_extension || base.ext, poster: i.cover_big || i.movie_image || base.poster, backdrop: (i.backdrop_path || [])[0] || base.backdrop,
           durSec: +i.duration_secs || 0, rating: c.rating || (i.rating ? (+i.rating).toFixed(1) : base.rating), badges: c.badges.length ? c.badges : (base.badges || []) });
         if (it.backdrop) bg.style.backgroundImage = 'url("' + A.img(it.backdrop, 'w1280') + '")';
@@ -502,6 +743,28 @@
           (i.director ? '<div><b>Yönetmen</b><span class="nt">' + esc(i.director) + '</span></div>' : '') + '</div>';
         body.innerHTML = head(it.title, [it.year, A.fmtDuration(it.durSec || i.duration), i.genre ? { nt: i.genre } : '', it.rating ? '★ ' + it.rating : ''], badges, i.plot || i.description, extra) +
           '<div class="similar" style="position:absolute; left:110px; top:860px; width:1810px;"></div>';
+        var meta = A.$('.meta', body);
+        if (A.movieRatings.enabled()) {
+          var retries = 0;
+          function active() { return A.alive(entry) && entry.el === el && body.contains(meta); }
+          function loadRatings() {
+            if (!active()) return;
+            var started = A.movieRatings.loadHome(ratingItem, function (value, retryAt, deferred) {
+              A.lazy();
+              if (!active()) return;
+              if (retryAt || deferred) {
+                if (deferred || retries++ === 0) setTimeout(loadRatings, deferred ? 60 : Math.max(0, retryAt - Date.now()));
+                return;
+              }
+              var parts = [it.year, A.fmtDuration(it.durSec || i.duration), i.genre].concat(value ? ratingLabels(value, false) : [it.rating && '★ ' + it.rating, 'Ratings unavailable']);
+              meta.innerHTML = parts.filter(Boolean).map(function (part) {
+                return '<span class="nt">' + esc(part) + '</span>';
+              }).join('<span class="sep"></span>');
+            }, active, true);
+            if (!started) setTimeout(loadRatings, 300);
+          }
+          loadRatings();
+        }
         var pr = A.progress.get('m' + it.id);
         var btns = A.$('.dbtns', body);
         var resumable = pr && pr.t > 30 && pr.dur && pr.t < pr.dur * 0.95;
@@ -509,7 +772,8 @@
         if (resumable) btns.appendChild(btn(A.icon.replay, 'Baştan izle', 'd-restart', function () { A.progress.put('m' + it.id, null); A.playMovie(it, false); }));
         if (i.youtube_trailer) btns.appendChild(trailerBtn(i.youtube_trailer));
         btns.appendChild(favBtn(it));
-        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', it.id, it.ext), it.ext);
+        addRemoveButton(btns, 'm' + it.id);
+        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', it.id, it.ext), it.ext, resumable ? pr.t : 0);
         // benzer içerikler: aynı kategoriden
         var catId = md.category_id || base.cat;
         if (catId) {
@@ -552,8 +816,9 @@
         }
         if (info.youtube_trailer) btns.appendChild(trailerBtn(info.youtube_trailer));
         btns.appendChild(favBtn(s));
+        addRemoveButton(btns, 's' + s.id);
         var target = cont || first;
-        if (target) addLangBadges(A.$('.langbox', body), A.streamUrl('series', target.id, target.ext), target.ext);
+        if (target) addLangBadges(A.$('.langbox', body), A.streamUrl('series', target.id, target.ext), target.ext, cont && pr.t, 'S' + target.season + 'E' + target.num);
 
         // sezon sekmeleri + bölümler
         var area = A.$('.eparea', body);
@@ -581,6 +846,7 @@
               '<div class="pl clamp2 nt">' + esc(e.plot || '') + '</div></div>' +
               (pct >= 95 ? '<span class="done">' + A.icon.check + '</span>' : '') +
               (pct > 0 && pct < 95 ? '<span class="bar"><i style="width:' + pct + '%"></i></span>' : ''));
+            trackCard(card, 'series', e);
             A.fc(card, 'ep-' + e.id, function () { A.playSeries(s, e.id, false, d); });
             track.appendChild(card);
           });
@@ -741,22 +1007,69 @@
     rail: true,
     render: function (el, p, entry) {
       entry.state = entry.state || { q: '' };
-      el.innerHTML = '<div class="kbdpanel"><div class="sfield"></div><div class="keys"></div>' +
-        '<div class="dim" style="margin-top:30px; font-size:24px;">Film, dizi ve kanal adlarında arar.</div></div>' +
+      el.innerHTML = '<div class="kbdpanel"><div class="sfield">' +
+        '<div class="search-display"></div><input class="search-native hidden nt" type="text" maxlength="160" autocomplete="off">' +
+        '</div><div class="search-voice"></div><div class="keys"></div>' +
+        '<div class="dim" style="margin-top:22px; font-size:24px;">Film, dizi ve kanal adlarında arar.</div></div>' +
         '<div class="vs" style="left:840px; top:0; width:1080px; height:1080px;" data-toppad="40"><div class="vtrack" style="padding-left:20px"><div class="results" style="padding-top:64px"></div></div></div>';
-      var field = A.$('.sfield', el), keys = A.$('.keys', el), results = A.$('.results', el), timer = null;
+      var field = A.$('.search-display', el), input = A.$('.search-native', el);
+      var keys = A.$('.keys', el), results = A.$('.results', el), timer = null, composing = false;
+      var editing = false;
+      input.placeholder = A.t('Ara');
+      input.setAttribute('aria-label', A.t('Ara'));
 
       function drawField() {
         field.innerHTML = (entry.state.q ? '<span class="nt">' + esc(entry.state.q) + '</span>' : '<span class="ph">' + A.t('Ara') + '</span>') + '<span class="cur"></span>';
       }
-      function type(ch) {
-        if (ch === 'del') entry.state.q = entry.state.q.slice(0, -1);
-        else if (ch === 'clr') entry.state.q = '';
-        else entry.state.q += ch;
+      function updateQuery(query) {
+        query = query.slice(0, 160);
+        if (query === entry.state.q) return;
+        entry.state.q = query;
+        if (input.value !== query) input.value = query;
         drawField();
         clearTimeout(timer);
         timer = setTimeout(run, 250);
       }
+      function type(ch) {
+        if (editing) input.blur();
+        updateQuery(ch === 'del' ? entry.state.q.slice(0, -1) : ch === 'clr' ? '' : entry.state.q + ch);
+      }
+      function readInput() {
+        // webOS can commit dictation after reporting the keyboard closed.
+        if (!composing && A.alive(entry) && entry.el === el) updateQuery(input.value);
+      }
+      var voice = A.fc(h('button', 'search-voice-button', A.t('Sesle ara')), 'search-voice', function () {
+        if (!editing) {
+          input.value = entry.state.q;
+          editing = true;
+          input.classList.remove('hidden');
+          field.classList.add('hidden');
+        }
+        input.focus();
+        input.select();
+      });
+      voice.type = 'button';
+      var voiceBar = A.$('.search-voice', el);
+      voiceBar.appendChild(voice);
+      voiceBar.appendChild(h('span', 'search-voice-hint', A.t('TV klavyesi açılınca mikrofon düğmesini basılı tut.')));
+      input.addEventListener('input', readInput);
+      input.addEventListener('change', readInput);
+      input.addEventListener('compositionstart', function () { composing = true; });
+      input.addEventListener('compositionend', function () { composing = false; readInput(); });
+      input.addEventListener('blur', function () {
+        composing = false;
+        readInput();
+        editing = false;
+        input.classList.add('hidden');
+        field.classList.remove('hidden');
+      });
+      input.addEventListener('keydown', function (e) {
+        if (e.keyCode === A.KEY.ENTER && !composing) {
+          e.preventDefault(); e.stopPropagation(); input.blur();
+          clearTimeout(timer);
+          run();
+        }
+      });
       function run() {
         var q = A.norm(entry.state.q.trim());
         if (q.length < 2) { results.innerHTML = '<div class="empty">En az 2 harf yaz.</div>'; return; }
@@ -809,7 +1122,7 @@
     codes.concat([cur]).forEach(function (c) {
       if (!c || seen[c]) return;
       seen[c] = 1;
-      out.push([c, c === 'orig' ? 'Orijinal' : c === 'off' ? 'Kapalı' : A.langName(c)]);
+      out.push([c, c === 'en-hi' ? 'Önce İngilizce, sonra Hintçe' : c === 'orig' ? 'Orijinal' : c === 'off' ? 'Kapalı' : A.langName(c)]);
     });
     return out;
   }
@@ -877,7 +1190,8 @@
         '<div class="vs" style="left:640px; top:0; width:1240px; height:1080px;" data-toppad="150"><div class="vtrack" style="padding:60px 40px 80px 0">' +
         '<h2 class="t-l ttl" style="margin:0 0 30px 30px"></h2><div class="panel"></div></div></div>';
       var menu = A.$('.menu', el), panel = A.$('.panel', el), ttl = A.$('.ttl', el), vt = A.$('.vs .vtrack', el);
-      var tabs = [['profile', 'Profil'], ['lang', 'Dil ve altyazı'], ['subs', 'Altyazı görünümü'], ['home', 'Ana sayfa'], ['account', 'IPTV hesabı'], ['about', 'Hakkında']];
+      var tabs = [['profile', 'Profil'], ['lang', 'Dil ve altyazı'], ['subs', 'Altyazı görünümü'], ['home', 'Ana sayfa'],
+        ['ratings', 'Film puanları'], ['account', 'IPTV hesabı'], ['about', 'Hakkında']];
 
       function saveRows(rows) {
         A.prefs.homeRows = rows.map(function (r) { return { type: r.type, id: r.cat.id }; });
@@ -960,7 +1274,7 @@
             // metinler ekrana çizilirken çevrildiği için ekranı yeniden çiz
             setTimeout(function () { R.root('settings'); F.set(F.byKey('set-uilang')); }, 0);
           }, 'set-uilang', 1));
-          panel.appendChild(segRow('Tercih edilen ses', 'Film açılınca bu dil varsa otomatik seçilir', langOpts(A.prefs.audio, [A.homeLang, 'orig', 'en']),
+          panel.appendChild(segRow('Tercih edilen ses', 'Film açılınca bu dil varsa otomatik seçilir', langOpts(A.prefs.audio, [A.homeLang, 'orig', 'en', 'en-hi']),
             function () { return A.prefs.audio; }, function (v) { A.prefs.audio = v; A.savePrefs(); }, 'set-audio'));
           panel.appendChild(segRow('Tercih edilen altyazı', 'Önce dosyanın içinde aranır', langOpts(A.prefs.sub, [A.homeLang, 'en', 'off']),
             function () { return A.prefs.sub; }, function (v) { A.prefs.sub = v; A.savePrefs(); }, 'set-sub'));
@@ -997,6 +1311,33 @@
           pb.appendChild(btn('', 'Profil değiştir', 'set-pswitch', function () { R.root('profiles'); }));
           panel.appendChild(pb);
           panel.appendChild(h('div', 'empty', 'İzleme geçmişi, Listem, dil ve altyazı ayarları ile ana sayfa düzeni her profile özeldir.'));
+        } else if (tab === 'ratings') {
+          ttl.textContent = 'Film puanları';
+          panel.appendChild(h('p', 'empty', 'IMDb ve Rotten Tomatoes puanları için omdbapi.com adresinden bir API anahtarı al. Anahtar TV\'de saklanır ve film eşleştirmeleri için yalnızca OMDb\'ye gönderilir.'));
+          var form = h('div', 'ratings-form');
+          var field = h('input', 'sub-api-input');
+          field.type = 'password';
+          field.autocomplete = 'off';
+          field.setAttribute('aria-label', 'OMDb API key');
+          var status = h('p', 'dim');
+          function showStatus() {
+            status.textContent = A.t(A.movieRatings.enabled() ? 'OMDb anahtarı kayıtlı' : 'OMDb anahtarı eklenmedi');
+          }
+          showStatus();
+          form.appendChild(status);
+          form.appendChild(A.fc(field, 'ratings-key'));
+          form.appendChild(btn('', 'Kaydet', 'ratings-save', function () {
+            var value = field.value.trim();
+            if (!value || !A.movieRatings.saveKey(value)) { A.toast('Geçerli bir API anahtarı girin'); return; }
+            field.value = '';
+            showStatus();
+          }, 'acc'));
+          form.appendChild(btn('', 'Anahtarı kaldır', 'ratings-remove', function () {
+            A.movieRatings.saveKey('');
+            field.value = '';
+            showStatus();
+          }));
+          panel.appendChild(form);
         } else if (tab === 'account') {
           ttl.textContent = 'IPTV hesabı';
           var mask = new Array(Math.min(12, (A.creds.pass || '').length) + 1).join('•');

@@ -19,9 +19,19 @@ Velvo is free. It has no ads, no accounts and no tracking.
 - **Your own playlist**: Xtream Codes API (server, username, password) or an M3U/M3U8 playlist URL
 - **Subtitles and audio**:
   - Switch embedded subtitle and audio tracks while playing
-  - Language badges on the detail page (for MKV files they're detected before playback)
-  - Subtitle style: size, color and position
+  - Language badges on the detail page (for MKV and MP4 files they're detected before playback)
+  - Subtitle style: size, color and position. For supported MKV and MP4 text tracks, Velvo draws the subtitles with a dark shadow.
   - The app remembers your audio and subtitle choice for each series, so the next episode starts the same way
+- **Playback controls**
+  - Hold Left or Right on the play bar for increasingly large skips and a frame preview. Press OK to play from the new time or Back to cancel.
+- **Home**
+  - Press Down from Play, Details or the heart to focus the carousel dots. Left and Right change slides. Up returns to the last action and Down enters the first row.
+  - Movie categories show the newest release years first. Each year is sorted by cached IMDb score when available, otherwise by playlist rating. Continue Watching and My List keep their own order.
+  - Press Right from the sidebar to return to the tile you left.
+  - In Continue Watching, press Up on a tile to focus Remove, then OK. The same action is available from the title details. Removing a title keeps its resume position.
+  - Enter an optional OMDb API key under Movie Ratings to show available IMDb and Rotten Tomatoes scores on Home, Movies, Search, My List and movie details.
+  - If an exact lookup fails, Velvo checks for alternate titles with the same release year. It skips ambiguous results and conflicting sequel numbers.
+  - A dash means one score is missing. “Ratings unavailable” means Velvo could not verify a match with scores. A separate star rating comes from your playlist.
 - **Built for the TV**:
   - Cinematic home screen with dynamic rows
   - Movies, series with seasons and episodes, live TV, search, My List and "continue watching"
@@ -73,7 +83,7 @@ ares-novacom --device tv --getkey
 Enter the passphrase shown in the Developer Mode app.
 
 ```bash
-ares-package app -o dist
+ares-package app service -o dist
 ```
 
 ```bash
@@ -84,16 +94,19 @@ The Developer Mode session expires after about 50 hours. Use *Extend* in the Dev
 
 ## Compatibility
 
+- The local VOD relay requires a TV with Node.js 12 or later for webOS services. Velvo uses direct playback if the service is unavailable.
 - Tested on an LG 55SK7900 (2018 model) with a Chrome 38 web engine. Newer webOS TVs should also work.
 - **Audio switching** uses the standard HTML5 `audioTracks` API.
 - **Embedded subtitles** use the webOS media service (`luna://com.webos.media`), the same approach other open-source webOS players take.
+  - MP4 tracks are read from bounded byte ranges, including files with metadata at the end. The server must honor Range requests. The local relay shares startup bytes with the native decoder. The MP4 index limit is 16 MiB. Fragmented MP4 track discovery is unsupported.
   - This service isn't officially documented.
-  - If a TV doesn't support it, Velvo hides the option and says so instead of failing silently.
+  - For non-fragmented MP4 with compatible timed text (tx3g) sample tables, Velvo reads subtitle samples as needed and draws them over the native video. Small uses 28 pixels at the app’s 1080p resolution. If subtitle reads fail, Velvo falls back to the TV renderer. Indexed Matroska text tracks can also use the overlay. Other formats use native styling.
 
 ## Development
 
-- Everything runs from `app/`. It's plain HTML, CSS and JavaScript with no build step and no framework.
-- **The code must stay ES5.** Older webOS TVs run Chrome 38, so these won't work there:
+- The interface runs from `app/` using plain HTML, CSS and JavaScript. Package it together with the local Node.js service in `service/`.
+- Run the local regression suite with `node --test tests/*.test.cjs` on a recent desktop version of Node.js.
+- **Keep the browser code in ES5.** Older webOS TVs run Chrome 38, so these won't work there:
   - JavaScript: `let`/`const`, arrow functions, template strings, `Object.assign`, `Array.prototype.find`, `includes`, `startsWith`, `closest`
   - CSS: variables, grid, flex `gap`
 - For a quick check, open `app/index.html` in a desktop browser. It falls back gracefully when webOS services aren't there.
@@ -110,9 +123,12 @@ app/
   css/app.css       all styles
   js/core.js        helpers, Xtream + M3U adapter, storage, profiles, focus engine, router
   js/i18n.js        interface translations
-  js/player.js      track detection (MKV), language preferences, player screen
+  js/mp4.js         bounded MP4 track metadata reader
+  js/player.js      container detection, MKV track detection, language preferences, player screen
   js/screens.js     home, detail, browse, live TV, search, settings, login
   lib/webOSTV.js    LG webOSTV.js library (Apache-2.0)
+service/            local playback relay and MP4 and MKV resume support
+tests/              local regression tests
 logo/               logo sources (SVG) and exported PNGs
 docs/               GitHub Pages: privacy policy, demo playlist (demo.m3u) and its images
 store/              LG Content Store materials: listing text, screenshots, UX scenario, self-checklist
@@ -130,7 +146,7 @@ Pull requests are welcome.
 
 ## Roadmap
 
-- Online subtitles (e.g. OpenSubtitles) for files without embedded tracks
+- [Current playback and Home tasks](TODO.md)
 - EPG / TV guide for live channels
 - More interface languages
 - Samsung Tizen version
@@ -143,4 +159,13 @@ Third-party components and demo content credits are listed in [THIRD_PARTY_NOTIC
 
 ## Privacy
 
-Velvo collects no data. Your playlist details and preferences stay on your TV. Read the [privacy policy](PRIVACY.md) (also online at [ftanborn.github.io/velvo/privacy.html](https://ftanborn.github.io/velvo/privacy.html)).
+Your playlist details and preferences stay on your TV. See [the privacy policy for this build](PRIVACY.md) for information about provider requests and optional services.
+
+
+### Subtitle availability and online subtitles
+
+Pause briefly on a movie or episode card to check for embedded subtitles. A series poster checks its first listed episode and labels the result with the season and episode number. Details show the languages for the movie or the episode that will play. Velvo can prepare one selected title at a time and reuse the same connection when playback starts. Startup speed depends on the provider and file layout.
+
+If a movie or episode needs subtitles, open **Subtitles → Find subtitles online** during playback. Enter an [OpenSubtitles application API key](https://www.opensubtitles.com/consumers) once, then Velvo loads the highest-ranked result. A file fingerprint can identify an exact match for MP4 sources that support byte ranges. Otherwise Velvo prefers a matching edition when the title names one. Use **Choose another result** if the timing is off.
+
+Velvo sends title and language information to OpenSubtitles when you request a search, along with episode numbers or a file fingerprint when available. The API key is kept on the TV. The chosen subtitle is saved locally for the exact movie or episode and appears under **Downloaded subtitles**. OpenSubtitles applies its own download allowances.

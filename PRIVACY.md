@@ -2,7 +2,7 @@
 
 *Effective date: 3 October 2026* · [Türkçe](#velvo-gizlilik-politikası)
 
-**Short version: Velvo collects no data. Everything you enter stays on your TV.**
+**Velvo has no server or analytics. It stores your settings on your TV.**
 
 ## What is stored on your TV
 
@@ -14,16 +14,18 @@ The app keeps the following in its own local storage on the TV:
 - Profiles: name and color
 - Your preferences: interface language, preferred audio and subtitle language, subtitle style and home screen rows
 - Watch progress, My List, and the audio/subtitle choice you made for each series
-
-None of this is sent to the Velvo developers or anyone else.
+- An optional OMDb API key and cached movie ratings
+- An optional OpenSubtitles API key and downloaded subtitles
 
 ## Where the app connects
 
 Velvo has no server of its own. It only connects to:
 
-1. **The server or playlist you entered**, and the streams it lists. When you open an MKV file, Velvo downloads the first ~1.5 MB of it from that server to read the list of audio and subtitle tracks.
+1. **The server or playlist you entered**, and the streams it lists. Velvo checks track information while you browse. For supported MP4 and MKV files, opening details or focusing a Continue Watching tile can load the index and up to 4 MiB near the playback position. The local relay keeps one completed MP4 index in TV memory for up to five minutes.
 2. **Image addresses provided by your playlist**, such as posters and channel logos. These may be hosted by third parties, for example TMDB (`image.tmdb.org`).
 3. **The YouTube app.** If you press the trailer button, the TV's YouTube app opens with that video.
+4. **OMDb**, if you save an OMDb API key in Settings. To find movie ratings, Velvo sends that key and either the movie's IMDb ID or its title and release year to OMDb. If a lookup fails, Velvo can check your playlist provider's movie details and search OMDb again for a match.
+5. **OpenSubtitles**, when you request subtitles. The search can include a title, year, language, episode numbers, a file fingerprint and file size. The app uses your API key to search and download subtitles.
 
 These services are run by your provider or by third parties, and their own privacy policies apply.
 
@@ -40,6 +42,7 @@ Velvo uses webOS system services on the TV to select subtitle and audio tracks a
 ## Deleting your data
 
 - **Settings → IPTV account → Sign out** removes your playlist details.
+- **Settings → Movie Ratings → Remove key** removes the OMDb key and clears cached scores.
 - **Deleting a profile** removes that profile's preferences, progress, list and track choices.
 - **Uninstalling Velvo** removes everything it stored.
 
@@ -57,7 +60,7 @@ Changes to this policy are published in this repository with a new effective dat
 
 *Yürürlük tarihi: 3 Ekim 2026* · [English](#velvo-privacy-policy)
 
-**Kısaca: Velvo hiçbir veri toplamaz. Girdiğin her şey TV'nde kalır.**
+**Velvo'nun sunucusu veya analiz hizmeti yoktur. Ayarların TV'nde saklanır.**
 
 ## TV'nde saklananlar
 
@@ -69,16 +72,18 @@ Uygulama aşağıdakileri TV'deki kendi yerel depolamasında tutar:
 - Profiller: ad ve renk
 - Tercihlerin: arayüz dili, tercih edilen ses ve altyazı dili, altyazı görünümü ve ana sayfa satırları
 - İzleme ilerlemesi, Listem ve her dizi için yaptığın ses/altyazı seçimi
-
-Bunların hiçbiri Velvo geliştiricilerine ya da başka birine gönderilmez.
+- İsteğe bağlı OMDb API anahtarı ve önbelleğe alınan film puanları
+- İsteğe bağlı OpenSubtitles API anahtarı ve indirilen altyazılar
 
 ## Uygulamanın bağlandığı yerler
 
 Velvo'nun kendine ait bir sunucusu yoktur. Uygulama yalnızca şunlara bağlanır:
 
-1. **Girdiğin sunucu ya da liste** ve listedeki yayınlar. Bir MKV dosyasını açtığında Velvo, ses ve altyazı kanallarını okumak için dosyanın ilk ~1,5 MB'ını bu sunucudan indirir.
+1. **Girdiğin sunucu ya da liste** ve listedeki yayınlar. Velvo, gezinirken ses ve altyazı bilgilerini kontrol eder. Desteklenen MP4 ve MKV dosyalarında ayrıntıları açtığında veya Kaldığın Yerden Devam Et satırındaki bir içeriğe odaklandığında dizini ve oynatma noktasına yakın en fazla 4 MiB veriyi önceden yükleyebilir. Yerel hizmet tek bir tamamlanmış MP4 dizinini TV belleğinde en fazla beş dakika tutar.
 2. **Listenin verdiği görsel adresleri** (afişler, kanal logoları). Bunlar üçüncü taraf sunucularda olabilir, örneğin TMDB (`image.tmdb.org`).
 3. **YouTube uygulaması.** Fragman düğmesine basarsan TV'nin YouTube uygulaması o videoyla açılır.
+4. **OMDb**, Ayarlar'da bir OMDb API anahtarı kaydedersen kullanılır. Film puanlarını bulmak için anahtar ve filmin IMDb kimliği veya adı ve çıkış yılı OMDb'ye gönderilir. Eşleşme bulunamazsa Velvo, yayın sağlayıcından film ayrıntılarını alıp OMDb'de yeniden arama yapabilir.
+5. **OpenSubtitles**, altyazı istediğinde kullanılır. Aramalarda başlık, yıl, dil, bölüm numaraları, dosya parmak izi ve boyutu gönderilebilir. Arama ve indirme için API anahtarın kullanılır.
 
 Bu hizmetleri sağlayıcın ya da üçüncü taraflar işletir ve kendi gizlilik politikaları geçerlidir.
 

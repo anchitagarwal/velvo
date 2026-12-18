@@ -1,0 +1,121 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+function start() {
+  const App = {}, listeners = {}, requests = [];
+  const video = {currentTime: 2, readyState: 4, paused: true,
+    addEventListener(name, fn) { listeners[name] = fn; },
+    removeEventListener(name) { delete listeners[name]; }};
+  const layer = {textContent: ''};
+  let errors = 0, tick, now = 0;
+  const readState = {};
+  class XHR {
+    constructor() { requests.push(this); }
+    open() {}
+    setRequestHeader(_, range) { this.range = range; }
+    getResponseHeader() { return this.contentRange; }
+    abort() { this.aborted = true; }
+    send() {}
+    reply(start, text) {
+      const size = text.length + 2;
+      this.status = 206;
+      this.contentRange = `bytes ${start}-${start + size - 1}/1000`;
+      this.response = Uint8Array.from([0, text.length, ...Buffer.from(text)]).buffer;
+      this.onload();
+    }
+  }
+  vm.runInNewContext(fs.readFileSync('app/js/subtitle-overlay.js', 'utf8'), {
+    App, XMLHttpRequest: XHR, Date: {now: () => now}, setInterval(fn) { tick = fn; }, clearInterval() {}
+  });
+  const samples = [
+    {start: 1, end: 3, offset: 40, size: 5}, {start: 10, end: 12, offset: 80, size: 5}
+  ];
+  const mount = () => App.subtitleOverlay(video, layer, 'example', samples, 1000, () => errors++, null, readState);
+  const stop = mount();
+  return {video, layer, requests, listeners, stop, mount, advance(ms) { now += ms; }, tick: () => tick(), get errors() { return errors; }};
+}
+
+test('renders literal text only during its cue and clears on seek', () => {
+  const o = start();
+  o.tick();
+  assert.equal(o.requests[0].range, 'bytes=40-44');
+  o.requests[0].reply(40, '<b>');
+  assert.equal(o.layer.textContent, '<b>');
+  o.video.currentTime = 8;
+  o.listeners.seeking();
+  assert.equal(o.layer.textContent, '');
+  o.listeners.seeked();
+  assert.equal(o.requests.length, 1);
+  o.video.currentTime = 11;
+  o.tick();
+  o.requests[1].reply(80, 'new');
+  assert.equal(o.layer.textContent, 'new');
+  o.video.currentTime = 12;
+  o.tick();
+  assert.equal(o.layer.textContent, '');
+});
+
+test('ignores an old response after seeking and falls back on invalid ranges', () => {
+  const o = start();
+  o.tick();
+  o.video.currentTime = 11;
+  o.listeners.seeking();
+  assert.equal(o.requests[0].aborted, true);
+  o.listeners.seeked();
+  o.requests[0].reply(40, 'old');
+  assert.equal(o.layer.textContent, '');
+  o.requests[1].reply(81, 'bad');
+  assert.equal(o.errors, 1);
+  assert.equal(o.layer.textContent, '');
+  assert.equal(o.requests[1].aborted, true);
+});
+
+test('subtitle requests yield while native playback is waiting for data', () => {
+  const o = start();
+  o.video.readyState = 2;
+  o.tick();
+  assert.equal(o.requests.length, 0);
+  o.video.readyState = 4;
+  o.tick();
+  o.listeners.waiting();
+  assert.equal(o.requests[0].aborted, true);
+  o.video.readyState = 2;
+  o.tick();
+  assert.equal(o.requests.length, 1);
+  o.video.readyState = 4;
+  o.tick();
+  assert.equal(o.requests.length, 2);
+});
+
+test('reuses decoded text after reconnect without fetching the cue again', () => {
+  const o = start();
+  o.tick();
+  o.requests[0].reply(40, 'sub');
+  o.stop();
+  o.mount();
+  o.tick();
+  assert.equal(o.layer.textContent, 'sub');
+  assert.equal(o.requests.length, 1);
+});
+
+test('a provider 509 backs off across reconnect without abandoning the overlay', () => {
+  const o = start();
+  o.tick();
+  const request = o.requests[0];
+  request.readyState = 2;
+  request.status = 509;
+  request.onreadystatechange();
+  assert.equal(request.aborted, true);
+  assert.equal(o.errors, 0);
+  o.stop();
+  o.mount();
+  o.tick();
+  assert.equal(o.requests.length, 1);
+  o.advance(2000);
+  o.tick();
+  assert.equal(o.requests.length, 2);
+  o.requests[1].reply(40, 'sub');
+  assert.equal(o.layer.textContent, 'sub');
+});

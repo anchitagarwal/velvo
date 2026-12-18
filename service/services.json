@@ -1,0 +1,5 @@
+{
+  "id": "io.github.ftanborn.velvo.stream",
+  "description": "Velvo local VOD relay",
+  "services": [{"name": "io.github.ftanborn.velvo.stream"}]
+}

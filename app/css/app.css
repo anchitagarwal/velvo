@@ -82,6 +82,10 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .pc .im { width: 210px; height: 315px; border-radius: 12px; background: #23262d center no-repeat; background-size: cover; position: relative; overflow: hidden; transition: transform .18s; }
 .pc .pt { font-size: 24px; font-weight: 650; margin-top: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pc .pm { font-size: 21px; color: #9aa0aa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 28px; }
+.tile-ratings { font-size: 19px; line-height: 24px; height: 24px; color: #ffd36b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pc.sm .tile-ratings { font-size: 16px; line-height: 22px; height: 22px; }
+.ratings-form { margin: 20px 30px; max-width: 620px; }
+.ratings-form .sub-api-input { margin-bottom: 25px; }
 .pc .rank { position: absolute; left: 10px; top: 10px; background: rgba(0,0,0,.72); color: #ffd36b; font-weight: 800; font-size: 22px; padding: 3px 10px; border-radius: 8px; }
 .pc .plat { position: absolute; right: 10px; top: 10px; background: rgba(0,0,0,.72); color: #fff; font-weight: 700; font-size: 18px; padding: 3px 10px; border-radius: 8px; }
 .pc .ni { position: absolute; left: 0; top: 0; width: 100%; height: 100%; padding: 18px; display: -webkit-box; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 24px; font-weight: 700; color: #c9cdd4; background: linear-gradient(160deg, #2a2e37, #191b21); }
@@ -101,9 +105,19 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .row.lrow { height: 380px; }
 
 /* ---------- ana sayfa ---------- */
-.hero-info { position: absolute; left: 0; top: 110px; width: 1000px; }
-.dots i { display: inline-block; width: 14px; height: 14px; border-radius: 7px; background: rgba(255,255,255,.35); margin-right: 12px; transition: width .3s; }
-.dots i.on { width: 40px; background: #fff; }
+/* Keep the first row below even a full two-line title and plot. */
+.hero-space { min-height: 640px; padding: 56px 0 42px; box-sizing: border-box; }
+.hero-space.empty-hero { min-height: 90px; padding: 0; }
+.hero-info { width: 1000px; }
+.hero-info .t-hero { font-size: 84px; }
+.hero-info .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hero-info .hbtns { margin-top: 24px; }
+.hero-info .dots { display: inline-block; line-height: 0; font-size: 0; margin-top: 18px; padding: 6px 10px; border: 2px solid transparent; border-radius: 22px; white-space: nowrap; }
+.hero-info .dots.focus { border-color: #fff; background: rgba(255,255,255,.12); }
+.dots i { display: inline-block; position: relative; width: 40px; height: 26px; cursor: pointer; }
+.dots i:before { content: ''; position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin-left: -7px; margin-top: -7px; border-radius: 7px; background: rgba(255,255,255,.35); }
+.dots i.on:before { width: 30px; margin-left: -15px; background: #fff; }
+.dots.focus i.on:before { background: #ff8fb7; }
 
 /* ---------- detay ---------- */
 .seg { display: inline-block; background: rgba(255,255,255,.08); border-radius: 14px; padding: 6px; white-space: nowrap; }
@@ -149,10 +163,17 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .sfield .cur { display: inline-block; width: 4px; height: 46px; background: #e6005c; vertical-align: middle; margin-left: 4px; -webkit-animation: blink 1s step-end infinite; animation: blink 1s step-end infinite; }
 @-webkit-keyframes blink { 50% { opacity: 0; } }
 @keyframes blink { 50% { opacity: 0; } }
+.search-native { display:block; width:100%; height:100%; padding:0; border:0; outline:none; background:transparent; color:inherit; font:inherit; }
+.search-voice { display:flex; align-items:center; margin:18px 0 0; }
+.search-voice-button { border:1px solid #3b414c; border-radius:10px; background:#23262d; color:#fff; padding:10px 16px; font-family:inherit; font-size:23px; font-weight:600; white-space:nowrap; }
+.search-voice-button.focus { background:#fff; color:#0a0b0f; }
+.search-voice-hint { margin-left:14px; color:#a8aebb; font-size:18px; line-height:1.25; }
+.kbdpanel .search-voice + .keys { margin-top:18px; }
 .keys { margin-top: 28px; white-space: normal; }
 .key { display: inline-block; width: 78px; height: 74px; line-height: 74px; margin: 0 8px 8px 0; border-radius: 12px; background: #1d2027; text-align: center; font-size: 30px; font-weight: 600; color: #e3e6eb; vertical-align: top; }
 .key.w2 { width: 164px; font-size: 24px; }
 .key.w3 { width: 250px; font-size: 24px; }
+.key-actions .key:last-child { margin-right: 0; }
 .key.focus { background: #fff; color: #0a0b0f; }
 
 /* ---------- ayarlar ---------- */
@@ -178,6 +199,14 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 /* ---------- oynatıcı ---------- */
 #player { background: #000; }
 #video { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: #000; }
+/* Subtitle text sits above the native video and below the player controls. */
+.vsub-overlay {
+  position: absolute; left: 12%; right: 12%; bottom: 7%;
+  pointer-events: none; text-align: center; white-space: pre-line;
+  overflow-wrap: break-word;
+  font: 500 28px/1.24 Arial, sans-serif; color: #fff;
+  text-shadow: 0 1px 2px #000, 0 2px 4px rgba(0,0,0,.78);
+}
 .posd { position: absolute; left: 0; width: 1920px; transition: opacity .3s; }
 .posd.top { top: 0; height: 240px; padding: 50px 70px; background: linear-gradient(180deg, rgba(0,0,0,.8), rgba(0,0,0,0)); }
 .posd.bottom { bottom: 0; height: 360px; background: linear-gradient(0deg, rgba(0,0,0,.92) 35%, rgba(0,0,0,0)); }
@@ -216,6 +245,7 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .opt.focus .ck { color: #0a0b0f; }
 .opt.focus .sm { color: #555b66; }
 .pspin { position: absolute; left: 928px; top: 508px; }
+.pspin.reconnecting { width: 28px; height: 28px; left: auto; right: 42px; top: 42px; margin: 0; border-width: 3px; border-top-color: rgba(255,255,255,.65); }
 .ppause { position: absolute; left: 880px; top: 420px; width: 160px; height: 160px; border-radius: 80px; background: rgba(0,0,0,.55); text-align: center; line-height: 160px; }
 .ppause svg { width: 72px; height: 72px; margin-top: -6px; }
 .sheet-ov { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: rgba(0,0,0,.6); z-index: 30; }
@@ -243,3 +273,48 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .subprev .txt { position: absolute; left: 50%; bottom: 30px; transform: translateX(-50%); white-space: nowrap; padding: 4px 14px; border-radius: 6px; font-weight: 600; text-shadow: 0 2px 4px rgba(0,0,0,.9); }
 #rail .ri .rav, #rail .ri .rav .av { opacity: 1; }
 .ppop .pv { position: relative; overflow: hidden; }
+
+.pc .im, .ep .im { position: relative; }
+.track-availability { position:absolute; left:8px; bottom:8px; padding:4px 7px; border-radius:5px; background:rgba(10,10,12,.86); color:#fff; font-size:16px; line-height:1.2; white-space:nowrap; }
+
+.sub-api-input { display:block; width:100%; padding:12px; margin:8px 0; border:2px solid #777; border-radius:8px; background:#24252a; color:#fff; font-size:24px; }
+.sub-api-input.focus { border-color:#fff; }
+
+/* Native video doubles as the preview surface during a held seek. */
+#video.scrubbing { top: 558px; width: 320px; height: 180px; }
+#video.scrubbing ~ .ppause, #video.scrubbing ~ .pspin,
+#video.scrubbing ~ .vsub-overlay { visibility: hidden; }
+.scrub-panel {
+  position: absolute; top: 738px; width: 320px; height: 56px;
+  background: #202128; border-radius: 12px; color: #fff;
+  font-size: 26px; font-variant-numeric: tabular-nums;
+  text-align: center; line-height: 56px; pointer-events: none;
+  white-space: pre; z-index: 1;
+}
+#video.scrubbing ~ .scrub-panel {
+  border-radius: 0 0 12px 12px; outline: 2px solid #fff;
+}
+#video.scrubbing ~ .scrub-panel::before {
+  content: ''; position: absolute; left: -2px; top: -182px;
+  width: 320px; height: 180px; border: 2px solid white; box-sizing: content-box;
+}
+.frame-time {
+  position: absolute; right: 8px; bottom: 64px; padding: 0 6px;
+  background: rgba(0,0,0,.75); font-size: 19px; line-height: 28px;
+}
+.scrub-panel .seek-help {
+  position: absolute; bottom: 246px; left: 0; width: 100%;
+  font-size: 21px; line-height: 38px; background: rgba(0,0,0,.8); border-radius: 8px;
+}
+
+/* Continue Watching actions */
+.lc .cw-remove {
+  display: none; position: absolute; top: 14px; left: 14px;
+  padding: 0 16px; line-height: 48px; font-size: 22px; font-weight: 700;
+  color: #fff; border-radius: 12px; background: rgba(0,0,0,.78);
+}
+.lc.focus .cw-remove, .lc .cw-remove.focus { display: block; }
+.lc .cw-remove.focus { background: #fff; color: #15161b; }
+.dbtns.with-remove { width: 1590px; white-space: nowrap; }
+.dbtns.with-remove .btn:not(.round) { font-size: 26px; padding: 0 24px; }
+.dbtns .remove-cw.focus { background: #fff; color: #15161b; }

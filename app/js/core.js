@@ -51,7 +51,10 @@ var App = (function () {
     if (window.console) console.log('[sahne] ' + msg);
   };
   window.__sahneLogs = logs;
-  window.onerror = function (msg, src, line) { A.log('HATA: ' + msg + ' @' + String(src).split('/').pop() + ':' + line); };
+  window.onerror = function (msg, src, line) {
+    var file = /(?:^|\/)((?:core|screens|player|i18n|external-subtitles|mkv-subtitles|movie-ratings|mp4|scrub|startup-stats|subtitle-overlay|vod-relay|webOSTV)\.js)(?:[?#]|$)/.exec(String(src || ''));
+    A.log('HATA @' + (file ? file[1] : 'script') + ':' + (typeof line === 'number' && isFinite(line) ? line : 0));
+  };
 
   A.fmtTime = function (sec) {
     sec = Math.max(0, Math.floor(sec || 0));
@@ -226,11 +229,19 @@ var App = (function () {
       }
       A.store.set(A.pk('sahne_progress'), all);
     },
+    hideFromContinue: function (key) {
+      var all = this.all();
+      if (!all[key] || !/^[ms]/.test(key)) return false;
+      all[key].hidden = true;
+      A.store.set(A.pk('sahne_progress'), all);
+      var saved = this.get(key);
+      return !!(saved && saved.hidden);
+    },
     continueList: function () {
       var all = this.all(), out = [];
       Object.keys(all).forEach(function (k) {
         var v = all[k];
-        if (k.charAt(0) === 'm' && v.dur && v.t / v.dur < 0.95 && v.t > 30) out.push(A.extend({ key: k }, v));
+        if (k.charAt(0) === 'm' && !v.hidden && v.dur && v.t / v.dur < 0.95 && v.t > 30) out.push(A.extend({ key: k }, v));
         if (k.charAt(0) === 's' && !v.hidden) out.push(A.extend({ key: k }, v));
       });
       out.sort(function (a, b) { return b.updated - a.updated; });
@@ -465,7 +476,21 @@ var App = (function () {
   A.toItem = {
     movie: function (m) {
       var c = A.clean(m.name);
-      return { type: 'movie', id: m.stream_id, title: c.title, year: c.year, rating: c.rating || (m.rating && +m.rating ? (+m.rating).toFixed(1) : ''),
+      var year = [c.year, m.year, m.release_date, m.releasedate, m.releaseDate].map(function (value) {
+        var match = /^(?:18|19|20|21)\d\d(?=$|[-/])/.exec(String(value || '').trim());
+        return match ? match[0] : '';
+      }).filter(Boolean)[0] || '';
+      var titleRating = +c.rating, providerRating = +m.rating;
+      var rating = '', playlistRating = 0;
+      if (titleRating > 0 && titleRating <= 10) {
+        rating = c.rating;
+        playlistRating = titleRating;
+      } else if (providerRating > 0 && providerRating <= 10) {
+        rating = providerRating.toFixed(1);
+        playlistRating = providerRating;
+      }
+      return { type: 'movie', id: m.stream_id, title: c.title, year: year,
+        imdbId: m.imdb_id || m.imdb, rating: rating, playlistRating: playlistRating,
         badges: c.badges, rank: c.rank, poster: m.stream_icon, ext: m.container_extension, added: +m.added || 0, cat: m.category_id };
     },
     series: function (s) {
@@ -496,8 +521,10 @@ var App = (function () {
   // kütüphane yoksa (geliştirme ortamı) doğrudan PalmServiceBridge kullanılır.
   A.luna = function (uri, params, cb) {
     var method = uri.split('/').pop(), service = uri.slice(0, uri.length - method.length - 1);
+    var knownMethods = ['launch', 'setSubtitleEnable', 'selectTrack', 'setSubtitleFontSize', 'setSubtitleColor', 'setSubtitlePosition'];
+    var logMethod = knownMethods.indexOf(method) >= 0 ? method : 'service';
     function result(r) {
-      A.log('luna ' + method + ' -> ' + (r && r.returnValue ? 'tamam' : 'hata: ' + (r && r.errorText)));
+      A.log('luna ' + logMethod + ' -> ' + (r && r.returnValue ? 'tamam' : 'hata'));
       if (cb) cb(r && r.returnValue ? null : ((r && r.errorText) || 'hata'), r || {});
     }
     if (window.webOS && webOS.service && webOS.service.request) {
@@ -512,7 +539,7 @@ var App = (function () {
       if (i >= 0) bridges.splice(i, 1);
       var r;
       try { r = JSON.parse(msg); } catch (e) { r = { returnValue: false, errorText: 'yanıt okunamadı' }; }
-      A.log('luna ' + uri.split('/').pop() + ' -> ' + (r.returnValue ? 'tamam' : 'hata: ' + r.errorText));
+      A.log('luna ' + logMethod + ' -> ' + (r.returnValue ? 'tamam' : 'hata'));
       if (cb) cb(r.returnValue ? null : (r.errorText || 'hata'), r);
     };
     b.call(uri, JSON.stringify(params));
@@ -531,6 +558,7 @@ var App = (function () {
           e.removeAttribute('data-bg');
         }
       });
+      if (A.loadVisibleMovieRatings) A.loadVisibleMovieRatings();
     }, 60);
   };
 
@@ -555,6 +583,9 @@ var App = (function () {
     if (!el) return;
     opts = opts || {};
     if (F.cur && F.cur !== el) {
+      if (A.parentWith(el, 'rail-zone') && !A.parentWith(F.cur, 'rail-zone')) {
+        F.beforeRail = F.cur;
+      }
       F.cur.classList.remove('focus');
       if (F.cur.onblurx) F.cur.onblurx();
     }
@@ -582,11 +613,53 @@ var App = (function () {
     var cur = F.cur;
     if (!cur || cur.offsetParent === null || !F.root().contains(cur) && !A.parentWith(cur, 'rail-zone')) { F.first(); return; }
     if (cur.onnav && cur.onnav(dir) === true) return;
+    // The expanded sidebar overlaps the first column. Its animated width
+    // should have no bearing on which tile receives focus on return.
+    if (A.parentWith(cur, 'rail-zone')) {
+      if (dir === 'right') {
+        var previous = F.beforeRail;
+        if (previous && (!F.root().contains(previous) || !previous.offsetParent)) {
+          previous = F.byKey(previous.getAttribute('data-key'));
+        }
+        if (previous) F.set(previous); else F.first();
+      } else if (dir === 'up' || dir === 'down') {
+        var sibling = dir === 'up' ? cur.previousElementSibling : cur.nextElementSibling;
+        if (sibling && sibling.classList.contains('fc') && sibling.offsetParent) F.set(sibling);
+      }
+      return;
+    }
+    var top = A.router.top();
+    if (top && top.name === 'home' && !F.modal) {
+      // Follow the actual row order even when scrolling, when the hero
+      // changes height, or when a category is still loading.
+      if (dir === 'up' || dir === 'down') {
+        var homeRows = A.$$('.rows .row', top.el);
+        var currentRow = A.parentWith(cur, 'row');
+        var index = currentRow ? homeRows.indexOf(currentRow) : -1;
+        var targetRow = homeRows[index + (dir === 'down' ? 1 : -1)];
+        if (targetRow) {
+          var last = targetRow._last;
+          F.set(last && targetRow.contains(last) && last.offsetParent ? last : A.$('.track > .fc', targetRow));
+        } else if (index === 0 && dir === 'up') F.set(F.byKey('hero-dots') || F.byKey('hero-play'));
+        return;
+      }
+      if (cur.parentNode.classList.contains('track')) {
+        var adjacent = dir === 'left' ? cur.previousElementSibling : cur.nextElementSibling;
+        if (adjacent) F.set(adjacent);
+        else if (dir === 'left') F.set(F.byKey('rail-home'));
+        return;
+      }
+      if (dir === 'left' && cur.getAttribute('data-key') === 'hero-play') {
+        F.set(F.byKey('rail-home'));
+        return;
+      }
+    }
     var r = cur.getBoundingClientRect();
     var cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
     var best = null, bestScore = Infinity;
     F.all().forEach(function (e) {
       if (e === cur) return;
+      if (dir !== 'left' && A.parentWith(e, 'rail-zone')) return;
       var q = e.getBoundingClientRect();
       if (!q.width && !q.height) return;
       var ex = (q.left + q.right) / 2, ey = (q.top + q.bottom) / 2, primary, secondary;
@@ -617,14 +690,16 @@ var App = (function () {
   // Odaklanan öğeyi görünür yap: yatay (.hs > .track) ve dikey (.vs > .vtrack) kaydırma
   F.reveal = function (el) {
     var row = A.parentWith(el, 'mem');
-    if (row) row._last = el;
+    if (row) row._last = A.parentWith(el, 'lc') || el;
     var hs = A.parentWith(el, 'hs');
     if (hs) {
       var track = hs.firstElementChild, off = track._off || 0;
       var hr = hs.getBoundingClientRect(), er = el.getBoundingClientRect();
       var lpad = +(hs.getAttribute('data-lpad') || 0);
-      if (er.right > 1860) off -= er.right - 1860;
-      if (er.left < hr.left + lpad) off += hr.left + lpad - er.left;
+      // Measure from the track origin, even halfway through a transition.
+      var dx = hr.left - track.getBoundingClientRect().left + off;
+      if (er.right + dx > 1860) off -= er.right + dx - 1860;
+      else if (er.left + dx < hr.left + lpad) off += hr.left + lpad - er.left - dx;
       if (off > 0) off = 0;
       track._off = off;
       track.style.transform = 'translateX(' + off + 'px)';
@@ -638,8 +713,9 @@ var App = (function () {
       else {
         var tr = target.getBoundingClientRect();
         var topPad = +(vs.getAttribute('data-toppad') || 40), botPad = 40;
-        if (tr.top < vr.top + topPad) voff += vr.top + topPad - tr.top;
-        if (tr.bottom > vr.bottom - botPad) voff -= tr.bottom - (vr.bottom - botPad);
+        var dy = vr.top - vt.getBoundingClientRect().top + voff;
+        if (tr.top + dy < vr.top + topPad) voff += vr.top + topPad - tr.top - dy;
+        else if (tr.bottom + dy > vr.bottom - botPad) voff -= tr.bottom + dy - (vr.bottom - botPad);
         if (voff > 0) voff = 0;
       }
       vt._off = voff;
@@ -655,6 +731,7 @@ var App = (function () {
   R.top = function () { return R.stack[R.stack.length - 1]; };
 
   function mount(entry, restore) {
+    if (A.cancelTrackPreview) A.cancelTrackPreview();
     var host = A.$('#screens');
     host.innerHTML = '';
     var def = A.screens[entry.name];
@@ -665,6 +742,7 @@ var App = (function () {
     A.$$('#rail .ri').forEach(function (r) { r.classList.toggle('on', r.getAttribute('data-go') === (def.railKey || entry.name)); });
     if (F.cur) F.cur.classList.remove('focus');
     F.cur = null;
+    F.beforeRail = null;
     F.modal = null;
     entry.waitFocus = false;
     def.render(entry.el, entry.params || {}, entry, restore);

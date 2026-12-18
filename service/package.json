@@ -1,0 +1,7 @@
+{
+  "name": "io.github.ftanborn.velvo.stream",
+  "version": "1.0.0",
+  "description": "Velvo local VOD relay",
+  "main": "index.js",
+  "license": "GPL-3.0-or-later"
+}
