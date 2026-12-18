@@ -308,6 +308,9 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .ppause svg { width: 72px; height: 72px; margin-top: -6px; }
 .sheet-ov { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; background: rgba(0,0,0,.6); z-index: 30; }
 .sheet { position: absolute; left: 660px; top: 300px; width: 600px; background: rgba(20,21,26,.98); border: 2px solid rgba(255,255,255,.08); border-radius: 22px; padding: 14px 16px 18px; }
+.resume-copy-sheet { left: 540px; top: 280px; width: 840px; }
+.resume-copy-message { font-size: 28px; line-height: 1.35; color: #f0f2f5; margin: 14px 20px 20px; }
+.resume-copy-sheet .ph2 { font-size: 26px; color: #d9dce2; }
 .setrow .ctl.dim { color: #7d838e; }
 .setrow.focus .ctl.dim { color: #c9cdd4; }
 .opt.adj .sm { font-size: 25px; color: #e3e6eb; font-weight: 600; }

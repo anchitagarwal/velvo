@@ -24,24 +24,25 @@
     return null;
   }
 
-  function open(url, container, onReady, fastStart, warmSeconds) {
+  function open(url, container, onReady, fastStart, warmSeconds, onInvalidResume) {
     if (!window.webOS || !window.webOS.service || (container !== 'mkv' && container !== 'mp4')) {
       onReady(null);
       return;
     }
     var request, canceled = false, ready = false;
-    var deadline = setTimeout(fail, 6000);
+    var deadline = setTimeout(function () { fail(null, true); }, 6000);
     function close() {
       canceled = true;
       clearTimeout(deadline);
       if (request) request.cancel();
     }
-    function fail(result) {
+    function fail(result, timedOut) {
       if (canceled || ready) return;
       var reason = result && result.reason;
       A.log('VOD relay skipped' + (reason && /^(?:[A-Z_]{3,20}|upstream HTTP \d{3}|invalid range|no redirect|unavailable)$/.test(reason) ? ': ' + reason : ''));
       close();
-      onReady(null);
+      if (timedOut === true) onReady(null, false, undefined, undefined, undefined, 'timeout');
+      else onReady(null);
     }
     request = window.webOS.service.request('luna://io.github.ftanborn.velvo.stream', {
       method: 'open',
@@ -55,6 +56,12 @@
         }
         if (result.event === 'resumed') {
           A.log('VOD relay refreshed the media URL and continued');
+          return;
+        }
+        if (result.event === 'invalidResume') {
+          if (ready && onInvalidResume && typeof result.resumeAt === 'number' && isFinite(result.resumeAt)) {
+            onInvalidResume(result.resumeAt);
+          }
           return;
         }
         if (!/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{48}$/.test(result.url || '')) { fail(); return; }
@@ -71,9 +78,10 @@
   // One short-lived preparation can be transferred from browsing to playback.
   // Canceling the old screen must never close the player's subscription.
   var warm;
+  function resumeTarget(time) { return isFinite(time) && Number(time) > 30 ? Number(time) : 0; }
   A.warmVod = function (url, seconds, callback) {
     if (warm) warm.stop();
-    var job = warm = {}, timer, cancelScan, closeRelay, consumer, local, hit, kind, frontIndexed, diagnostics, handedOff;
+    var job = warm = {}, timer, cancelScan, closeRelay, consumer, invalidResume, local, hit, kind, frontIndexed, diagnostics, failure, handedOff;
     function close() {
       if (warm === job) warm = null;
       clearTimeout(timer);
@@ -86,18 +94,20 @@
       if (consumer) {
         if (handedOff) return;
         handedOff = true;
-        consumer(local, hit, kind, frontIndexed, diagnostics);
+        consumer(local, hit, kind, frontIndexed, diagnostics, failure);
       } else {
         if (!local) close();
         callback(tracks);
       }
     }
     job.url = url;
+    job.resumeAt = resumeTarget(seconds);
     job.stop = close;
-    job.claim = function (cb) {
+    job.claim = function (cb, invalid) {
       warm = null;
       clearTimeout(timer);
       consumer = cb;
+      invalidResume = invalid;
       // The native client can follow the metadata transfer already in flight.
       // A regular MP4 relay has no shared index buffer, so let the player
       // start its own metadata scan once playback has acquired the file.
@@ -109,13 +119,14 @@
       return close;
     };
     timer = setTimeout(close, 60000);
-    closeRelay = open(url, 'mp4', function (source, reused, container, front, metrics) {
+    closeRelay = open(url, 'mp4', function (source, reused, container, front, metrics, reason) {
       if (job.closed) return;
       local = source;
       hit = reused;
       kind = container;
       frontIndexed = front;
       diagnostics = metrics;
+      failure = reason;
       if (!source || consumer) { deliver(null); return; }
       cancelScan = A.readRelayTracks(source, kind, function (tracks) {
         if (job.closed) return;
@@ -125,13 +136,27 @@
           deliver(tracks);
         } else deliver(null);
       });
-    }, true, seconds);
+    }, true, seconds, function (time) {
+      if (!job.closed && invalidResume) invalidResume(time);
+    });
     return function () { if (warm === job) close(); };
   };
 
-  A.openVodRelay = function (url, container, onReady, fastStart, resumeAt) {
-    var record = currentStartup(), claimed = !!(warm && warm.url === url);
-    function ready(source, hit, kind, front, diagnostics) {
+  A.openVodRelay = function (url, container, onReady, fastStart, resumeAt, onInvalidResume) {
+    var record = currentStartup(), claimed = !!(warm && warm.url === url && warm.resumeAt === resumeTarget(resumeAt));
+    var close, canceled = false, retried = false;
+    function ready(source, hit, kind, front, diagnostics, failure) {
+      if (canceled) return;
+      // After a service wake-up timeout, give a saved MP4 resume one fresh
+      // subscription before falling back to the ordinary native stream.
+      if (!source && failure === 'timeout' && container === 'mp4' && resumeTarget(resumeAt) && !retried) {
+        retried = true;
+        claimed = false;
+        if (close) close();
+        A.log('VOD relay opening timed out; retrying');
+        close = open(url, container, ready, fastStart, resumeAt, onInvalidResume);
+        return;
+      }
       // The browsing warm-up has no playback record until claimed. Attach
       // the sanitized snapshot only to the current consumer's startup.
       if (record && currentStartup() === record && source && kind === 'mp4') {
@@ -141,11 +166,14 @@
         if (typeof front === 'boolean') metrics.frontIndexed = front ? 1 : 0;
         record.mp4Relay = metrics;
       }
-      if (arguments.length === 1) onReady(source);
+      if (!source) onReady(source);
       else onReady(source, hit, kind, front);
     }
-    if (claimed) return warm.claim(ready);
-    if (warm) warm.stop();
-    return open(url, container, ready, fastStart, resumeAt || undefined);
+    if (claimed) close = warm.claim(ready, onInvalidResume);
+    else {
+      if (warm) warm.stop();
+      close = open(url, container, ready, fastStart, resumeAt || undefined, onInvalidResume);
+    }
+    return function () { canceled = true; if (close) close(); };
   };
 }(App));

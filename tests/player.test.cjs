@@ -353,3 +353,189 @@ test('changing media cancels a pending relay fallback and ignores its stale read
  assert.deepEqual(starts,['stream-2','stream-3']);
  assert.equal(P.readTracks,null);
 });
+
+function resumeSetup() {
+ const writes=[],calls=[],toasts=[],relays=[],events={},callbacks=new Map(),choices={},store={};
+ let saved={t:120,dur:600};
+ let clock=0;
+ const App={screens:{},log(){},toast(message){toasts.push(message);},esc(x){return x;},
+  streamUrl(kind,id){return 'stream-'+id;},prefs:{},progress:{get(){return saved;},put(key,value){writes.push([key,value.t]);saved={...saved,...value};}},
+  store:{get(key,fallback){return store[key]??fallback;},set(key,value){store[key]=value;}},
+  h(tag,cls,html){const node={tag,cls,html,children:[],appendChild(child){child.parentNode=this;this.children.push(child);return child;},removeChild(child){this.children.splice(this.children.indexOf(child),1);child.parentNode=null;}};return node;},
+  fc(node,key,fn){choices[key]=fn;return node;},focus:{cur:null,set(){},modal:null},
+  openVodRelay(url,container,ready,fastStart,resumeAt,invalid){
+   relays.push({url,ready,resumeAt,invalid});return ()=>calls.push(['cancelRelay']);
+  }};
+ const code=fs.readFileSync('app/js/player.js','utf8').replace('}(App));',
+  'updateBar=labels=armHide=showControls=applyPrefs=function(){};App.__test={load:load,bindVideo:bindVideo,saveProgress:saveProgress,togglePlay:togglePlay,openPop:openPop,P:P};}(App));');
+ vm.runInNewContext(code,{App,window:{},document:{removeEventListener(){}},Uint8Array,
+  setTimeout(fn){callbacks.set(++clock,fn);return clock;},clearTimeout(id){callbacks.delete(id);},clearInterval(){}});
+ App.probe=(url,ext,cb,prepare)=>{prepare('mp4',()=>{});return ()=>calls.push(['cancelProbe']);};
+ const element=()=>{const classes=new Set(['hidden']);return {classList:{add(c){classes.add(c);},remove(c){classes.delete(c);},contains(c){return classes.has(c);}}};};
+ const P=App.__test.P;
+ const v={readyState:0,duration:600,currentTime:0,mediaId:'test',paused:false,src:null,
+  addEventListener(name,fn){events[name]=fn;},load(){calls.push(['load']);},play(){this.paused=false;calls.push(['play']);},
+  pause(){this.paused=true;calls.push(['pause']);},removeAttribute(){this.src=null;calls.push(['remove-src']);}};
+ Object.assign(P,{v,title:{},sub:{},spin:element(),pauseIcon:element(),bottom:element(),el:App.h('div','player')});
+ App.router={back(){calls.push(['back']);App.screens.player.leave();}};
+ App.__test.bindVideo(v);
+ const start=(id=1)=>{App.__test.load({kind:'movie',id,title:'Fixture',year:'2020',ext:'mp4',resume:true});};
+ return {App,P,v,calls,writes,toasts,relays,choices,store,get saved(){return saved;},start,save:App.__test.saveProgress,commit:App.__test.togglePlay,
+  fire(name){events[name]();},ready(){relays.at(-1).ready('local',false,'mp4',true);v.readyState=4;},run(){for(const [id,cb] of callbacks){callbacks.delete(id);cb();}}};
+}
+
+test('saved resume survives startup events and exit when the native clock never advances at the target',()=>{
+ const s=resumeSetup();s.start();s.ready();
+ s.save(false); // metadata not loaded, duration may still reflect the previous video
+ s.fire('loadedmetadata');assert.equal(s.v.currentTime,120);
+ s.fire('seeked');s.fire('playing');s.fire('timeupdate');s.save(false);
+ s.v.currentTime=0;s.fire('timeupdate');s.App.screens.player.leave();
+ assert.deepEqual(s.writes,[]);
+});
+
+test('resume starts saving progress once native timeupdates show genuine forward playback near the saved target',()=>{
+ const s=resumeSetup();s.start();s.ready();s.fire('loadedmetadata');
+ s.fire('seeked');s.fire('playing');s.fire('timeupdate');s.save(false);
+ assert.deepEqual(s.writes,[]);
+ s.v.currentTime=124;s.fire('timeupdate');s.save(false);
+ assert.deepEqual(s.writes,[['m1',124]]);
+});
+
+test('confirmed invalid resume stops native and relay playback, returns to browsing, and preserves saved progress',()=>{
+ const s=resumeSetup();s.start();s.ready();s.fire('loadedmetadata');
+ s.v.currentTime=0;s.save(false);
+ assert.equal(typeof s.relays[0].invalid,'function');
+ s.relays[0].invalid(120);
+ assert.equal(s.v.src,null);
+ assert.equal(s.calls.filter(([name])=>name==='back').length,1);
+ assert.equal(s.calls.filter(([name])=>name==='cancelRelay').length,1);
+ assert.ok(s.toasts.some(message=>/place is saved/i.test(message)));
+ assert.deepEqual(s.writes,[]);
+ // Native events can arrive even after the abandoned video has been torn down.
+ s.v.error={code:2};s.fire('error');s.fire('waiting');s.run();
+ assert.equal(s.calls.filter(([name])=>name==='play').length,1);
+ assert.equal(s.P.spin.classList.contains('hidden'),true);
+});
+
+test('invalid resume callbacks are ignored after playback advances, manual seek away, or switching media',()=>{
+ const s=resumeSetup();s.start();s.ready();s.fire('loadedmetadata');
+ s.relays[0].invalid?.(200); // unrelated warm target cannot interrupt playback
+ s.fire('timeupdate');s.v.currentTime=121;s.fire('timeupdate');s.relays[0].invalid?.(120);
+ assert.equal(s.calls.filter(([name])=>name==='back').length,0);
+ s.start(2);s.ready();s.fire('loadedmetadata');
+ let pending=true;
+ s.P.scrub={pending:()=>pending,destination:()=>180,finish(){pending=false;s.v.currentTime=180;},reset(){pending=false;}};
+ s.commit();s.relays[1].invalid?.(120);
+ assert.equal(s.calls.filter(([name])=>name==='back').length,0);
+ s.save(false);assert.deepEqual(s.writes,[]);
+ s.fire('timeupdate');s.v.currentTime=185;s.fire('timeupdate');s.save(false);
+ assert.deepEqual(s.writes,[['m2',185]]);
+ s.start(3);s.ready();s.fire('loadedmetadata');s.relays[1].invalid?.(120);
+ assert.equal(s.calls.filter(([name])=>name==='back').length,0);
+});
+
+test('canceling a scrub after a confirmed invalid resume returns without restarting the broken position',()=>{
+ const s=resumeSetup();s.start();s.ready();s.fire('loadedmetadata');
+ let pending=true;
+ s.P.scrub={pending:()=>pending,destination:()=>180,
+  cancel(){pending=false;s.v.play();},reset(){pending=false;}};
+ s.App.KEY={BACK:461,ESC:27};s.App.focus={cur:null};
+ s.relays[0].invalid(120);
+ assert.equal(s.calls.filter(([name])=>name==='back').length,0);
+ s.App.screens.player.onKey(461);
+ assert.equal(s.calls.filter(([name])=>name==='back').length,1);
+ assert.equal(s.calls.filter(([name])=>name==='play').length,1);
+ assert.deepEqual(s.writes,[]);
+});
+
+test('confirmation of missing resume bytes cancels a reconnect that was already scheduled',()=>{
+ const s=resumeSetup();s.start();s.ready();s.fire('loadedmetadata');
+ s.v.error={code:2};s.fire('error');s.relays[0].invalid(120);s.run();
+ assert.equal(s.calls.filter(([name])=>name==='back').length,1);
+ assert.equal(s.calls.filter(([name])=>name==='play').length,1);
+ assert.deepEqual(s.writes,[]);
+});
+
+test('matching alternate copies pause playback until explicitly selected and resume the original watch entry on the new stream',()=>{
+ const s=resumeSetup();let result;
+ s.App.findResumeCopies=(item,excluded,cb)=>{assert.equal(item.id,1);assert.deepEqual(Array.from(excluded),[1]);result=cb;};
+ s.start();s.ready();s.fire('loadedmetadata');s.relays[0].invalid(120);
+ assert.equal(s.v.src,null);assert.equal(s.relays.length,1);assert.equal(s.calls.filter(([name])=>name==='back').length,0);
+ assert.equal(s.calls.filter(([name])=>name==='cancelRelay').length,1);
+ result(null,[{id:2,ext:'mp4',title:'Fixture',year:'2020',badges:['1080p']}]);
+ assert.equal(s.relays.length,1);
+ s.choices['resume-copy-0']();
+ assert.equal(s.relays[1].url,'stream-2');assert.equal(s.relays[1].resumeAt,120);
+ s.ready();s.fire('loadedmetadata');assert.equal(s.v.currentTime,120);assert.equal(s.P.sourceItem.id,2);
+ s.save(false);assert.deepEqual(s.writes,[]);
+ s.fire('timeupdate');s.v.currentTime=124;s.fire('timeupdate');s.save(false);
+ assert.deepEqual(s.writes,[['m1',124]]);assert.equal(s.saved.source,undefined);
+ assert.equal(s.App.resumeMovieSource({id:1}).id,2);
+ s.start();assert.equal(s.relays[2].url,'stream-2');assert.equal(s.relays[2].resumeAt,124);
+ s.App.profileId='a-different-profile';assert.equal(s.App.resumeMovieSource({id:1}).id,1);
+});
+
+test('canceling alternate lookup ignores late catalog results and keeps the original resume position',()=>{
+ const s=resumeSetup();let result;
+ s.App.findResumeCopies=(item,excluded,cb)=>{result=cb;};
+ s.start();s.ready();s.fire('loadedmetadata');s.relays[0].invalid(120);
+ assert.equal(typeof s.choices['resume-copy-cancel'],'function');
+ s.choices['resume-copy-cancel']();
+ result(null,[{id:2,ext:'mp4',title:'Fixture',year:'2020'}]);
+ assert.equal(s.choices['resume-copy-0'],undefined);
+ assert.equal(s.relays.length,1);assert.deepEqual(s.writes,[]);
+});
+
+test('an invalid resume while the subtitle popup is open cancels pending work and ignores late media events',()=>{
+ const s=resumeSetup();let result,canceled=0;
+ s.App.findResumeCopies=(item,excluded,cb)=>{result=cb;};
+ s.start();s.ready();s.fire('loadedmetadata');
+ s.P.popOpen='online';s.P.pop={classList:{add(){}}};s.P.cancelOnlineSubtitle=()=>canceled++;
+ s.relays[0].invalid(120);
+ assert.equal(canceled,1);assert.equal(s.P.popOpen,null);assert.equal(s.v.src,null);
+ s.v.error={code:2};s.fire('error');s.fire('waiting');s.run();
+ assert.equal(s.calls.filter(([name])=>name==='play').length,1);
+ result(null,[]);
+ s.choices['resume-copy-cancel']();
+ assert.equal(s.calls.filter(([name])=>name==='back').length,1);assert.deepEqual(s.writes,[]);
+});
+
+test('opening track controls after an invalid resume during scrub preserves the resume-copy sheet',()=>{
+ const s=resumeSetup();
+ s.App.findResumeCopies=(_item,_excluded,cb)=>cb(null,[]);
+ s.start();s.ready();s.fire('loadedmetadata');
+ let pending=true;
+ s.P.scrub={pending:()=>pending,destination:()=>180,reset(){pending=false;},cancel(){pending=false;}};
+ const trackPopup=s.P.pop={innerHTML:'',style:{},classList:{add(){},remove(){}}};
+ s.P.popOpen=null;
+ const trackBox=s.App.h('div','vtrack');
+ s.P.bAudio={getBoundingClientRect:()=>({right:1000})};
+ s.App.t=x=>x;
+ s.App.$=selector=>selector==='.vtrack'?trackBox:selector==='.pv'?{style:{}}:null;
+ s.relays[0].invalid(120);
+ s.App.__test.openPop('audio');
+ assert.equal(s.P.suspended,true);
+ assert.equal(s.P.popOpen,null);
+ assert.notEqual(s.App.focus.modal,trackPopup);
+ assert.equal(trackPopup.innerHTML,'');
+ assert.equal(s.v.src,null);
+ assert.deepEqual(s.writes,[]);
+});
+
+test('a selected alternate whose real duration cannot preserve the saved position is excluded before seeking',()=>{
+ for(const duration of [100,125,900,Infinity]){
+   const s=resumeSetup(), lookups=[];
+   s.App.findResumeCopies=(_item,excluded,cb)=>{lookups.push(Array.from(excluded));cb(null,[{id:excluded.length===1?2:3,ext:'mp4',title:'Fixture',year:'2020'}]);};
+   s.start();s.ready();s.fire('loadedmetadata');s.relays[0].invalid(120);
+   s.choices['resume-copy-0']();
+   s.ready();s.v.duration=duration;s.v.currentTime=0;s.fire('loadedmetadata');
+   assert.equal(s.P.suspended,true);
+   assert.equal(s.v.currentTime,0);
+   assert.equal(s.v.src,null);
+   assert.deepEqual(lookups,[[1],[1,2]]);
+   assert.deepEqual(s.writes,[]);
+   s.choices['resume-copy-0']();s.ready();s.v.duration=600;s.fire('loadedmetadata');
+   assert.equal(s.v.currentTime,120);
+   assert.equal(s.P.sourceItem.id,3);
+ }
+});

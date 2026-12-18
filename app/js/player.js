@@ -396,7 +396,7 @@
     }
     if (!id) { done('mediaId yok'); return; }
     if (idx === EXTERNAL_SUBTITLE) {
-      var external = A.externalSubtitle.get(P.item);
+      var external = A.externalSubtitle.get(P.sourceItem || P.item);
       cues = cues || P.externalCues || (external && A.parseSubtitleFile(external.text));
       if (!cues || !cues.length) { done('Altyazılar okunamadı'); return; }
       A.luna('luna://com.webos.media/setSubtitleEnable', { mediaId: id, enable: false }, function (err) {
@@ -566,7 +566,7 @@
     }
     function applySavedSubtitle() {
       if (!A.externalSubtitle || P.item.kind === 'live') return;
-      var saved = A.externalSubtitle.get(P.item);
+      var saved = A.externalSubtitle.get(P.sourceItem || P.item);
       if (saved && langIs(saved.language, A.prefs.sub)) selectSub(EXTERNAL_SUBTITLE, function () { labels(); });
     }
     if (memSub === -2 && !msg.length) msg.push('altyazı kapalı');
@@ -574,9 +574,22 @@
   }
 
   // ---- ilerleme kaydı
+  // An accepted alternate is remembered for this account/profile session.
+  // The original catalog item remains the only watch-history record.
+  var sourceAccount, sourceProfile, movieSources = {};
+  function scopedMovieSources() {
+    if (sourceAccount !== A.creds || sourceProfile !== A.profileId) {
+      sourceAccount = A.creds;
+      sourceProfile = A.profileId;
+      movieSources = {};
+    }
+    return movieSources;
+  }
+  A.resumeMovieSource = function (item) { return scopedMovieSources()['m' + item.id] || item; };
+
   function saveProgress(final) {
     var it = P.item, v = P.v;
-    if (!it || it.kind === 'live' || P.recovery || !v.duration || !isFinite(v.duration)) return;
+    if (!it || it.kind === 'live' || P.recovery || P.resumeAttempt || !v.duration || !isFinite(v.duration)) return;
     if (P.scrub && P.scrub.pending() && !final) return;
     var t = P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime, dur = v.duration, finished = t / dur > 0.95;
     if (it.kind === 'movie') {
@@ -641,14 +654,44 @@
     if (P.scrub) P.scrub.release(e.keyCode);
   }
 
+  function abandonInvalidResume() {
+    P.spin.classList.add('hidden');
+    if (P.item.kind === 'movie' && A.findResumeCopies && P.el) {
+      offerResumeCopies();
+      return;
+    }
+    A.router.back();
+    A.toast('This copy has missing video here. Your place is saved.');
+  }
+
+  function finishScrub(cancel) {
+    var attempt = P.resumeAttempt;
+    if (attempt && !cancel && Math.abs(P.scrub.destination() - attempt.target) > 0.1) {
+      attempt.target = P.scrub.destination();
+      attempt.original = null;
+      attempt.invalid = false;
+    }
+    if (attempt) {
+      attempt.observed = null;
+      attempt.startedAt = Date.now();
+    }
+    if (attempt && attempt.invalid) {
+      P.scrub.reset();
+      abandonInvalidResume();
+      return;
+    }
+    if (cancel) P.scrub.cancel(); else P.scrub.finish();
+  }
+
   function seekBy(d, code) {
-    if (!P.scrub || P.recovery || P.item.kind === 'live') return;
+    if (!P.scrub || P.suspended || P.recovery || P.item.kind === 'live') return;
     if (!osdVisible()) showControls('p-seek');
     armHide();
     P.scrub.step(d < 0 ? -1 : 1, code);
   }
 
   function requestPlay() {
+    if (P.suspended) return;
     if (!P.v.error) {
       if (P.recovery) P.recovery.active = true;
       P.v.play();
@@ -672,7 +715,8 @@
   }
 
   function togglePlay() {
-    if (P.scrub && P.scrub.pending()) { P.scrub.finish(); return; }
+    if (P.suspended) return;
+    if (P.scrub && P.scrub.pending()) { finishScrub(false); return; }
     if (P.v.paused || P.v.error) requestPlay(); else requestPause();
     labels();
     armHide();
@@ -711,7 +755,7 @@
   }
 
   function onlineSubtitles(configure, choose) {
-    var provider = A.externalSubtitle, item = P.item, request = P.loadRequest;
+    var provider = A.externalSubtitle, item = P.sourceItem || P.item, request = P.loadRequest;
     var preferred = normLang(A.prefs.sub);
     var lang = /^[a-z]{2}$/.test(preferred) ? preferred : 'en';
     var generation = P.onlineGeneration = (P.onlineGeneration || 0) + 1;
@@ -792,7 +836,11 @@
   }
 
   function openPop(kind, renderOnline) {
-    if (P.scrub) P.scrub.cancel();
+    if (P.suspended) return;
+    if (P.scrub && P.scrub.pending()) {
+      finishScrub(true);
+      if (P.leaving || P.suspended) return;
+    }
     var p = P.pop, anchor = kind === 'audio' ? P.bAudio : P.bSub;
     // içerik uzunsa pencere içinde kaydırılır (odak motoru .vs içini kaydırır)
     p.innerHTML = '<div class="vs pv" data-toppad="20"><div class="vtrack"></div></div>';
@@ -815,7 +863,7 @@
       renderOnline(box);
     } else {
       var subs = P.probe ? P.probe.subs : [];
-      var downloaded = A.externalSubtitle.get(P.item);
+      var downloaded = A.externalSubtitle.get(P.sourceItem || P.item);
       opt(box, P.subSel === -1, 'Kapalı', '', function () { selectSub(-1, function (err) { if (err) return; rememberTracks(); closePop(); labels(); A.toast('Altyazı kapalı'); }); }, 'ps-1');
       subs.forEach(function (s, i) {
         opt(box, P.subSel === i, A.trackLabel(s), '', function () { selectSub(i, function (err) { if (err) return; rememberTracks(); closePop(); labels(); A.toast(A.langName(s.lang) + ' altyazı açıldı'); }); }, 'ps' + i);
@@ -907,12 +955,85 @@
     P.usingRelay = false;
   }
 
+  function releasePlayback() {
+    P.loadRequest = (P.loadRequest || 0) + 1;
+    P.subRequest = (P.subRequest || 0) + 1;
+    if (P.stopStats) P.stopStats();
+    P.stopStats = null;
+    P.readTracks = null;
+    if (P.cancelProbe) P.cancelProbe();
+    P.cancelProbe = null;
+    cancelOnlineSubtitle();
+    stopSubOverlay();
+    clearPlaybackRetry();
+    clearTimeout(P.osdTimer);
+    try { P.v.pause(); P.v.removeAttribute('src'); P.v.load(); } catch (e) { /* yoksay */ }
+    closeVodRelay();
+  }
+
+  function closeResumeSheet() {
+    if (!P.resumeSheet) return;
+    if (P.resumeSheet.parentNode) P.resumeSheet.parentNode.removeChild(P.resumeSheet);
+    P.resumeSheet = null;
+    A.focus.modal = null;
+    A.focus.cur = null;
+  }
+
+  function offerResumeCopies(reason) {
+    var original = P.item, source = P.sourceItem || original;
+    var account = A.creds, profile = A.profileId;
+    delete scopedMovieSources()['m' + original.id];
+    if (!P.failedCopies) P.failedCopies = [original.id];
+    if (P.failedCopies.map(String).indexOf(String(source.id)) < 0) P.failedCopies.push(source.id);
+    P.suspended = true;
+    closePop(true);
+    releasePlayback();
+    P.spin.classList.add('hidden');
+    var request = P.loadRequest;
+    function current() {
+      return P.suspended && !P.leaving && P.loadRequest === request && account === A.creds && profile === A.profileId;
+    }
+    function render(candidates, loading) {
+      closeResumeSheet();
+      var overlay = A.h('div', 'sheet-ov'), box = A.h('div', 'sheet resume-copy-sheet');
+      box.appendChild(A.h('div', 'ph2 nt', 'Resume another copy'));
+      box.appendChild(A.h('p', 'resume-copy-message nt', reason === 'runtime' ?
+        'This copy has a different runtime. Your place is saved.' : 'This copy has missing video here. Your place is saved.'));
+      box.appendChild(A.h('p', 'resume-copy-message nt', loading ? 'Checking for matching movies…' :
+        candidates.length ? 'Other copies may have different cuts, audio or subtitles.' : 'No matching copy was found.'));
+      var first;
+      candidates.forEach(function (candidate, i) {
+        var distinctions = [String(candidate.ext || '').toUpperCase(), candidate.resolution, candidate.language]
+          .concat(candidate.badges || []).filter(function (label, index, labels) { return label && labels.indexOf(label) === index; }).slice(0, 4);
+        var label = 'Resume copy ' + (i + 1) + (distinctions.length ? ' · ' + distinctions.join(' · ') : '');
+        var button = A.fc(A.h('div', 'opt nt', A.esc(label)), 'resume-copy-' + i, function () {
+          if (!current()) return;
+          load(original, A.startupNow ? A.startupNow() : null, candidate);
+        });
+        box.appendChild(button);
+        if (!first) first = button;
+      });
+      var cancel = A.fc(A.h('div', 'opt nt', 'Cancel'), 'resume-copy-cancel', function () { if (current()) A.router.back(); });
+      box.appendChild(cancel);
+      overlay.appendChild(box);
+      P.el.appendChild(overlay);
+      P.resumeSheet = overlay;
+      A.focus.modal = box;
+      A.focus.set(first || cancel);
+    }
+    render([], true);
+    A.findResumeCopies(original, P.failedCopies.slice(), function (err, candidates) {
+      if (current()) render(err ? [] : (candidates || []).slice(0, 3), false);
+    });
+  }
+
   function recoverVideo(v) {
     if (P.retryTimer) return;
+    if (P.resumeAttempt && P.resumeAttempt.invalid) { abandonInvalidResume(); return; }
     if (!P.recovery) {
       saveProgress(false);
       P.recovery = {
-        position: P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime || 0,
+        position: P.resumeAttempt ? P.resumeAttempt.target : P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime || 0,
         audio: activeAudio(),
         subtitle: P.subSel,
         restoreTracks: P.applied
@@ -982,7 +1103,10 @@
     selectSub(recovery.subtitle, function (err) { if (err) P.subSel = -1; labels(); });
   }
 
-  function load(item, activation) {
+  function load(item, activation, alternate) {
+    closeResumeSheet();
+    P.suspended = false;
+    if (!alternate) P.failedCopies = null;
     cancelOnlineSubtitle();
     P.readTracks = null;
     if (P.cancelProbe) P.cancelProbe();
@@ -997,12 +1121,20 @@
     P.subSel = -1;
     P.subRequest = (P.subRequest || 0) + 1;
     P.subSync = 0;
+    P.leaving = false;
+    P.startingMedia = true;
     P.resumeDone = false;
+    var saved = item.kind !== 'live' && item.resume && A.progress && A.progress.get((item.kind === 'movie' ? 'm' : 'e') + item.id);
+    var resumeAt = saved && isFinite(saved.t) && isFinite(saved.dur) && saved.t > 30 && saved.t < saved.dur * 0.95 ? Number(saved.t) : 0;
+    P.resumeAttempt = resumeAt ? { target: resumeAt, original: resumeAt, savedDuration: Number(saved.dur) } : null;
+    if (item.kind === 'movie' && !resumeAt) delete scopedMovieSources()['m' + item.id];
+    var source = item.kind === 'movie' && resumeAt ? alternate || A.resumeMovieSource(item) : item;
+    P.sourceItem = source === item ? item : {kind:'movie', id:source.id, ext:source.ext, title:source.title, year:source.year, imdbId:source.imdbId, badges:source.badges};
     P.title.textContent = item.title;
     P.sub.innerHTML = A.esc(item.sub || '') + (item.kind === 'live' ? '<span class="plive">CANLI</span>' : '');
     P.spin.classList.remove('hidden');
     var url = item.kind === 'live' ? A.streamUrl('live', item.id, 'm3u8')
-      : A.streamUrl(item.kind === 'series' ? 'series' : 'movie', item.id, item.ext);
+      : A.streamUrl(item.kind === 'series' ? 'series' : 'movie', source.id, source.ext);
     P.url = url;
     var request = P.loadRequest = (P.loadRequest || 0) + 1;
     var logKind = ['movie', 'series', 'live'].indexOf(item.kind) >= 0 ? item.kind : 'media';
@@ -1019,8 +1151,22 @@
       P.usingRelay = !!relayUrl;
       if (relayUrl) A.log('VOD relay active');
       P.v.src = relayUrl || url;
+      P.startingMedia = false;
       P.v.load();
       P.v.play();
+    }
+    function invalidResume(time) {
+      var attempt = P.resumeAttempt;
+      if (P.loadRequest !== request || P.leaving || !attempt || time !== attempt.original) return;
+      attempt.invalid = true;
+      // A preview still belongs to the saved position until the viewer
+      // confirms a different destination. Give that action precedence.
+      if (!P.scrub || !P.scrub.pending()) abandonInvalidResume();
+    }
+    function openRelay(container, onReady, fastStart) {
+      var close = A.openVodRelay(url, container, onReady, fastStart, resumeAt, invalidResume);
+      if (request === P.loadRequest) P.closeRelay = close;
+      else if (close) close();
     }
     updateBar(0);
     labels();
@@ -1028,13 +1174,11 @@
     if (item.kind !== 'live') {
       // For front-loaded MP4s the native decoder already reads the entire
       // track index. Ask the relay for those same bytes once metadata loads.
-      var saved = item.resume && A.progress && A.progress.get((item.kind === 'movie' ? 'm' : 'e') + item.id);
-      var resumeAt = saved && saved.t > 30 && saved.t < saved.dur * 0.95 ? saved.t : 0;
       if (P.stopStats && P.stopStats.setResumeTarget) P.stopStats.setResumeTarget(resumeAt);
       var started = false;
       var prepare = function (container, scan) {
         if (!A.openVodRelay || request !== P.loadRequest) return false;
-        P.closeRelay = A.openVodRelay(url, container, function (localUrl, hit, kind, frontIndexed) {
+        openRelay(container, function (localUrl, hit, kind, frontIndexed) {
           if (request !== P.loadRequest) return;
           if (localUrl) A.log(hit ? 'MP4 index reused' : kind === 'mkv' ? 'MKV initial stream reused' : frontIndexed === false ? 'MP4 regular relay' : 'MP4 initial stream reused');
           started = true;
@@ -1044,16 +1188,16 @@
             else scan(P.usingRelay ? localUrl : url, false, kind, frontIndexed);
           };
           startVideo(localUrl);
-        }, true, resumeAt);
+        }, true);
         return true;
       };
-      P.cancelProbe = A.probe(url, item.ext, function (res) {
+      P.cancelProbe = A.probe(url, source.ext, function (res) {
         if (P.loadRequest !== request) return;
         P.probe = res;
         if (started) {
           if (!P.recovery) applyPrefs();
         } else if (A.openVodRelay && res.container) {
-          P.closeRelay = A.openVodRelay(url, res.container, startVideo);
+          openRelay(res.container, startVideo);
         } else startVideo();
         labels();
       }, prepare);
@@ -1081,7 +1225,17 @@
   }
 
   function bindVideo(v) {
+    function active() { return P.v === v && !P.leaving && !P.suspended && !P.startingMedia; }
+
     v.addEventListener('loadedmetadata', function () {
+      if (!active()) return;
+      var attempt = P.resumeAttempt;
+      if (attempt && P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item &&
+          (!isFinite(v.duration) || v.duration <= 0 || attempt.target >= v.duration * 0.95 ||
+          Math.abs(v.duration - attempt.savedDuration) > Math.max(120, attempt.savedDuration * 0.03))) {
+        offerResumeCopies('runtime');
+        return;
+      }
       if (P.readTracks) {
         var read = P.readTracks;
         P.readTracks = null;
@@ -1097,17 +1251,18 @@
       }
       if ((!recovery || !recovery.position) && !P.resumeDone && it.resume && it.kind !== 'live') {
         P.resumeDone = true;
-        var saved = A.progress.get((it.kind === 'movie' ? 'm' : 'e') + it.id);
-        var resumeAt = saved && saved.t > 30 && saved.dur && saved.t < saved.dur * 0.95 ? saved.t : 0;
-        if (P.stopStats && P.stopStats.setResumeTarget) P.stopStats.setResumeTarget(resumeAt);
-        if (resumeAt) v.currentTime = resumeAt;
+        if (P.resumeAttempt) v.currentTime = P.resumeAttempt.target;
+      }
+      if (P.resumeAttempt) {
+        P.resumeAttempt.observed = null;
+        P.resumeAttempt.startedAt = Date.now();
       }
       updateBar();
       if (!recovery) applyPrefs();
       labels();
     }, false);
     function playbackReady() {
-      if (P.retryTimer || v.error || v.paused || v.readyState < 3) return;
+      if (!active() || P.retryTimer || v.error || v.paused || v.readyState < 3) return;
       finishVideoRecovery(v);
       if (!P.recovery) {
         P.spin.classList.add('hidden'); P.pauseIcon.classList.add('hidden');
@@ -1116,29 +1271,59 @@
     }
     v.addEventListener('playing', playbackReady, false);
     v.addEventListener('seeked', function () {
+      if (!active()) return;
       if (P.scrub) P.scrub.ready();
       if (v.paused && !P.recovery) P.spin.classList.add('hidden');
       if (P.recovery) playbackReady();
     }, false);
     v.addEventListener('waiting', function () {
+      if (!active()) return;
       if (!P.recovery || !P.recovery.active) P.spin.classList.remove('hidden');
     }, false);
     v.addEventListener('pause', function () {
+      if (!active()) return;
+      if (P.resumeAttempt) P.resumeAttempt.observed = null;
       if (P.recovery && P.recovery.active) return;
       if (!v.ended) P.pauseIcon.classList.remove('hidden');
       labels();
       if (!osdVisible()) showControls('p-play'); else armHide();
     }, false);
-    v.addEventListener('play', function () { P.pauseIcon.classList.add('hidden'); labels(); }, false);
-    v.addEventListener('seeking', function () { P.retryHealthySince = null; }, false);
+    v.addEventListener('play', function () {
+      if (!active()) return;
+      P.pauseIcon.classList.add('hidden'); labels();
+    }, false);
+    v.addEventListener('seeking', function () {
+      if (!active()) return;
+      if (P.resumeAttempt) P.resumeAttempt.observed = null;
+      P.retryHealthySince = null;
+    }, false);
     v.addEventListener('timeupdate', function () {
+      if (!active()) return;
       if (!P.scrub || !P.scrub.pending()) updateBar();
       if (P.recovery && P.recovery.metadata) playbackReady();
+      var attempt = P.resumeAttempt;
+      // A seek to the saved time can emit playing and seeked before the
+      // decoder has a usable frame. Confirm forward clock movement instead.
+      if (attempt && attempt.startedAt != null) {
+        var time = v.currentTime;
+        var elapsed = (Date.now() - attempt.startedAt) / 1000;
+        if (!isFinite(time) || v.paused || v.seeking || v.error || v.readyState < 3 || P.recovery || (P.scrub && P.scrub.pending()) ||
+            time < attempt.target - 2 || time > attempt.target + Math.max(10, elapsed + 3)) {
+          attempt.observed = null;
+        } else if (attempt.observed == null || time < attempt.observed) attempt.observed = time;
+        else if (time - attempt.observed >= 0.25) {
+          P.resumeAttempt = null;
+          if (P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item) {
+            scopedMovieSources()['m' + P.item.id] = P.sourceItem;
+          }
+        }
+      }
       if (v.paused || v.seeking || v.error || P.recovery || !P.retryCount) return;
       if (P.retryHealthySince == null) P.retryHealthySince = v.currentTime;
       if (v.currentTime - P.retryHealthySince >= 30) P.retryCount = 0;
     }, false);
     v.addEventListener('error', function () {
+      if (!active()) return;
       P.spin.classList.add('hidden');
       var code = v.error ? v.error.code : '?';
       A.log('video hatası: ' + code);
@@ -1152,11 +1337,13 @@
       A.toast('Video açılamadı (hata ' + code + ')');
     }, false);
     v.addEventListener('ended', function () {
+      if (!active() || P.resumeAttempt) return;
       saveProgress(true);
       var next = P.queue && P.queue[P.qi + 1];
       if (next) {
         A.toast('Sıradaki bölüm başlıyor: ' + next.season + '. Sezon ' + next.num + '. Bölüm');
-        setTimeout(function () { if (A.router.top() && A.router.top().name === 'player') playQueue(P.qi + 1); }, 2500);
+        var request = P.loadRequest;
+        setTimeout(function () { if (active() && P.loadRequest === request && A.router.top() && A.router.top().name === 'player') playQueue(P.qi + 1); }, 2500);
       } else {
         A.router.back();
       }
@@ -1183,6 +1370,7 @@
         '<div class="pctl"><span class="lft"></span><span class="rgt"></span></div></div>' +
         '<div class="ppop hidden"></div>';
       P.v = A.$('#video', el);
+      P.el = el;
       P.overlay = A.$('.vsub-overlay', el);
       P.top = A.$('.posd.top', el);
       P.bottom = A.$('.posd.bottom', el);
@@ -1245,6 +1433,10 @@
 
     onKey: function (k, e) {
       var K = A.KEY, live = P.item.kind === 'live';
+      if (P.suspended) {
+        if (k === K.BACK || k === K.ESC || k === K.STOP) { A.router.back(); return true; }
+        return k !== K.ENTER && k !== K.UP && k !== K.DOWN && k !== K.LEFT && k !== K.RIGHT;
+      }
       if (P.popOpen) {
         if (P.popOpen === 'online' && (k === K.BACK || k === K.ESC)) { cancelOnlineSubtitle(); openPop('sub'); return true; }
         if (k === K.BACK || k === K.ESC) { closePop(); return true; }
@@ -1253,9 +1445,9 @@
       var focus = A.focus.cur && A.focus.cur.getAttribute('data-key');
       if (!live) {
         var pending = P.scrub && P.scrub.pending();
-        if (pending && (k === K.BACK || k === K.ESC)) { P.scrub.cancel(); return true; }
+        if (pending && (k === K.BACK || k === K.ESC)) { finishScrub(true); return true; }
         if (pending && k === K.ENTER) {
-          if (!e || !e.repeat) P.scrub.finish();
+          if (!e || !e.repeat) finishScrub(false);
           return true;
         }
         var bar = pending || !osdVisible() || focus === 'p-seek';
@@ -1304,22 +1496,13 @@
     },
 
     leave: function () {
+      P.leaving = true;
       document.removeEventListener('keyup', releaseSeek, false);
-      if (P.stopStats) P.stopStats();
-      P.stopStats = null;
-      P.readTracks = null;
-      if (P.cancelProbe) P.cancelProbe();
-      P.cancelProbe = null;
-      cancelOnlineSubtitle();
-      stopSubOverlay();
       saveProgress(true);
-      clearPlaybackRetry();
-      P.loadRequest = (P.loadRequest || 0) + 1;
-      P.subRequest = (P.subRequest || 0) + 1;
       clearInterval(P.saveTimer);
-      clearTimeout(P.osdTimer);
-      try { P.v.pause(); P.v.removeAttribute('src'); P.v.load(); } catch (e) { /* yoksay */ }
-      closeVodRelay();
+      closeResumeSheet();
+      if (!P.suspended) releasePlayback();
+      P.suspended = false;
     }
   };
 

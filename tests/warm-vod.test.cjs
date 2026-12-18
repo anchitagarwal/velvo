@@ -139,3 +139,70 @@ test('malformed index values are never retained in startup diagnostics',()=>{
  assert.deepEqual(JSON.parse(JSON.stringify(startup.mp4Relay)),{indexTotalBytes:100,cacheHit:0,warmClaim:0,frontIndexed:1});
  leave();
 });
+
+for (const phase of ['direct', 'opening', 'ready']) test('invalid resume reaches only the active '+phase+' relay subscriber',()=>{
+ const {A,url,requests,scans}=setup();
+ const events=[], ready=[];
+ if (phase!=='direct') A.warmVod('movie',100,()=>{});
+ if (phase==='ready') {
+  requests[0].onSuccess({url,container:'mp4',frontIndexed:true});
+  scans[0].cb({status:'tamam',container:'mp4'});
+ }
+ const leave=A.openVodRelay('movie','mp4',source=>ready.push(source),true,100,time=>events.push(time));
+ if (phase!=='ready') requests[0].onSuccess({url,container:'mp4',frontIndexed:true});
+ requests[0].onSuccess({returnValue:true,event:'invalidResume',resumeAt:100});
+ assert.deepEqual(ready,[url]);
+ assert.deepEqual(events,[100]);
+ leave();
+ requests[0].onSuccess({returnValue:true,event:'invalidResume',resumeAt:100});
+ assert.deepEqual(events,[100]);
+});
+
+test('a warm relay for a different resume target is replaced at playback',()=>{
+ const {A,url,requests}=setup();
+ A.warmVod('movie',100,()=>{});
+ requests[0].onSuccess({url,container:'mp4'});
+ const leave=A.openVodRelay('movie','mp4',()=>{},true,125);
+ assert.equal(requests[0].canceled,true);
+ assert.equal(requests.length,2);
+ assert.equal(requests[1].parameters.warmSeconds,125);
+ leave();
+});
+
+for (const phase of ['direct','claimed']) test('a saved MP4 resume retries an opening timeout once for '+phase+' playback',()=>{
+ const {A,url,requests,timers}=setup();const seen=[];
+ if (phase==='claimed') A.warmVod('movie',100,()=>assert.fail('A claimed warm relay belongs to playback'));
+ const leave=A.openVodRelay('movie','mp4',source=>seen.push(source),true,100);
+ const timeout=()=>{const timer=Array.from(timers).at(-1);timers.delete(timer);timer();};
+ timeout();
+ assert.equal(requests[0].canceled,true);
+ assert.equal(requests.length,2);
+ assert.equal(requests[1].parameters.warmSeconds,100);
+ requests[0].onSuccess({url,container:'mp4'});
+ assert.deepEqual(seen,[]);
+ if (phase==='direct') requests[1].onSuccess({url,container:'mp4'});
+ else timeout();
+ assert.deepEqual(seen,phase==='direct'?[url]:[null]);
+ assert.equal(requests.length,2);
+ leave();
+ assert.equal(requests[1].canceled,true);
+});
+
+test('canceling a timed-out MP4 resume retry ignores all stale service responses',()=>{
+ const {A,url,requests,timers}=setup();const seen=[];
+ const leave=A.openVodRelay('movie','mp4',source=>seen.push(source),true,100);
+ const timer=Array.from(timers).at(-1);timers.delete(timer);timer();
+ assert.equal(requests.length,2);
+ leave();
+ requests.forEach(req=>req.onSuccess({url,container:'mp4'}));
+ assert.deepEqual(seen,[]);
+ assert.equal(timers.size,0);
+});
+
+test('an ordinary VOD relay opening timeout goes directly to the usual fallback',()=>{
+ const {A,requests,timers}=setup();const seen=[];
+ const leave=A.openVodRelay('movie','mp4',source=>seen.push(source),true,0);
+ const timer=Array.from(timers).at(-1);timers.delete(timer);timer();
+ assert.equal(requests.length,1);assert.deepEqual(seen,[null]);
+ leave();
+});

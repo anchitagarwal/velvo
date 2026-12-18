@@ -53,3 +53,32 @@ test('service allows a finite 90-second idle interval without requiring an activ
   assert.deepEqual(response,{returnValue:true,...base});
   assert.deepEqual(await responseFor(base),{returnValue:true,...base});
 });
+
+test('confirmed invalidResume reaches only the active subscription with its validated resume target',async()=>{
+  let open, cancel, nextProbe;
+  class Service { register(name,handler,onCancel){if(name==='open'){open=handler;cancel=onCancel;}} }
+  vm.runInNewContext(fs.readFileSync('service/index.js','utf8'),{
+    require(name){
+      if(name==='webos-service')return Service;
+      if(name==='./package.json')return {name:'fixture'};
+      if(name==='./vod-relay')return {openRelay:async(_url,_type,_resume,_ua,probe)=>{nextProbe=probe;return {...base,close(){}};}};
+      throw Error('Unexpected dependency');
+    }
+  });
+  const replies1=[],replies2=[];
+  function message(token,replies){return {sender:'io.github.ftanborn.velvo',isSubscription:true,uniqueToken:token,
+    payload:{url:'fixture',container:'mp4',warmSeconds:45},respond(value){replies.push(JSON.parse(JSON.stringify(value)));}};}
+  await open(message('one',replies1));
+  const old=nextProbe;
+  await open(message('two',replies2));
+  const active=nextProbe;
+  assert.equal(typeof active.onInvalidResume,'function');
+  old.onInvalidResume(45);
+  active.onInvalidResume(45);
+  active.onInvalidResume(45);
+  assert.equal(replies1.length,1);
+  assert.deepEqual(replies2.slice(1),[{returnValue:true,event:'invalidResume',resumeAt:45}]);
+  cancel(message('two',replies2));
+  active.onInvalidResume(45);
+  assert.equal(replies2.length,2);
+});

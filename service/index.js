@@ -36,6 +36,13 @@ service.register('open', async message => {
   }
   if (current) close(current);
   const session = current = {token: message.uniqueToken, probe: {fastStart: message.payload.fastStart === true, warmSeconds: message.payload.warmSeconds}};
+  let invalidReported = false;
+  session.probe.onInvalidResume = resumeAt => {
+    if (session !== current || session.probe.closed || invalidReported || !Number.isFinite(resumeAt) ||
+        resumeAt <= 30 || resumeAt !== session.probe.warmSeconds) return;
+    invalidReported = true;
+    try { message.respond({returnValue:true, event:'invalidResume', resumeAt}); } catch (_) { /* subscriber closed */ }
+  };
   session.probe.onHit = () => {
     if (current === session) message.respond({returnValue:true, event:'buffered'});
   };

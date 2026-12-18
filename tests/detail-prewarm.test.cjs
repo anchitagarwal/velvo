@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function setup({extension='mp4', detailExtension=extension, webOS=true, saved={t:180,dur:1800}, synchronous=null, baseId=7} = {}) {
+function setup({extension='mp4', detailExtension=extension, webOS=true, saved={t:180,dur:1800}, synchronous=null, baseId=7, alternate=null} = {}) {
   const calls=[], warms=[], probes=[], infos=[], timers=new Map();
   let tick=0, progress=saved, current;
   function node() {
@@ -28,6 +28,7 @@ function setup({extension='mp4', detailExtension=extension, webOS=true, saved={t
     progress:{get:()=>progress,continueList:()=>[],put(){}},fav:{has:()=>false},
     api(params,cb){calls.push('info');infos.push(cb);},alive:e=>e===current,restoreFocus(){},lazy(){},
     streamUrl:(kind,id,ext)=>kind+'/'+id+'.'+ext,
+    resumeMovieSource:item=>alternate||item,
     warmVod(url,seconds,cb){
       calls.push('warm');const warm={url,seconds,cb,cancelled:false};warms.push(warm);
       if(synchronous==='success') cb({status:'tamam',subs:[]});
@@ -138,4 +139,13 @@ test('unknown extensions, mismatched IDs and non-webOS keep the existing post-de
     assert.equal(s.warms.length,options.baseId ? 1 : 0);
     assert.equal(s.probes.length,options.baseId ? 0 : 1);
   }
+});
+
+test('detail warms and scans the accepted alternate source for a valid saved resume',()=>{
+ const s=setup({alternate:{id:9,ext:'mp4',title:'Fixture'}});
+ assert.deepEqual(s.warms.map(job=>job.url),['movie/9.mp4']);
+ s.respond();s.flush();
+ assert.deepEqual(s.warms.map(job=>job.url),['movie/9.mp4']);
+ s.warms[0].cb({status:'tamam',subs:[]});
+ assert.match(s.lang.innerHTML,/English/);
 });

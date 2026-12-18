@@ -66,7 +66,7 @@ function mediaTarget(bytes, seconds, scale, movie, track, children) {
   return target;
 }
 
-function sampleOffset(bytes, tables, target, total) {
+function sampleOffset(bytes, tables, target, total, includeSample) {
   const sizeBox = child(tables, 'stsz');
   const sizeStart = payload(sizeBox, 12);
   const fixedSize = bytes.readUInt32BE(sizeStart + 4);
@@ -116,6 +116,7 @@ function sampleOffset(bytes, tables, target, total) {
   let chunk = 0;
   let firstSample = 0;
   let chunkSamples = 0;
+  let description = 0;
   for (let i = 0; i < mapping.count; i++) {
     const row = mapping.start + i * 12;
     const first = bytes.readUInt32BE(row);
@@ -129,6 +130,7 @@ function sampleOffset(bytes, tables, target, total) {
       chunk = first + Math.floor(withinRun / perChunk);
       firstSample = sample - withinRun % perChunk;
       chunkSamples = perChunk;
+      description = bytes.readUInt32BE(row + 8);
     }
     mappedSamples += count;
   }
@@ -148,12 +150,17 @@ function sampleOffset(bytes, tables, target, total) {
     }
   }
   requireIndex(Number.isSafeInteger(length) && length <= total - offset);
+  if (includeSample) {
+    const size = fixedSize || bytes.readUInt32BE(sizeStart + 12 + (sample - 1) * 4);
+    requireIndex(size > 0 && offset + before + size <= total);
+    return {offset:offset + before, size, description};
+  }
   return offset + before;
 }
 
 // This maps decode time to a sync sample for prefetch. The native player owns
 // the presentation timeline (including composition offsets) and actual seek.
-function resumeOffset(bytes, seconds, total) {
+function resumeLocation(bytes, seconds, total, validateSample) {
   if (!Buffer.isBuffer(bytes) || bytes.length > MAX_INDEX_SIZE || !Number.isFinite(seconds) ||
       seconds < 0 || !Number.isSafeInteger(total) || total <= bytes.length) return null;
 
@@ -192,7 +199,30 @@ function resumeOffset(bytes, seconds, total) {
       const target = mediaTarget(bytes, seconds, scale, movie, track, children);
       requireIndex(Number.isSafeInteger(target) && target >= 0);
       const minf = children(child(media, 'minf'));
-      return sampleOffset(bytes, children(child(minf, 'stbl')), target, total);
+      const tables = children(child(minf, 'stbl'));
+      const location = sampleOffset(bytes, tables, target, total, validateSample);
+      if (!validateSample) return location;
+
+      // The guard is only meaningful for a known, unencrypted length-prefixed
+      // AVC/HEVC video sample. Do not infer video content from a file extension.
+      requireIndex(!child(tables, 'senc') && !child(tables, 'saiz') && !child(tables, 'saio'));
+      const stsd = child(tables, 'stsd'), start = payload(stsd, 8);
+      const count = bytes.readUInt32BE(start + 4);
+      requireIndex(bytes[start] === 0 && count > 0 && count <= 32);
+      const descriptions = children({start:start + 8, end:stsd.end});
+      requireIndex(descriptions.length === count && location.description <= count);
+      const entry = descriptions[location.description - 1];
+      const avc = entry.type === 'avc1' || entry.type === 'avc3';
+      const hevc = entry.type === 'hvc1' || entry.type === 'hev1';
+      requireIndex((avc || hevc) && entry.end - entry.start >= 78);
+      const configBoxes = children({start:entry.start + 78, end:entry.end});
+      requireIndex(!child(configBoxes, 'sinf'));
+      const config = child(configBoxes, avc ? 'avcC' : 'hvcC');
+      const position = payload(config, avc ? 5 : 22);
+      requireIndex(bytes[position] === 1);
+      const nalLength = (bytes[position + (avc ? 4 : 21)] & 3) + 1;
+      requireIndex([1, 2, 4].includes(nalLength) && location.size >= nalLength + (avc ? 1 : 2));
+      return {offset:location.offset, size:location.size};
     }
   } catch (error) {
     return null;
@@ -200,4 +230,12 @@ function resumeOffset(bytes, seconds, total) {
   return null;
 }
 
-module.exports = {resumeOffset};
+function resumeOffset(bytes, seconds, total) {
+  return resumeLocation(bytes, seconds, total, false);
+}
+
+function resumeKeyframe(bytes, seconds, total) {
+  return resumeLocation(bytes, seconds, total, true);
+}
+
+module.exports = {resumeOffset, resumeKeyframe};

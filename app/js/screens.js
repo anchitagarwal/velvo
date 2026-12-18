@@ -250,8 +250,9 @@
       previewTimer = setTimeout(function () {
         if (F.cur !== e || !e.offsetParent) return;
         var series = c.type === 'series';
-        var url = A.streamUrl(series ? 'series' : 'movie', series ? c.epId : c.id, c.ext);
-        if (url) preparePlayback(url, c.ext, c.t);
+        var source = series ? c : movieResumeSource(c, movieResumeAt(c));
+        var url = A.streamUrl(series ? 'series' : 'movie', series ? c.epId : source.id, source.ext);
+        if (url) preparePlayback(url, source.ext, c.t);
       }, 650);
     };
     e.onblurx = A.cancelTrackPreview;
@@ -724,6 +725,10 @@
     return isFinite(seconds) && isFinite(duration) && seconds > 30 && seconds < duration * 0.95 ? seconds : 0;
   }
 
+  function movieResumeSource(item, resumeAt) {
+    return resumeAt && A.resumeMovieSource ? A.resumeMovieSource(item) : item;
+  }
+
   A.screens.detail = {
     render: function (el, p, entry, restore) {
       entry.waitFocus = true;
@@ -745,9 +750,13 @@
       if (p.type === 'movie') {
         // Start the same relay preparation while the provider loads movie
         // details. The badge renderer attaches to it once metadata agrees.
-        if (p.id != null && (base.id == null || String(base.id) === String(p.id)) && canWarmPlayback(base.ext)) {
-          var earlyUrl = A.streamUrl('movie', p.id, base.ext);
-          if (earlyUrl) moviePreparation = preparePlayback(earlyUrl, base.ext, movieResumeAt(A.progress.get('m' + p.id)));
+        if (p.id != null && (base.id == null || String(base.id) === String(p.id))) {
+          var earlyResume = movieResumeAt(A.progress.get('m' + p.id));
+          var earlySource = movieResumeSource({id:p.id, ext:base.ext}, earlyResume);
+          if (canWarmPlayback(earlySource.ext)) {
+            var earlyUrl = A.streamUrl('movie', earlySource.id, earlySource.ext);
+            if (earlyUrl) moviePreparation = preparePlayback(earlyUrl, earlySource.ext, earlyResume);
+          }
         }
         A.api({ action: 'get_vod_info', vod_id: p.id }, function (err, d) {
           if (!A.alive(entry) || entry.el !== el) return;
@@ -824,7 +833,8 @@
         if (i.youtube_trailer) btns.appendChild(trailerBtn(i.youtube_trailer));
         btns.appendChild(favBtn(it));
         addRemoveButton(btns, 'm' + it.id);
-        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', it.id, it.ext), it.ext, resumeAt, null, moviePreparation);
+        var source = movieResumeSource(it, resumeAt);
+        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', source.id, source.ext), source.ext, resumeAt, null, moviePreparation);
         // benzer içerikler: aynı kategoriden
         var catId = md.category_id || base.cat;
         if (catId) {

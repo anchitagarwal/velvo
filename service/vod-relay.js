@@ -6,13 +6,14 @@ const https = require('https');
 const {randomBytes} = require('crypto');
 const {once} = require('events');
 const {startupIndex} = require('./mp4-startup');
-const {resumeOffset} = require('./mp4-resume');
+const {resumeOffset, resumeKeyframe} = require('./mp4-resume');
 const {mkvInfo, mkvOffset} = require('./mkv-resume');
 
 const LOOPBACK = '127.0.0.1';
 const REDIRECTS = [301, 302, 303, 307, 308];
 const RETRYABLE = [408, 429, 500, 502, 503, 504, 509];
 const EXPIRED_REDIRECT = [401, 403, 404, 410];
+const CORRUPT_RESUME = Symbol('zero-filled resume sample');
 
 function mediaUrl(value, base) {
   const url = new URL(value, base);
@@ -164,6 +165,8 @@ async function prepareAhead(origin, media, userAgent, resume) {
   const ahead = media.ahead = {start, next:start, userAgent, bytes:Buffer.alloc(length)};
   try {
     const part = await startupRange(origin, start, start + length - 1, ahead, media, media.etag);
+    ahead.etag = part.etag;
+    ahead.modified = part.modified;
     for await (const chunk of part.response) {
       if (ahead.closed || ahead.next + chunk.length > part.last + 1) return;
       ahead.next += chunk.copy(ahead.bytes, ahead.next - start);
@@ -202,9 +205,44 @@ async function prepareMatroska(origin, media, userAgent, seconds) {
   }
 }
 
-async function sendMedia(res, origin, range, media, state, onResume) {
+// Hold only an all-zero leading portion of the indexed sync sample. Normal
+// media passes through as soon as any byte is nonzero. A sufficiently long,
+// entirely zero-filled prefix cannot represent this known video sample.
+function resumeWriter(res, sample, onAccept) {
+  const required = Math.min(16 * 1024, sample.size);
+  let pending = [], checked = 0;
+  const writer = {
+    accepted: false,
+    write(bytes) {
+      if (writer.accepted) return res.write(bytes);
+      const length = Math.min(bytes.length, required - checked);
+      for (let i = 0; i < length; i++) {
+        if (bytes[i] !== 0) {
+          writer.accepted = true;
+          onAccept();
+          const output = pending.length ? Buffer.concat([...pending, bytes]) : bytes;
+          pending = [];
+          return res.write(output);
+        }
+      }
+      checked += length;
+      if (checked === required) throw CORRUPT_RESUME;
+      pending.push(bytes);
+      return true;
+    },
+    end(bytes) {
+      if (bytes && bytes.length) writer.write(bytes);
+      if (pending.length) res.write(Buffer.concat(pending));
+      pending = [];
+      res.end();
+    }
+  };
+  return writer;
+}
+
+async function sendMedia(res, origin, range, media, state, onResume, writer = res, retrying = false) {
   let next = range.start, attempts = 0, lastReset = 0;
-  let etag = media.etag;
+  let etag = retrying ? state.resumeEtag || media.etag : media.etag;
   // The cache contains only initialized bytes through the end of moov.
   // It also covers short native header probes such as bytes=0-1.
   const index = media.index;
@@ -218,13 +256,13 @@ async function sendMedia(res, origin, range, media, state, onResume) {
     }
     const stop = Math.min(range.end + 1, index.next);
     const bytes = index.bytes.subarray(next, stop);
-    if (stop > range.end) { res.end(bytes); return; }
+    if (stop > range.end) { writer.end(bytes); return; }
     next = stop;
-    if (!res.write(bytes)) await waitForDrain(res);
+    if (!writer.write(bytes)) await waitForDrain(res);
   }
   if (state.closed) return;
   const tail = media.tail;
-  const ahead = tail && next >= tail.start && next < tail.start + tail.bytes.length ? tail : media.ahead;
+  const ahead = retrying ? null : tail && next >= tail.start && next < tail.start + tail.bytes.length ? tail : media.ahead;
   if (ahead && next >= ahead.start && next < ahead.start + ahead.bytes.length) {
     // Let a matching in-flight range feed the decoder directly. Give up if
     // it stalls, then use the normal origin retry path at the exact next byte.
@@ -235,12 +273,16 @@ async function sendMedia(res, origin, range, media, state, onResume) {
         await new Promise(resolve => setTimeout(resolve, 25));
         continue;
       }
+      if (writer !== res && !writer.accepted) {
+        state.resumeEtag = state.resumeEtag || media.etag || ahead.etag;
+        state.resumeModified = state.resumeModified || media.modified || ahead.modified;
+      }
       if (ahead !== tail && media.onHit) { media.onHit(); media.onHit = null; }
       const stop = Math.min(range.end + 1, ahead.next);
       const bytes = ahead.bytes.subarray(next - ahead.start, stop - ahead.start);
-      if (stop > range.end) { res.end(bytes); return; }
+      if (stop > range.end) { writer.end(bytes); return; }
       next = stop;
-      if (!res.write(bytes)) await waitForDrain(res);
+      if (!writer.write(bytes)) await waitForDrain(res);
       deadline = Date.now() + 1200;
     }
     if (!state.closed && !ahead.done && ahead !== tail) cancelAhead(media);
@@ -250,7 +292,11 @@ async function sendMedia(res, origin, range, media, state, onResume) {
     try {
       // Resume interrupted transfers through the authorized origin.
       let part;
-      if (media.initial && next === media.initial.offset && !media.response.destroyed) {
+      if (retrying && !writer.accepted) {
+        // The first corrupt copy was never forwarded. Revalidate the same
+        // requested range through a fresh origin redirect, not prepared bytes.
+        part = await upstream(origin, next, range.end, state, media.total, etag, state.resumeModified || media.modified);
+      } else if (media.initial && next === media.initial.offset && !media.response.destroyed) {
         clearTimeout(media.initial.timer);
         state.request = media.initial.request;
         media.initial = null;
@@ -261,6 +307,10 @@ async function sendMedia(res, origin, range, media, state, onResume) {
         part = await startupRange(origin, next, range.end, state, media, etag);
       }
       etag = etag || part.etag;
+      if (writer !== res && !writer.accepted && !retrying) {
+        state.resumeEtag = state.resumeEtag || etag;
+        state.resumeModified = state.resumeModified || media.modified || part.modified;
+      }
       let reportResume = attempts > 0;
       for await (const chunk of part.response) {
         if (state.closed) return;
@@ -276,13 +326,14 @@ async function sendMedia(res, origin, range, media, state, onResume) {
         }
         next += bytes.length;
         if (reportResume && onResume) { onResume(); reportResume = false; }
-        if (!res.write(bytes)) await waitForDrain(res);
+        if (!writer.write(bytes)) await waitForDrain(res);
         if (next > range.end) break;
       }
+      if (retrying && !writer.accepted && next <= range.end) throw new Error('Incomplete resume validation');
       if (next === part.last + 1) { attempts = 0; continue; }
     } catch (error) {
       if (state.closed) return;
-      if (error.permanent) throw error;
+      if (error === CORRUPT_RESUME || error.permanent || retrying && !writer.accepted) throw error;
     } finally {
       if (state.request) state.request.destroy();
     }
@@ -292,7 +343,63 @@ async function sendMedia(res, origin, range, media, state, onResume) {
     if (++attempts > 3) throw new Error('Upstream media transfer interrupted');
     if (attempts > 1) await new Promise(resolve => setTimeout(resolve, 500 * attempts));
   }
-  if (!state.closed) res.end();
+  if (!state.closed) writer.end();
+}
+
+async function sendRange(res, origin, range, media, state, onResume) {
+  const index = media.index;
+  // Only a native seek at the exact indexed video sync sample is eligible.
+  // Browser metadata and subtitle XHRs carry an Origin header.
+  if (!media.resumeAt || !state.native || !index || index.next !== index.bytes.length || range.start < index.bytes.length) {
+    return sendMedia(res, origin, range, media, state, onResume);
+  }
+  if (media.resumeSample === undefined) media.resumeSample = resumeKeyframe(index.bytes, media.resumeAt, media.total);
+  const sample = media.resumeSample;
+  if (!sample || range.start !== sample.offset || range.end - range.start + 1 < Math.min(16 * 1024, sample.size)) {
+    return sendMedia(res, origin, range, media, state, onResume);
+  }
+  while (media.resumeCheck && !state.closed) await media.resumeCheck;
+  if (state.closed) return;
+  if (media.resumeInvalid) { closeInvalidDemand(res, state); return; }
+  if (media.resumeValidated) return sendMedia(res, origin, range, media, state, onResume);
+
+  let release;
+  const check = media.resumeCheck = new Promise(resolve => { release = resolve; });
+  function releaseCheck() {
+    if (media.resumeCheck === check) media.resumeCheck = null;
+    release();
+  }
+  function accept() { media.resumeValidated = true; releaseCheck(); }
+  try {
+    await sendMedia(res, origin, range, media, state, onResume, resumeWriter(res, sample, accept));
+  } catch (error) {
+    if (error !== CORRUPT_RESUME || state.closed) throw error;
+    cancelAhead(media);
+    discardInitial(media);
+    media.freshUntil = 0;
+    const retry = resumeWriter(res, sample, accept);
+    const deadline = setTimeout(() => {
+      if (!retry.accepted && state.request) state.request.destroy(new Error('Resume validation timeout'));
+    }, 6000);
+    try {
+      await sendMedia(res, origin, range, media, state, onResume, retry, true);
+    } catch (retryError) {
+      if (retryError !== CORRUPT_RESUME || state.closed) throw retryError;
+      media.resumeInvalid = true;
+      try { if (media.onInvalidResume) media.onInvalidResume(media.resumeAt); } catch (_) { /* subscriber closed */ }
+      closeInvalidDemand(res, state);
+    } finally { clearTimeout(deadline); }
+  } finally { releaseCheck(); }
+}
+
+function closeInvalidDemand(res, state) {
+  if (state.closed) return;
+  state.closed = true;
+  if (state.request) state.request.destroy();
+  // Deliver the subscription notification before a premature HTTP close
+  // can be interpreted as an ordinary native playback/network failure.
+  const timer = setTimeout(() => res.destroy(), 1000);
+  res.once('close', () => clearTimeout(timer));
 }
 
 async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {}) {
@@ -345,6 +452,8 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     if (!media.initial) media.response.destroy();
   }
   media.onHit = probe.onHit;
+  media.resumeAt = type === 'video/mp4' && Number.isFinite(probe.warmSeconds) && probe.warmSeconds > 30 ? probe.warmSeconds : 0;
+  media.onInvalidResume = probe.onInvalidResume;
   const route = '/' + randomBytes(24).toString('hex');
   const clients = new Map();
   let canPrepare = Number.isFinite(probe.warmSeconds) && probe.warmSeconds >= 0;
@@ -387,7 +496,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     if (req.headers.range) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + media.total;
     res.writeHead(req.headers.range ? 206 : 200, headers);
     if (req.method === 'HEAD') { res.end(); return; }
-    const state = {closed: false, userAgent};
+    const state = {closed: false, userAgent, native:req.headers.origin === undefined};
     clients.set(res, state);
     res.on('close', () => {
       state.closed = true;
@@ -397,7 +506,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     const index = media.index;
     if (index && !media.filling && range.start <= index.next && index.next < index.bytes.length &&
         range.end + 1 >= index.bytes.length) media.filling = state;
-    sendMedia(res, origin, range, media, state, onResume).then(() => {
+    sendRange(res, origin, range, media, state, onResume).then(() => {
       if (index && range.end + 1 === index.bytes.length) prime();
     }).catch(() => res.destroy()).finally(() => {
       if (media.filling === state) media.filling = null;

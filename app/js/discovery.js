@@ -48,6 +48,96 @@
     return !!(a.title && b.title && titleIdentity(a) === titleIdentity(b));
   }
 
+  // Resume substitution is more conservative than deduplication on a shelf:
+  // preserve title word boundaries, script and accents and require a year
+  // unless both records carry the same valid external identity.
+  function resumeIdentity(item) {
+    var cleaned = A.clean(item.title);
+    var title = String(cleaned.title || '').trim();
+    var year = /^(?:18|19|20|21)\d\d$/.test(item.year) ? String(item.year) : '';
+    if (/^(?:18|19|20|21)\d\d$/.test(cleaned.year)) {
+      if (year && year !== cleaned.year) return null;
+      year = cleaned.year;
+    }
+    var suffix = /(?:\s+[-–—]\s*|\s*\()((?:18|19|20|21)\d\d)\)?$/.exec(title);
+    if (suffix) {
+      if (year && year !== suffix[1]) return null;
+      year = suffix[1];
+      title = title.slice(0, suffix.index);
+    }
+    title = title.toLowerCase().replace(/[’‘]/g, "'").replace(/[–—]/g, '-').replace(/\s+/g, ' ').trim();
+    if (title.normalize) title = title.normalize('NFC');
+    return {title:title, year:year, id:imdbIdentity(item)};
+  }
+
+  function resumeLabels(item, includeCategory) {
+    var labels = [item.title || ''].concat(Array.isArray(item.badges) ? item.badges : []);
+    if (includeCategory) labels.push(item.catName || '');
+    return A.norm(labels.join(' ')).replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ');
+  }
+
+  function resumeSupplement(item) {
+    return /\b(?:trailers?|teasers?|bonus|extras?|special features|making of|featurettes?|deleted scenes|behind the scenes|previews?|promos?|clips?)\b/.test(resumeLabels(item, true));
+  }
+
+  function resumeEdition(item) {
+    var label = resumeLabels(item, false);
+    return [
+      /\b(?:extended(?: edition| version| cut)?|uzun versiyon)\b/,
+      /\bdirectors?\s*(?:cut|edition)\b/,
+      /\b(?:theatrical(?: cut| version| edition)?|cinema cut)\b/,
+      /\b(?:unrated|uncut|unabridged|sansursuz)\b/,
+      /\b(?:final cut|ultimate cut|alternate cut|international cut)\b/,
+      /\b(?:special edition|collectors? edition|anniversary edition|roadshow)\b/
+    ].map(function (pattern) { return pattern.test(label) ? 1 : 0; }).join('');
+  }
+
+  var resumeLanguages = [
+    ['en', 'English', 'eng', 'ingilizce'], ['hi', 'Hindi', 'hin', 'hintce'],
+    ['tr', 'Turkish', 'tur', 'turkce'], ['de', 'German', 'deu', 'ger', 'almanca'],
+    ['fr', 'French', 'fra', 'fre', 'fransizca'], ['es', 'Spanish', 'spa', 'ispanyolca'],
+    ['it', 'Italian', 'ita', 'italyanca'], ['ru', 'Russian', 'rus', 'rusca'],
+    ['ar', 'Arabic', 'ara', 'arapca'], ['ja', 'Japanese', 'jpn', 'japonca'],
+    ['ko', 'Korean', 'kor', 'korece'], ['zh', 'Chinese', 'zho', 'chi', 'cince'],
+    ['pt', 'Portuguese', 'por', 'portekizce'], ['nl', 'Dutch', 'nld', 'dut'],
+    ['ur', 'Urdu', 'urd', 'urduca'], ['ta', 'Tamil', 'tam'], ['te', 'Telugu', 'tel'],
+    ['ml', 'Malayalam', 'mal'], ['kn', 'Kannada', 'kan']
+  ];
+
+  function resumeLanguageHints(item) {
+    var labels = (Array.isArray(item.badges) ? item.badges.slice() : []).concat([
+      item.language || '', item.audioLanguage || '', item.audio_language || '', item.audioLanguages || '', item.languages || '', item.catName || ''
+    ]);
+    var known = Object.create(null), multiple = false;
+    labels.forEach(function (label) {
+      var text = words(Array.isArray(label) ? label.join(' ') : label);
+      if (!text || /\b(?:subtitles?|subbed|subs?|altyazi|sdh|captions?)\b/.test(text)) return;
+      if (/\b(?:multi(?: audio| language)?|dual(?: audio)?|multiple languages|cok dilli)\b/.test(text)) multiple = true;
+      resumeLanguages.forEach(function (language) {
+        var longName = words(language[1]);
+        var longAliases = language.slice(2).filter(function (alias) { return alias.length > 3; });
+        var shortAliases = [language[0]].concat(language.slice(2).filter(function (alias) { return alias.length <= 3; }));
+        if ([longName].concat(longAliases).some(function (name) { return (' ' + text + ' ').indexOf(' ' + name + ' ') >= 0; }) ||
+            shortAliases.some(function (alias) {
+              return text === alias || new RegExp('^' + alias + ' (?:audio|dubbed|dub|movies?|films?)$').test(text);
+            })) known[language[0]] = true;
+      });
+    });
+    return {known:known, multiple:multiple};
+  }
+
+  function resumeContainer(item) {
+    var ext = String(item.ext || '').toLowerCase();
+    return /^(?:mp4|mkv|m4v|mov|avi|wmv|webm|mpg|mpeg|ts|m3u8)$/.test(ext) ? ext : '';
+  }
+
+  function resumeResolution(item) {
+    var label = (Array.isArray(item.badges) ? item.badges : []).filter(function (badge) {
+      return /^(?:4k|uhd|fhd|hd|sd|2160p|1080p|720p)$/i.test(badge);
+    })[0];
+    return label || (typeof item.resolution === 'string' && /^\d{3,4}(?:x\d{3,4}|p)$/i.test(item.resolution) ? item.resolution : '');
+  }
+
   function year(item) {
     return /^(?:18|19|20|21)\d\d$/.test(item.year) ? +item.year : 0;
   }
@@ -223,5 +313,62 @@
         return def && def.slice(1).some(function (alias) { return (' ' + alias).indexOf(' ' + q) >= 0; });
       });
     }
+  };
+
+  A.findResumeCopies = function (original, excludedIds, cb) {
+    if (!original || original.id == null) { cb(null, []); return; }
+    var identity = resumeIdentity(original);
+    if (!identity || !identity.id && !(identity.title && identity.year) || resumeSupplement(original)) { cb(null, []); return; }
+    var excluded = Object.create(null), currentAccount = A.creds, currentProfile = A.profileId;
+    excluded[String(original.id)] = true;
+    (Array.isArray(excludedIds) ? excludedIds : []).forEach(function (id) { excluded[String(id)] = true; });
+    var expectedLanguages = resumeLanguageHints(original).known;
+    var preference = String(A.prefs && A.prefs.audio || '').toLowerCase();
+    preference.split('-').forEach(function (code) {
+      if (resumeLanguages.some(function (language) { return language[0] === code; })) expectedLanguages[code] = true;
+    });
+    var hasExpectedLanguage = Object.keys(expectedLanguages).length > 0;
+    var edition = resumeEdition(original);
+
+    A.discovery.load('movie', function (err, catalog) {
+      if (err || currentAccount !== A.creds || currentProfile !== A.profileId || !catalog) {
+        cb('Could not load resume alternatives', []);
+        return;
+      }
+      var matches = [];
+      (catalog.items || []).forEach(function (item, index) {
+        if (item.id == null || excluded[String(item.id)]) return;
+        if (identity.year && year(item) && +identity.year !== year(item)) return;
+        var external = imdbIdentity(item);
+        if (identity.id && external && identity.id !== external) return;
+        var other = resumeIdentity(item);
+        if (!other || identity.year && other.year && identity.year !== other.year) return;
+        var sameId = !!identity.id && identity.id === other.id;
+        var sameName = !!identity.title && !!identity.year && identity.title === other.title && identity.year === other.year;
+        if (!sameId && !sameName) return;
+        var container = resumeContainer(item);
+        if (!container || resumeSupplement(item) || resumeEdition(item) !== edition) return;
+        var hints = resumeLanguageHints(item);
+        var languageCodes = Object.keys(hints.known);
+        if (hasExpectedLanguage && languageCodes.length && !hints.multiple &&
+            !languageCodes.some(function (code) { return expectedLanguages[code]; })) return;
+        excluded[String(item.id)] = true;
+        var copy = {id:item.id, ext:container, title:item.title, year:other.year, imdbId:external,
+          badges:Array.isArray(item.badges) ? item.badges.slice() : []};
+        var resolution = resumeResolution(item);
+        if (resolution) copy.resolution = resolution;
+        var languageLabel = resumeLanguages.filter(function (language) { return hints.known[language[0]]; })
+          .map(function (language) { return language[1]; }).join(' / ');
+        if (languageLabel) copy.language = languageLabel;
+        var duration = +(item.durSec || item.durationSec);
+        if (duration > 0 && isFinite(duration)) copy.durationSec = duration;
+        matches.push({copy:copy, priority:container === 'mp4' ? 2 : container === 'mkv' ? 1 : 0,
+          sameId:sameId ? 1 : 0, added:+item.added || 0, index:index});
+      });
+      matches.sort(function (a, b) {
+        return b.priority - a.priority || b.sameId - a.sameId || b.added - a.added || a.index - b.index;
+      });
+      cb(null, matches.slice(0, 3).map(function (match) { return match.copy; }));
+    });
   };
 }(App));
