@@ -197,7 +197,13 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .kv div { margin-bottom: 6px; }
 .kv b { display: inline-block; width: 180px; color: #7d838e; font-weight: 500; vertical-align: top; }
 .kv span { display: inline-block; width: 1000px; vertical-align: top; }
+/* .kv span would otherwise override the clamp and let a long cast grow. */
+.kv span.clamp2 { display: -webkit-box; }
 .langbox { margin-top: 18px; min-height: 52px; }
+/* Details: rows follow the header's real height, never a fixed offset. */
+.dhead { position: relative; margin-left: 110px; width: 1150px; min-height: 860px; padding: 130px 0 48px; }
+.dhead.series { min-height: 800px; }
+.dlower { position: relative; margin-left: 110px; width: 1810px; }
 
 /* ---------- liste sayfaları (filmler, diziler, canlı, listem) ---------- */
 .side { position: absolute; left: 120px; top: 0; width: 440px; height: 1080px; background: #101217; }
@@ -369,13 +375,21 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 }
 
 /* Continue Watching actions */
-.lc .cw-remove {
-  display: none; position: absolute; top: 14px; left: 14px;
-  padding: 0 16px; line-height: 48px; font-size: 22px; font-weight: 700;
+.lc .cw-actions { display: none; position: absolute; top: 14px; left: 14px; white-space: nowrap; }
+.lc.focus .cw-actions, .lc.actions-open .cw-actions { display: block; }
+/* Same scale as a focused card, without its focus ring. */
+.lc.actions-open .im { transform: scale(1.05); }
+.lc .cw-remove, .lc .cw-fav {
+  display: inline-block; vertical-align: top; height: 48px;
+  line-height: 48px; font-size: 22px; font-weight: 700;
   color: #fff; border-radius: 12px; background: rgba(0,0,0,.78);
 }
-.lc.focus .cw-remove, .lc .cw-remove.focus { display: block; }
-.lc .cw-remove.focus { background: #fff; color: #15161b; }
+.lc .cw-remove { padding: 0 16px; }
+.lc .cw-fav { width: 48px; margin-left: 10px; text-align: center; }
+.lc .cw-fav svg { width: 26px; height: 26px; margin-top: -4px; }
+.lc .cw-fav.on { color: #ff8fb7; }
+.lc .cw-remove.focus, .lc .cw-fav.focus { background: #fff; color: #15161b; }
+.lc .cw-fav.focus.on { color: #e6005c; }
 .dbtns.with-remove { width: 1590px; white-space: nowrap; }
 .dbtns.with-remove .btn:not(.round) { font-size: 26px; padding: 0 24px; }
 .dbtns .remove-cw.focus { background: #fff; color: #15161b; }

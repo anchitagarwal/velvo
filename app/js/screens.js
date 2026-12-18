@@ -203,7 +203,9 @@
     buttons.appendChild(remove);
   }
 
-  function landscapeCard(c, key) {
+  // The heart saves the original movie or series, never an episode or an
+  // alternate copy. favChanged lets Home update My List and the carousel.
+  function landscapeCard(c, key, favChanged) {
     var src = A.img(c.backdrop, 'w300') || A.img(c.poster, 'w300');
     var pct = c.dur ? Math.round(c.t / c.dur * 100) : 0;
     var sub = c.type === 'series'
@@ -221,7 +223,7 @@
       var remaining = A.progress.continueList();
       if (remaining.length) {
         var next = rowEl('Kaldığın yerden devam et', remaining.map(function (item) {
-          return landscapeCard(item, 'cw-' + item.key);
+          return landscapeCard(item, 'cw-' + item.key, favChanged);
         }), 'lrow');
         row.parentNode.replaceChild(next, row);
         F.set(A.$$('.lc', next)[Math.min(pos, remaining.length - 1)]);
@@ -233,7 +235,29 @@
       A.lazy();
     });
     remove.setAttribute('aria-label', 'Remove from Continue Watching');
-    A.$('.im', e).appendChild(remove);
+    var saved = { type: c.type, id: c.id, title: c.title, poster: c.poster, year: c.year, rating: c.rating, badges: c.badges };
+    var heart = A.fc(h('span', 'cw-fav'), key + '-fav', function () {
+      var on = A.fav.toggle(saved);
+      showSaved(on);
+      A.toast(on ? 'Listeme eklendi' : 'Listemden çıkarıldı');
+      if (favChanged) favChanged(saved, on);
+    });
+    function showSaved(on) {
+      heart.innerHTML = on ? A.icon.heartFill : A.icon.heart;
+      heart.classList.toggle('on', on);
+      heart.setAttribute('aria-label', on ? 'Remove from My List' : 'Add to My List');
+    }
+    showSaved(A.fav.has(saved.type, saved.id));
+    var actions = h('span', 'cw-actions');
+    actions.appendChild(remove);
+    actions.appendChild(heart);
+    A.$('.im', e).appendChild(actions);
+    // While either action has focus, the card keeps its actions visible and
+    // its focused size, so the pointer stays over the same action.
+    function open() { e.classList.add('actions-open'); }
+    function close() { e.classList.remove('actions-open'); }
+    remove.onfocusx = heart.onfocusx = open;
+    remove.onblurx = heart.onblurx = close;
     e.onnav = function (direction) {
       if (direction !== 'up') return false;
       F.set(remove);
@@ -241,11 +265,21 @@
     };
     remove.onnav = function (direction) {
       if (direction === 'up') return false;
+      if (direction === 'right') { F.set(heart); return true; }
+      F.set(e);
+      if (direction !== 'down') F.move(direction);
+      return true;
+    };
+    heart.onnav = function (direction) {
+      if (direction === 'up') return false;
+      if (direction === 'left') { F.set(remove); return true; }
       F.set(e);
       if (direction !== 'down') F.move(direction);
       return true;
     };
     e.onfocusx = function () {
+      // The carousel heart may have changed this title since the row was built.
+      showSaved(A.fav.has(saved.type, saved.id));
       clearTimeout(previewTimer);
       previewTimer = setTimeout(function () {
         if (F.cur !== e || !e.offsetParent) return;
@@ -558,7 +592,7 @@
           else A.playMovie(it, true);
         });
         var bInfo = A.fc(h('span', 'btn', A.icon.info + 'Detaylar'), 'hero-info', function () { A.openItem(it); });
-        var bFav = A.fc(h('span', 'btn round' + (fav ? ' on' : ''), fav ? A.icon.heartFill : A.icon.heart), 'hero-fav', function () {
+        var bFav = hero.fav = A.fc(h('span', 'btn round' + (fav ? ' on' : ''), fav ? A.icon.heartFill : A.icon.heart), 'hero-fav', function () {
           var on = A.fav.toggle(it);
           bFav.innerHTML = on ? A.icon.heartFill : A.icon.heart;
           bFav.classList.toggle('on', on);
@@ -607,11 +641,56 @@
         if (focusedKey && focusedKey.indexOf('hero-') === 0) F.set(F.byKey(focusedKey), { noScroll: true });
       }
 
+      function favCard(f) { return posterCard(f, 'fav-' + f.type + f.id, false); }
+
+      // Update My List in place after a Continue Watching heart changes it.
+      // Existing cards are reused so the row keeps its remembered tile.
+      function syncMyList() {
+        var favs = A.fav.list().slice(0, 30), row = A.$('.fav-row', rows);
+        if (!favs.length) {
+          if (row) rows.removeChild(row);
+          return;
+        }
+        if (!row) {
+          var cwRow = A.$('.lrow', rows);
+          row = rowEl('Listem', [], 'fav-row');
+          rows.insertBefore(row, cwRow ? cwRow.nextSibling : rows.firstChild);
+        }
+        var track = A.$('.track', row), existing = {};
+        for (var j = track.children.length - 1; j >= 0; j--) {
+          existing[track.children[j].getAttribute('data-key')] = track.children[j];
+          track.removeChild(track.children[j]);
+        }
+        favs.forEach(function (f) { track.appendChild(existing['fav-' + f.type + f.id] || favCard(f)); });
+        // A scrolled row that lost cards could leave every remaining card
+        // off screen. Limit the offset to the content, measured from the
+        // track origin so a running transition makes no difference.
+        var off = track._off || 0, last = track.children[track.children.length - 1];
+        if (off < 0 && last) {
+          var extent = last.getBoundingClientRect().right - track.getBoundingClientRect().left;
+          var limit = Math.min(0, 1860 - track.parentNode.getBoundingClientRect().left - extent);
+          if (off < limit) {
+            track._off = limit;
+            track.style.transform = 'translateX(' + limit + 'px)';
+          }
+        }
+        A.lazy();
+      }
+
+      function favChanged(item, on) {
+        syncMyList();
+        var shown = hero.items[hero.i];
+        if (shown && hero.fav && shown.type === item.type && String(shown.id) === String(item.id)) {
+          hero.fav.innerHTML = on ? A.icon.heartFill : A.icon.heart;
+          hero.fav.classList.toggle('on', on);
+        }
+      }
+
       // Kaldığın yerden devam et + Listem
       var cw = A.progress.continueList();
-      if (cw.length) rows.appendChild(rowEl('Kaldığın yerden devam et', cw.map(function (c, i) { return landscapeCard(c, 'cw-' + c.key); }), 'lrow'));
+      if (cw.length) rows.appendChild(rowEl('Kaldığın yerden devam et', cw.map(function (c) { return landscapeCard(c, 'cw-' + c.key, favChanged); }), 'lrow'));
       var favs = A.fav.list();
-      if (favs.length) rows.appendChild(rowEl('Listem', favs.slice(0, 30).map(function (f) { return posterCard(f, 'fav-' + f.type + f.id, false); })));
+      if (favs.length) rows.appendChild(rowEl('Listem', favs.slice(0, 30).map(favCard), 'fav-row'));
 
       var focusGiven = false;
       function giveFocus() {
@@ -669,7 +748,7 @@
       }, 10000);
     },
     onKey: function (k) {
-      if ((k === A.KEY.BACK || k === A.KEY.ESC) && F.cur && F.cur.classList.contains('cw-remove')) {
+      if ((k === A.KEY.BACK || k === A.KEY.ESC) && F.cur && (F.cur.classList.contains('cw-remove') || F.cur.classList.contains('cw-fav'))) {
         F.set(A.parentWith(F.cur, 'lc'));
         return true;
       }
@@ -704,12 +783,20 @@
     });
   }
 
-  function addLangBadges(box, url, ext, seconds, episodeLabel, prepared) {
+  // Translate new text before measuring it. The i18n observer would do the
+  // same later; it skips text nodes this has already translated.
+  function translate(root) {
+    if (A.translateTree && root) A.translateTree(root);
+  }
+
+  function addLangBadges(box, url, ext, seconds, episodeLabel, prepared, changed) {
     box.innerHTML = '<span class="badge line">Ses ve altyazı okunuyor…</span>';
     preparePlayback(url, ext, seconds, function (pr) {
       if (!box.offsetParent) return;
       if (pr.status !== 'tamam') {
         box.innerHTML = '<span class="badge line">Altyazı durumu doğrulanamadı</span>';
+        translate(box);
+        if (changed) changed();
         return;
       }
       var badges = A.langBadges(pr);
@@ -717,6 +804,8 @@
       else if (!badges.some(function (b) { return b.text.indexOf('altyazı') >= 0; })) badges.push({ text: 'Gömülü altyazı var' });
       box.innerHTML = (episodeLabel ? '<span class="badge line">' + esc(episodeLabel) + '</span>' : '') +
         badges.map(function (b) { return '<span class="badge' + (b.tr ? ' ok' : '') + '">' + esc(b.text) + '</span>'; }).join('');
+      translate(box);
+      if (changed) changed();
     }, prepared);
   }
 
@@ -742,6 +831,9 @@
       function done() {
         var l = A.$('.loading', el);
         if (l) l.parentNode.removeChild(l);
+        // Translate now rather than after focus: longer English labels can
+        // wrap onto more lines and move the actions after they were revealed.
+        translate(body);
         A.restoreFocus(entry, restore);
         if (!F.cur || !F.cur.offsetParent) F.set(F.byKey('d-play'));
         A.lazy();
@@ -776,9 +868,22 @@
         });
       }
 
+      // Late badge or rating text can make the header taller and move the
+      // rows below it. Keep the focused control in view when that happens.
+      function keepFocusVisible() {
+        if (A.alive(entry) && entry.el === el && F.cur && body.contains(F.cur) && F.cur.offsetParent) F.reveal(F.cur);
+      }
+
+      // Actions bring the whole header back into view, not just their row.
+      function anchorActions(btns) {
+        for (var j = 0; j < btns.children.length; j++) btns.children[j].setAttribute('data-top', '1');
+      }
+
+      // The header stays in normal flow, so rows below it start after its
+      // real height. Its minimum height preserves the usual layout.
       function head(title, metaParts, badges, plot, extra) {
         return '<div style="position:absolute; left:110px; top:64px; font-size:26px; color:#c9cdd4">' + A.icon.back + ' ' + (base.catName ? '<span class="nt">' + esc(base.catName) + '</span>' : esc(p.type === 'movie' ? 'Filmler' : 'Diziler')) + '</div>' +
-          '<div style="position:absolute; left:110px; top:130px; width:1150px;">' +
+          '<div class="dhead' + (p.type === 'movie' ? '' : ' series') + '">' +
           '<h1 class="t-hero clamp2 nt">' + esc(title) + '</h1>' +
           '<div class="meta" style="margin:22px 0 18px">' + metaParts.filter(Boolean).map(function (x) { return x.nt ? '<span class="nt">' + esc(x.nt) + '</span>' : esc(x); }).join('<span class="sep"></span>') + '</div>' +
           '<div class="badges">' + badges.map(function (b) { return '<span class="badge' + (b === 'Netflix' || b === 'Marvel' ? ' acc' : '') + '">' + esc(b) + '</span>'; }).join('') + '<span class="langbox"></span></div>' +
@@ -802,7 +907,7 @@
           (i.cast ? '<div><b>Oyuncular</b><span class="clamp2 nt">' + esc(i.cast) + '</span></div>' : '') +
           (i.director ? '<div><b>Yönetmen</b><span class="nt">' + esc(i.director) + '</span></div>' : '') + '</div>';
         body.innerHTML = head(it.title, [it.year, A.fmtDuration(it.durSec || i.duration), i.genre ? { nt: i.genre } : '', it.rating ? '★ ' + it.rating : ''], badges, i.plot || i.description, extra) +
-          '<div class="similar" style="position:absolute; left:110px; top:860px; width:1810px;"></div>';
+          '<div class="similar dlower"></div>';
         var meta = A.$('.meta', body);
         if (A.movieRatings.enabled()) {
           var retries = 0;
@@ -820,6 +925,7 @@
               meta.innerHTML = parts.filter(Boolean).map(function (part) {
                 return '<span class="nt">' + esc(part) + '</span>';
               }).join('<span class="sep"></span>');
+              keepFocusVisible();
             }, active, true);
             if (!started) setTimeout(loadRatings, 300);
           }
@@ -833,8 +939,9 @@
         if (i.youtube_trailer) btns.appendChild(trailerBtn(i.youtube_trailer));
         btns.appendChild(favBtn(it));
         addRemoveButton(btns, 'm' + it.id);
+        anchorActions(btns);
         var source = movieResumeSource(it, resumeAt);
-        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', source.id, source.ext), source.ext, resumeAt, null, moviePreparation);
+        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', source.id, source.ext), source.ext, resumeAt, null, moviePreparation, keepFocusVisible);
         // benzer içerikler: aynı kategoriden
         var catId = md.category_id || base.cat;
         if (catId) {
@@ -863,7 +970,7 @@
         if (res) badges.push(res);
         var extra = info.cast ? '<p class="muted clamp2" style="font-size:24px; margin:10px 0 0">Oyuncular: <span class="nt">' + esc(info.cast) + '</span></p>' : '';
         body.innerHTML = head(s.title, [s.year, seasons.length + ' sezon', info.genre ? { nt: info.genre } : '', s.rating ? '★ ' + s.rating : ''], badges, info.plot, extra) +
-          '<div class="eparea" style="position:absolute; left:110px; top:800px; width:1810px;"></div>';
+          '<div class="eparea dlower"></div>';
         var pr = A.progress.get('s' + s.id);
         var cont = null;
         if (pr) for (var k = 0; k < q.length; k++) if (String(q[k].id) === String(pr.epId)) cont = q[k];
@@ -878,8 +985,9 @@
         if (info.youtube_trailer) btns.appendChild(trailerBtn(info.youtube_trailer));
         btns.appendChild(favBtn(s));
         addRemoveButton(btns, 's' + s.id);
+        anchorActions(btns);
         var target = cont || first;
-        if (target) addLangBadges(A.$('.langbox', body), A.streamUrl('series', target.id, target.ext), target.ext, cont && pr.t, 'S' + target.season + 'E' + target.num);
+        if (target) addLangBadges(A.$('.langbox', body), A.streamUrl('series', target.id, target.ext), target.ext, cont && pr.t, 'S' + target.season + 'E' + target.num, null, keepFocusVisible);
 
         // sezon sekmeleri + bölümler
         var area = A.$('.eparea', body);
@@ -920,7 +1028,13 @@
           var sp = h('span', '', sn === 0 ? 'Özel' : 'Sezon ' + sn);
           sp.setAttribute('data-s', sn);
           A.fc(sp, 'season-' + sn, function () { showSeason(sn); });
-          sp.onfocusx = function () { clearTimeout(segTimer); segTimer = setTimeout(function () { if (sn !== curSeason) showSeason(sn); }, 300); };
+          // A late season change must not replace episodes that have focus.
+          sp.onfocusx = function () { clearTimeout(segTimer); segTimer = setTimeout(function () { if (sn !== curSeason && !epHolder.contains(F.cur)) showSeason(sn); }, 300); };
+          // Down from a tab whose season is still pending shows it first.
+          sp.onnav = function (dir) {
+            if (dir === 'down' && sn !== curSeason) { clearTimeout(segTimer); showSeason(sn); }
+            return false;
+          };
           seg.appendChild(sp);
         });
         showSeason(curSeason);
@@ -1171,6 +1285,17 @@
         showFeature(0);
         if (!restore) focusTimer = setTimeout(function () { if (alive()) A.restoreFocus(entry, false); }, 0);
         entry.discoveryCleanup = function () { clearTimeout(detailTimer); clearTimeout(focusTimer); };
+        // Genre tiles read as one wrapped list: Right on the last tile of a
+        // row starts the next genre row at its first tile, not at the tile
+        // remembered for that row. The final row keeps focus on its last tile.
+        function continueToNextGenreRow(dir) {
+          if (dir !== 'right') return false;
+          var next = A.parentWith(this, 'row');
+          next = next && next.nextElementSibling;
+          if (next && next.classList.contains('genre-row')) F.set(A.$('.track > .fc', next) || this);
+          return true;
+        }
+
         function showCatalog(err, catalog) {
           if (!alive()) return;
           clearTimeout(focusTimer);
@@ -1189,9 +1314,11 @@
               picks.map(function (item) { return posterCard(item, 'pick-' + item.id, true); }), 'discovery-picks'));
             var genres = catalog.genres || [];
             for (var i = 0; i < genres.length; i += 4) {
-              rows.appendChild(rowEl(i ? '' : 'Türe göre göz at', genres.slice(i, i + 4).map(function (genre) {
+              var genreCards = genres.slice(i, i + 4).map(function (genre) {
                 return A.discoveryUI.genreCard(type, genre, 'genre-' + genre.name, false);
-              }), 'genre-row' + (i ? ' genre-next' : '')));
+              });
+              genreCards[genreCards.length - 1].onnav = continueToNextGenreRow;
+              rows.appendChild(rowEl(i ? '' : 'Türe göre göz at', genreCards, 'genre-row' + (i ? ' genre-next' : '')));
             }
           }
           if (!F.cur || !F.cur.offsetParent) A.restoreFocus(entry, restore);
