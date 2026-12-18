@@ -67,15 +67,15 @@ test('refreshes a rejected CDN redirect and serves complete ranges capped by the
   assert.equal(sequence, 8);
 });
 
-function movieFile() {
- const content=Buffer.alloc(200000,0x41);
+function movieFile(indexSize=120000) {
+ const content=Buffer.alloc(indexSize+80000,0x41);
  content.writeUInt32BE(24,0);
  content.write('ftyp',4);
- content.writeUInt32BE(120000,24);
+ content.writeUInt32BE(indexSize,24);
  content.write('moov',28);
- content.writeUInt32BE(content.length-120024,120024);
- content.write('mdat',120028);
- content.fill(0x42,120032);
+ content.writeUInt32BE(content.length-indexSize-24,indexSize+24);
+ content.write('mdat',indexSize+28);
+ content.fill(0x42,indexSize+32);
  return content;
 }
 
@@ -87,7 +87,14 @@ async function fixture(t,content,options={}) {
    const start=+a,end=b?+b:content.length-1;
    reads.push([start,end]);
    res.writeHead(206,{'Content-Range':'bytes '+a+'-'+end+'/'+content.length,'Content-Length':end-start+1});
-   if(options.slow && reads.length===1){
+   if(options.pauseAt && reads.length===1){
+     // A slow first transfer remains open until the viewer leaves.
+     res.write(content.subarray(0,options.pauseAt));
+   } else if(options.pauseAt && reads.length===3){
+     const split=Math.min(start+65536,end+1);
+     res.write(content.subarray(start,split));
+     setTimeout(()=>res.end(content.subarray(split,end+1)),60);
+   } else if(options.slow && reads.length===1){
      res.write(content.subarray(0,72000));
      setTimeout(()=>res.end(content.subarray(72000)),90);
    } else if(options.drop && reads.length===1){
@@ -137,6 +144,45 @@ test('MP4 relay resumes a broken initial response at the next byte',async t=>{
  const relay=await f.open();
  assert.deepEqual(await read(relay),data);
  assert.deepEqual(f.reads,[[0,199999],[74000,199999]]);
+});
+
+test('an interrupted large index retains received bytes and retries at the exact missing offset', async t=>{
+ const indexSize=2*1024*1024, indexEnd=indexSize+24, pauseAt=1280*1024;
+ const data=movieFile(indexSize), f=await fixture(t,data,{pauseAt});
+ const first=await f.open();
+ assert.equal(first.cacheHit,false);
+ assert.equal(first.partialCacheHit,false);
+ assert.equal(first.indexTotalBytes,indexEnd);
+ assert.equal(first.indexInitialBytes,65536);
+ assert.equal(first.mediaTotalBytes,data.length);
+ const response=await fetch(first.url);
+ const reader=response.body.getReader();
+ let received=0;
+ while(received<pauseAt){
+   const {done,value}=await reader.read();
+   assert.equal(done,false);
+   assert.deepEqual(Buffer.from(value),data.subarray(received,received+value.length));
+   received+=value.length;
+ }
+ await reader.cancel();
+ first.close();
+ const resumed=await f.open();
+ assert.equal(resumed.cacheHit,false);
+ assert.equal(resumed.partialCacheHit,true);
+ assert.equal(resumed.indexInitialBytes,pauseAt);
+ assert.equal(resumed.indexTotalBytes,indexEnd);
+ const scan=read(resumed,'0-'+(indexEnd-1));
+ for(let n=0;n<50&&f.reads.length<3;n++) await new Promise(r=>setTimeout(r,2));
+ const playback=read(resumed);
+ assert.deepEqual(await scan,data.subarray(0,indexEnd));
+ assert.deepEqual(await playback,data);
+ assert.deepEqual(f.reads,[[0,data.length-1],[0,data.length-1],[pauseAt,indexEnd-1],[indexEnd,data.length-1]]);
+ const complete=await f.open();
+ assert.equal(complete.cacheHit,true);
+ assert.equal(complete.partialCacheHit,false);
+ assert.equal(complete.indexInitialBytes,indexEnd);
+ assert.deepEqual(await read(complete,'0-'+(indexEnd-1)),data.subarray(0,indexEnd));
+ assert.equal(f.reads.length,5);
 });
 
 test('mislabelled media does not enter the MP4 fast path',async t=>{

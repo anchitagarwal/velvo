@@ -32,6 +32,12 @@ Velvo is free. It has no ads, no accounts and no tracking.
   - Enter an optional OMDb API key under Movie Ratings to show available IMDb and Rotten Tomatoes scores on Home, Movies, Search, My List and movie details.
   - If an exact lookup fails, Velvo checks for alternate titles with the same release year. It skips ambiguous results and conflicting sequel numbers.
   - A dash means one score is missing. “Ratings unavailable” means Velvo could not verify a match with scores. A separate star rating comes from your playlist.
+- **Movies and Series**
+  - Browse the Latest carousel or open Categories for the original provider lists. Press Down to select the carousel dots, then Left or Right to change titles.
+  - Trending uses the provider’s Trending categories. When those are unavailable, Top recent picks highlights new releases with high ratings.
+  - Browse by genre to see recent releases first, with higher-rated titles first within the same year. A title can belong to more than one genre.
+  - Search for a genre such as “comedy” with the on-screen keyboard or voice input. Choose the movie or series result to open the matching collection.
+  - Genre coverage depends on playlist categories and available metadata. Titles without a known genre remain available in Categories and title search.
 - **Built for the TV**:
   - Cinematic home screen with dynamic rows
   - Movies, series with seasons and episodes, live TV, search, My List and "continue watching"
@@ -99,6 +105,7 @@ The Developer Mode session expires after about 50 hours. Use *Extend* in the Dev
 - **Audio switching** uses the standard HTML5 `audioTracks` API.
 - **Embedded subtitles** use the webOS media service (`luna://com.webos.media`), the same approach other open-source webOS players take.
   - MP4 tracks are read from bounded byte ranges, including files with metadata at the end. The server must honor Range requests. The local relay shares startup bytes with the native decoder. The MP4 index limit is 16 MiB. Fragmented MP4 track discovery is unsupported.
+  - A quick retry can reuse the part of a front-loaded MP4 index already downloaded. The relay checks the source, file length, available validators and first 64 KiB before continuing. It keeps one index in TV memory for up to five minutes. Closing the player releases the stream immediately. The service can exit after 90 seconds of inactivity, clearing the cache sooner.
   - This service isn't officially documented.
   - For non-fragmented MP4 with compatible timed text (tx3g) sample tables, Velvo reads subtitle samples as needed and draws them over the native video. Small uses 28 pixels at the app’s 1080p resolution. If subtitle reads fail, Velvo falls back to the TV renderer. Indexed Matroska text tracks can also use the overlay. Other formats use native styling.
 

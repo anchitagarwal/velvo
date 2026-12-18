@@ -273,7 +273,7 @@ var App = (function () {
   // ---------------------------------------------------------------- Xtream API
 
   A.creds = A.store.get('iptv_creds', null);
-  var cache = {}, inflight = {};
+  var cache = {}, inflight = {}, cacheEpoch = 0;
 
   // ---------------------------------------------------------------- M3U listesi
   // Liste bir kez indirilip ayrıştırılır; yanıtlar Xtream API biçiminde üretilir, böylece
@@ -313,7 +313,7 @@ var App = (function () {
         var attrs = parseAttrs(idx >= 0 ? l.slice(0, idx) : l);
         // tvg-backdrop ve tvg-plot standart dışı, isteğe bağlı Velvo alanları (yatay görsel ve özet)
         cur = { name: (idx >= 0 ? l.slice(idx + 1).trim() : '') || attrs['tvg-name'] || '', logo: attrs['tvg-logo'] || '', group: attrs['group-title'] || '',
-          backdrop: attrs['tvg-backdrop'] || '', plot: attrs['tvg-plot'] || '' };
+          backdrop: attrs['tvg-backdrop'] || '', plot: attrs['tvg-plot'] || '', genre: attrs['tvg-genre'] || '' };
       } else if (l.indexOf('#EXTGRP:') === 0) {
         if (cur && !cur.group) cur.group = l.slice(8).trim();
       } else if (l.charAt(0) !== '#') {
@@ -348,15 +348,16 @@ var App = (function () {
       if (e.type === 'live') {
         D.live.push({ stream_id: e.id, name: e.name, stream_icon: e.logo, category_id: cat });
       } else if (e.type === 'movie') {
-        D.movie.push({ stream_id: e.id, name: e.name, stream_icon: e.logo, category_id: cat, container_extension: e.ext, added: order });
+        D.movie.push({ stream_id: e.id, name: e.name, stream_icon: e.logo, category_id: cat, container_extension: e.ext, added: order,
+          backdrop_path: e.backdrop ? [e.backdrop] : [], plot: e.plot, genre: e.genre });
       } else {
         var m = EP_RE.exec(e.name) || [e.name, e.name, '1', String(e.id), ''];
         var sname = (m[1] || e.name).trim(), season = +m[2], num = +m[3];
         var key = 's' + A.norm(sname + '|' + cat).replace(/[^a-z0-9]+/g, '-');
         if (!seriesByKey[key]) {
-          seriesByKey[key] = { series_id: key, name: sname, cover: e.logo, category_id: cat, last_modified: order, backdrop_path: e.backdrop ? [e.backdrop] : [], plot: e.plot };
+          seriesByKey[key] = { series_id: key, name: sname, cover: e.logo, category_id: cat, last_modified: order, backdrop_path: e.backdrop ? [e.backdrop] : [], plot: e.plot, genre: e.genre };
           D.series.push(seriesByKey[key]);
-          D.seriesInfo[key] = { info: { name: sname, cover: e.logo, backdrop_path: e.backdrop ? [e.backdrop] : [], plot: e.plot }, episodes: {} };
+          D.seriesInfo[key] = { info: { name: sname, cover: e.logo, backdrop_path: e.backdrop ? [e.backdrop] : [], plot: e.plot, genre: e.genre }, episodes: {} };
         }
         var eps = D.seriesInfo[key].episodes;
         (eps[season] = eps[season] || []).push({ id: e.id, episode_num: num, title: 'S' + season + 'E' + num + ' - ' + (m[4] || 'Bölüm ' + num), container_extension: e.ext, info: {} });
@@ -369,16 +370,19 @@ var App = (function () {
     if (M3U.data) { cb(null, M3U.data); return; }
     if (M3U.waiting) { M3U.waiting.push(cb); return; }
     M3U.waiting = [cb];
-    var url = A.creds.url, xhr = new XMLHttpRequest();
+    var url = A.creds.url, xhr = new XMLHttpRequest(), state = M3U, account = A.creds;
     function done(err, data) {
-      var w = M3U.waiting;
-      M3U.waiting = null;
-      if (!err) M3U.data = data;
+      var w = state.waiting;
+      if (!w) return;
+      state.waiting = null;
+      if (state !== M3U || account !== A.creds) { err = 'Hesap değişti'; data = null; }
+      if (!err) state.data = data;
       w.forEach(function (f) { f(err, data); });
     }
     xhr.open('GET', url, true);
     xhr.timeout = 120000;
     xhr.onload = function () {
+      if (state !== M3U || account !== A.creds) { done('Hesap değişti'); return; }
       if ((xhr.status < 200 || xhr.status >= 300) && xhr.status !== 0) { done('HTTP ' + xhr.status); return; }
       var text = xhr.responseText || '';
       if (text.indexOf('#EXT') < 0 && !/^https?:\/\//m.test(text)) { done('Bu adres bir M3U listesi değil'); return; }
@@ -407,7 +411,7 @@ var App = (function () {
         case 'get_series': cb(null, byCat(D.series)); return;
         case 'get_vod_info':
           e = D.byId[params.vod_id];
-          cb(e ? null : 'Bulunamadı', e && { info: { name: e.name, cover_big: e.logo, backdrop_path: e.backdrop ? [e.backdrop] : [], plot: e.plot }, movie_data: { stream_id: e.id, name: e.name, container_extension: e.ext, category_id: D.movie.filter(function (x) { return x.stream_id === e.id; })[0].category_id } });
+          cb(e ? null : 'Bulunamadı', e && { info: { name: e.name, cover_big: e.logo, backdrop_path: e.backdrop ? [e.backdrop] : [], plot: e.plot, genre: e.genre }, movie_data: { stream_id: e.id, name: e.name, container_extension: e.ext, category_id: D.movie.filter(function (x) { return x.stream_id === e.id; })[0].category_id } });
           return;
         case 'get_series_info': cb(D.seriesInfo[params.series_id] ? null : 'Bulunamadı', D.seriesInfo[params.series_id]); return;
         default: cb('Desteklenmeyen işlem');
@@ -428,17 +432,21 @@ var App = (function () {
     }
     if (key && cache[key]) { cb(null, cache[key]); return; }
     if (key && inflight[key]) { inflight[key].push(cb); return; }
-    if (key) inflight[key] = [cb];
+    var waiters = [cb], epoch = cacheEpoch, account = A.creds, finished = false;
+    if (key) inflight[key] = waiters;
     var xhr = new XMLHttpRequest();
     var done = function (err, data) {
-      var cbs = key ? inflight[key] : [cb];
-      if (key) delete inflight[key];
+      if (finished) return;
+      finished = true;
+      if (key && inflight[key] === waiters) delete inflight[key];
+      if (epoch !== cacheEpoch || account !== A.creds) { err = 'Hesap değişti'; data = null; }
       if (!err && key) cache[key] = data;
-      cbs.forEach(function (f) { f(err, data); });
+      waiters.forEach(function (f) { f(err, data); });
     };
     xhr.open('GET', A.creds.base + '/player_api.php?' + q, true);
     xhr.timeout = 60000;
     xhr.onload = function () {
+      if (epoch !== cacheEpoch || account !== A.creds) { done('Hesap değişti'); return; }
       if (xhr.status < 200 || xhr.status >= 300) { done('HTTP ' + xhr.status); return; }
       var data;
       try { data = JSON.parse(xhr.responseText); } catch (e) { done('Sunucu yanıtı okunamadı'); return; }
@@ -449,8 +457,14 @@ var App = (function () {
     xhr.send();
   };
   // Hesap değişince tüm sağlayıcı verisini unut
-  A.clearCache = function () { cache = {}; M3U.data = null; A.cats = { movie: null, series: null, live: null }; };
-  A.dropCache = function (action) {
+  A.clearCache = function () {
+    cacheEpoch++;
+    cache = {}; inflight = {}; M3U = {data:null, waiting:null}; A.cats = { movie: null, series: null, live: null };
+    if (A.discovery) A.discovery.clear();
+    if (A.clearSearchIndex) A.clearSearchIndex();
+  };
+  A.dropCache = function (action, fullOnly) {
+    if (fullOnly) { delete cache['action=' + action + ';']; return; }
     for (var k in cache) if (cache.hasOwnProperty(k) && k.indexOf('action=' + action) === 0) delete cache[k];
   };
 
@@ -473,31 +487,87 @@ var App = (function () {
   };
 
   // Ham listeleri ortak öğe biçimine çevir
+  function itemYear(cleaned, raw) {
+    var suffix = /\s+[-–—]\s*((?:18|19|20|21)\d\d)$/.exec(cleaned.title);
+    return [cleaned.year, raw.year, raw.release_date, raw.releasedate, raw.releaseDate, suffix && suffix[1]].map(function (value) {
+      var match = /^(?:18|19|20|21)\d\d(?=$|[-/])/.exec(String(value || '').trim());
+      return match ? match[0] : '';
+    }).filter(Boolean)[0] || '';
+  }
+
+  function itemReleaseDate(raw) {
+    return [raw.release_date, raw.releasedate, raw.releaseDate].map(function (value) {
+      var match = /^((?:18|19|20|21)\d\d)[-/](\d{1,2})[-/](\d{1,2})(?:$|[T ])/.exec(String(value || '').trim());
+      if (!match || +match[2] < 1 || +match[2] > 12 || +match[3] < 1 || +match[3] > 31) return '';
+      return match[1] + '-' + ('0' + match[2]).slice(-2) + '-' + ('0' + match[3]).slice(-2);
+    }).filter(Boolean)[0] || '';
+  }
+
+  function genreText(raw) {
+    var names = [];
+    function collect(value) {
+      if (typeof value === 'string' && value.trim()) names.push(value.trim());
+      else if (Array.isArray(value)) value.forEach(collect);
+      else if (value && typeof value.name === 'string') collect(value.name);
+    }
+    [raw.genre, raw.genres, raw.genre_name, raw.genre_names].forEach(collect);
+    return names.join(' / ');
+  }
+
+  A.cachedMediaGenres = function (type) {
+    var prefix = type === 'movie' ? 'action=get_vod_info;vod_id=' : 'action=get_series_info;series_id=';
+    var genres = Object.create(null);
+    Object.keys(cache).forEach(function (key) {
+      if (key.indexOf(prefix) !== 0 || key.charAt(key.length - 1) !== ';') return;
+      var info = cache[key] && cache[key].info;
+      if (info) genres[key.slice(prefix.length, -1)] = genreText(info);
+    });
+    return genres;
+  };
+
+  function firstBackdrop(raw) {
+    var paths = Array.isArray(raw.backdrop_path) ? raw.backdrop_path : [raw.backdrop_path];
+    return paths.concat([raw.backdrop]).filter(function (value) { return typeof value === 'string' && value.trim(); })[0] || '';
+  }
+
+  function categoryIds(raw) {
+    var ids = Array.isArray(raw.category_id) ? raw.category_id.slice() : [raw.category_id];
+    var more = raw.category_ids;
+    if (typeof more === 'string') more = more.split(',');
+    if (Array.isArray(more)) ids = ids.concat(more);
+    var seen = Object.create(null);
+    return ids.filter(function (id) {
+      if (id == null || (typeof id !== 'string' && typeof id !== 'number') || !String(id).trim() || seen[String(id)]) return false;
+      seen[String(id)] = true;
+      return true;
+    });
+  }
+
+  function itemRating(cleaned, raw) {
+    var titleRating = +cleaned.rating, providerRating = +raw.rating, rating = '', playlistRating = 0;
+    if (titleRating > 0 && titleRating <= 10) {
+      rating = cleaned.rating;
+      playlistRating = titleRating;
+    } else if (providerRating > 0 && providerRating <= 10) {
+      rating = providerRating.toFixed(1);
+      playlistRating = providerRating;
+    }
+    return {rating:rating, playlistRating:playlistRating};
+  }
+
   A.toItem = {
     movie: function (m) {
-      var c = A.clean(m.name);
-      var year = [c.year, m.year, m.release_date, m.releasedate, m.releaseDate].map(function (value) {
-        var match = /^(?:18|19|20|21)\d\d(?=$|[-/])/.exec(String(value || '').trim());
-        return match ? match[0] : '';
-      }).filter(Boolean)[0] || '';
-      var titleRating = +c.rating, providerRating = +m.rating;
-      var rating = '', playlistRating = 0;
-      if (titleRating > 0 && titleRating <= 10) {
-        rating = c.rating;
-        playlistRating = titleRating;
-      } else if (providerRating > 0 && providerRating <= 10) {
-        rating = providerRating.toFixed(1);
-        playlistRating = providerRating;
-      }
-      return { type: 'movie', id: m.stream_id, title: c.title, year: year,
-        imdbId: m.imdb_id || m.imdb, rating: rating, playlistRating: playlistRating,
-        badges: c.badges, rank: c.rank, poster: m.stream_icon, ext: m.container_extension, added: +m.added || 0, cat: m.category_id };
+      var c = A.clean(m.name), scores = itemRating(c, m), cats = categoryIds(m);
+      return { type: 'movie', id: m.stream_id, title: c.title, year: itemYear(c, m), releaseDate: itemReleaseDate(m),
+        imdbId: m.imdb_id || m.imdb, rating: scores.rating, playlistRating: scores.playlistRating,
+        badges: c.badges, rank: c.rank, poster: m.stream_icon || m.cover, backdrop: firstBackdrop(m), plot: m.plot || m.description || '',
+        genre: genreText(m), ext: m.container_extension, added: +m.added || 0, cat: cats[0], categoryIds: cats };
     },
     series: function (s) {
-      var c = A.clean(s.name);
-      return { type: 'series', id: s.series_id, title: c.title, year: c.year || String(s.releaseDate || '').slice(0, 4),
-        rating: s.rating && +s.rating ? (+s.rating).toFixed(1) : '', badges: c.badges, poster: s.cover,
-        backdrop: (s.backdrop_path || [])[0] || '', plot: s.plot, genre: s.genre, added: +s.last_modified || 0, cat: s.category_id };
+      var c = A.clean(s.name), scores = itemRating(c, s), cats = categoryIds(s);
+      return { type: 'series', id: s.series_id, title: c.title, year: itemYear(c, s), releaseDate: itemReleaseDate(s),
+        imdbId: s.imdb_id || s.imdb, rating: scores.rating, playlistRating: scores.playlistRating, badges: c.badges, poster: s.cover,
+        backdrop: firstBackdrop(s), plot: s.plot || s.description || '', genre: genreText(s), added: +s.last_modified || +s.added || 0, cat: cats[0], categoryIds: cats };
     },
     live: function (ch) {
       return { type: 'live', id: ch.stream_id, title: String(ch.name || '').replace(/^[A-Z]{2}:\s*/, ''), poster: ch.stream_icon, cat: ch.category_id };
@@ -628,8 +698,10 @@ var App = (function () {
       }
       return;
     }
-    var top = A.router.top();
-    if (top && top.name === 'home' && !F.modal) {
+    var top = A.router.top(), screen = top && A.screens[top.name];
+    var catalogRail = screen && /^(movies|series)$/.test(screen.railKey) ? 'rail-' + screen.railKey : null;
+    if (top && (top.name === 'home' || screen && screen.rowNavigation) && !F.modal) {
+      var activeRail = top.name === 'home' ? 'rail-home' : catalogRail;
       // Follow the actual row order even when scrolling, when the hero
       // changes height, or when a category is still loading.
       if (dir === 'up' || dir === 'down') {
@@ -640,19 +712,23 @@ var App = (function () {
         if (targetRow) {
           var last = targetRow._last;
           F.set(last && targetRow.contains(last) && last.offsetParent ? last : A.$('.track > .fc', targetRow));
-        } else if (index === 0 && dir === 'up') F.set(F.byKey('hero-dots') || F.byKey('hero-play'));
+        } else if (index === 0 && dir === 'up') F.set(F.byKey('hero-dots') || F.byKey('hero-play') || F.byKey('hero-info') || F.byKey('hero-categories'));
         return;
       }
       if (cur.parentNode.classList.contains('track')) {
         var adjacent = dir === 'left' ? cur.previousElementSibling : cur.nextElementSibling;
         if (adjacent) F.set(adjacent);
-        else if (dir === 'left') F.set(F.byKey('rail-home'));
+        else if (dir === 'left') F.set(F.byKey(activeRail));
         return;
       }
-      if (dir === 'left' && cur.getAttribute('data-key') === 'hero-play') {
-        F.set(F.byKey('rail-home'));
+      if (dir === 'left' && (cur.getAttribute('data-key') === 'hero-play' || top.name !== 'home' && A.parentWith(cur, 'discovery-actions'))) {
+        F.set(F.byKey(activeRail));
         return;
       }
+    }
+    if (dir === 'left' && catalogRail && !F.modal && A.parentWith(cur, 'cats')) {
+      F.set(F.byKey(catalogRail));
+      return;
     }
     var r = cur.getBoundingClientRect();
     var cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
@@ -680,6 +756,7 @@ var App = (function () {
       if (score < bestScore) { bestScore = score; best = e; }
     });
     if (best) {
+      if (dir === 'left' && catalogRail && !F.modal && A.parentWith(best, 'rail-zone')) best = F.byKey(catalogRail) || best;
       // satıra geri dönerken o satırda en son seçilen öğeye git
       var row = A.parentWith(best, 'mem');
       if ((dir === 'up' || dir === 'down') && row && row !== A.parentWith(cur, 'mem') && row._last && row.contains(row._last) && row._last.offsetParent) best = row._last;

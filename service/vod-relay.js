@@ -312,6 +312,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       const size = Math.min(65536, media.total);
       if (media.last + 1 < size) throw new Error('Short initial range');
       const prefix = await readPrefix(media.response, size);
+      if (probe.closed) throw new Error('Relay closed during setup');
       if (size >= 4 && prefix.readUInt32BE(0) === 0x1a45dfa3) {
         // The provider sometimes labels Matroska files as MP4. Share this
         // header only within the active relay, never in the MP4 index cache.
@@ -407,11 +408,17 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   server.listen(0, LOOPBACK);
   try { await once(server, 'listening'); } catch (error) { discardInitial(media); throw error; }
   if (probe.warmSeconds > 30) media.resumeEarly = prime;
+  const mp4Index = type === 'video/mp4' && media.index;
+  const indexInitialBytes = mp4Index ? mp4Index.next : 0;
   if (media.index && (media.index.hit || type === 'video/x-matroska')) prime();
   return {
     container: type === 'video/mp4' ? 'mp4' : 'mkv',
     frontIndexed: !!(media.index && type === 'video/mp4'),
     cacheHit: !!(media.index && media.index.hit),
+    partialCacheHit: !!(mp4Index && mp4Index.partialHit),
+    indexTotalBytes: mp4Index ? mp4Index.bytes.length : 0,
+    indexInitialBytes,
+    mediaTotalBytes: media.total,
     url: 'http://' + LOOPBACK + ':' + server.address().port + route,
     close() {
       probe.closed = true;
@@ -421,7 +428,11 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
         media.tail.closed = true;
         if (media.tail.request) media.tail.request.destroy();
       }
-      clients.forEach((_, res) => res.destroy());
+      clients.forEach((state, res) => {
+        state.closed = true;
+        if (state.request) state.request.destroy();
+        res.destroy();
+      });
       server.close();
     }
   };

@@ -29,7 +29,7 @@
   A.loadVisibleMovieRatings = function () {
     clearTimeout(movieRatingTimer);
     var entry = R.top();
-    if (!entry || !/^(home|movies|search|mylist|detail)$/.test(entry.name) || F.modal || !A.movieRatings.enabled()) return;
+    if (!entry || !/^(home|movies|movie-categories|movie-genres|search|mylist|detail)$/.test(entry.name) || F.modal || !A.movieRatings.enabled()) return;
     var screen = entry.el, nextRetry = 0;
     function visible(card) {
       if (!A.alive(entry) || entry.el !== screen || F.modal || !screen.contains(card) || !card.offsetParent) return false;
@@ -88,18 +88,52 @@
     });
   }
 
-  function preparePlayback(url, ext, seconds, render) {
-    if (!A.warmVod || !/^(mp4|mkv)$/i.test(ext) || !window.webOS || !window.webOS.service) {
+  function canWarmPlayback(ext) {
+    return A.warmVod && /^(mp4|mkv)$/i.test(ext) && window.webOS && window.webOS.service;
+  }
+
+  function preparePlayback(url, ext, seconds, render, prepared) {
+    var resumeAt = isFinite(seconds) && +seconds > 30 ? +seconds : 0;
+    if (prepared && prepared.url === url && prepared.ext === String(ext || '').toLowerCase() &&
+        prepared.resumeAt === resumeAt && prepared.attach(render)) return prepared;
+    if (!url) {
+      if (prepared) prepared.cancel();
+      if (render) render({status:'hata'});
+      return;
+    }
+    if (!canWarmPlayback(ext)) {
       if (render) previewTracks(url, ext, render);
       return;
     }
     A.cancelTrackPreview();
-    var token = previewToken;
-    stopPreview = A.warmVod(url, seconds > 30 ? seconds : 0, function (tracks) {
-      if (token !== previewToken || !render) return;
-      if (tracks) render(tracks);
-      else previewTracks(url, ext, render);
-    });
+    var token = previewToken, completed = false, result, listener;
+    function deliver() {
+      if (token !== previewToken || !completed || !listener) return;
+      var callback = listener;
+      listener = null;
+      if (result) callback(result);
+      else previewTracks(url, ext, callback);
+    }
+    var job = {
+      url:url, ext:String(ext || '').toLowerCase(), resumeAt:resumeAt,
+      attach:function (callback) {
+        if (token !== previewToken || !callback) return false;
+        listener = callback;
+        deliver();
+        return true;
+      },
+      cancel:function () { if (token === previewToken) A.cancelTrackPreview(); }
+    };
+    try {
+      stopPreview = A.warmVod(url, resumeAt, function (tracks) {
+        if (token !== previewToken || completed) return;
+        completed = true;
+        result = tracks;
+        deliver();
+      });
+    } catch (e) { completed = true; }
+    if (render) job.attach(render);
+    return job;
   }
 
   function trackCard(card, kind, item, prefix) {
@@ -251,7 +285,8 @@
   };
 
   A.playMovie = function (m, resume) {
-    R.go('player', { item: { kind: 'movie', id: m.id, ext: m.ext, title: m.title, year: m.year, imdbId: m.imdbId, badges: m.badges, sub: [m.year, A.fmtDuration(m.durSec)].filter(Boolean).join(' · '),
+    var activation = A.startupNow ? A.startupNow() : null;
+    R.go('player', { activation: activation, item: { kind: 'movie', id: m.id, ext: m.ext, title: m.title, year: m.year, imdbId: m.imdbId, badges: m.badges, sub: [m.year, A.fmtDuration(m.durSec)].filter(Boolean).join(' · '),
       poster: m.poster, backdrop: m.backdrop, resume: resume } });
   };
 
@@ -281,6 +316,7 @@
   };
 
   A.playSeries = function (s, epId, fromStart, info) {
+    var activation = A.startupNow ? A.startupNow() : null;
     function go(info) {
       var q = A.seriesQueue(info);
       if (!q.length) { A.toast('Bu dizide bölüm bulunamadı'); return; }
@@ -288,6 +324,7 @@
       if (epId != null) for (var i = 0; i < q.length; i++) if (String(q[i].id) === String(epId)) qi = i;
       var ep = q[qi];
       R.go('player', {
+        activation: activation,
         item: { kind: 'series', id: ep.id, ext: ep.ext, title: s.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
           seriesId: s.id, season: ep.season, epNum: ep.num, epTitle: ep.title, poster: s.poster, backdrop: s.backdrop, resume: !fromStart },
         queue: q, qi: qi
@@ -666,7 +703,7 @@
     });
   }
 
-  function addLangBadges(box, url, ext, seconds, episodeLabel) {
+  function addLangBadges(box, url, ext, seconds, episodeLabel, prepared) {
     box.innerHTML = '<span class="badge line">Ses ve altyazı okunuyor…</span>';
     preparePlayback(url, ext, seconds, function (pr) {
       if (!box.offsetParent) return;
@@ -679,7 +716,12 @@
       else if (!badges.some(function (b) { return b.text.indexOf('altyazı') >= 0; })) badges.push({ text: 'Gömülü altyazı var' });
       box.innerHTML = (episodeLabel ? '<span class="badge line">' + esc(episodeLabel) + '</span>' : '') +
         badges.map(function (b) { return '<span class="badge' + (b.tr ? ' ok' : '') + '">' + esc(b.text) + '</span>'; }).join('');
-    });
+    }, prepared);
+  }
+
+  function movieResumeAt(saved) {
+    var seconds = saved && +saved.t, duration = saved && +saved.dur;
+    return isFinite(seconds) && isFinite(duration) && seconds > 30 && seconds < duration * 0.95 ? seconds : 0;
   }
 
   A.screens.detail = {
@@ -689,7 +731,7 @@
         '<div class="vs" style="left:0; top:0; width:1920px; height:1080px;" data-toppad="70"><div class="vtrack"><div class="dbody"></div></div></div>';
       el.appendChild(loadingEl());
       var body = A.$('.dbody', el), bg = A.$('.bgimg', el);
-      var base = p.item || {};
+      var base = p.item || {}, moviePreparation = null;
       if (base.backdrop) bg.style.backgroundImage = 'url("' + A.img(base.backdrop, 'w1280') + '")';
 
       function done() {
@@ -701,9 +743,18 @@
       }
 
       if (p.type === 'movie') {
+        // Start the same relay preparation while the provider loads movie
+        // details. The badge renderer attaches to it once metadata agrees.
+        if (p.id != null && (base.id == null || String(base.id) === String(p.id)) && canWarmPlayback(base.ext)) {
+          var earlyUrl = A.streamUrl('movie', p.id, base.ext);
+          if (earlyUrl) moviePreparation = preparePlayback(earlyUrl, base.ext, movieResumeAt(A.progress.get('m' + p.id)));
+        }
         A.api({ action: 'get_vod_info', vod_id: p.id }, function (err, d) {
-          if (!A.alive(entry)) return;
-          if (err || !d || !d.info) { body.innerHTML = '<div class="empty" style="padding:200px 110px">Bilgi alınamadı: ' + esc(err || '') + '</div>'; done(); return; }
+          if (!A.alive(entry) || entry.el !== el) return;
+          if (err || !d || !d.info) {
+            if (moviePreparation) moviePreparation.cancel();
+            body.innerHTML = '<div class="empty" style="padding:200px 110px">Bilgi alınamadı: ' + esc(err || '') + '</div>'; done(); return;
+          }
           renderMovie(d);
           done();
         });
@@ -767,13 +818,13 @@
         }
         var pr = A.progress.get('m' + it.id);
         var btns = A.$('.dbtns', body);
-        var resumable = pr && pr.t > 30 && pr.dur && pr.t < pr.dur * 0.95;
+        var resumeAt = movieResumeAt(pr), resumable = resumeAt > 30;
         btns.appendChild(btn(A.icon.play, resumable ? 'Devam et · ' + A.fmtTime(pr.t) : 'İzle', 'd-play', function () { A.playMovie(it, true); }, 'acc'));
         if (resumable) btns.appendChild(btn(A.icon.replay, 'Baştan izle', 'd-restart', function () { A.progress.put('m' + it.id, null); A.playMovie(it, false); }));
         if (i.youtube_trailer) btns.appendChild(trailerBtn(i.youtube_trailer));
         btns.appendChild(favBtn(it));
         addRemoveButton(btns, 'm' + it.id);
-        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', it.id, it.ext), it.ext, resumable ? pr.t : 0);
+        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', it.id, it.ext), it.ext, resumeAt, null, moviePreparation);
         // benzer içerikler: aynı kategoriden
         var catId = md.category_id || base.cat;
         if (catId) {
@@ -888,9 +939,12 @@
           '<div class="vs" style="left:580px; top:0; width:1340px; height:1080px;" data-toppad="60"><div class="vtrack" style="padding-left:20px"><div class="gtitle t-l nt" style="margin:60px 0 30px"></div><div class="grid"></div></div></div>';
         var catsBox = A.$('.cats', el), grid = A.$('.grid', el), gtitle = A.$('.gtitle', el);
         var timer = null, shown = null;
+        var restoreGrid = restore && entry.focusKey && entry.focusKey.charAt(0) === 'g';
+
+        function focusCategory(c) { F.set(F.byKey('cat-' + (c && c.id)) || F.byKey('rail-' + railKey)); }
 
         function showCat(c) {
-          if (shown === c.id) return;
+          if (!A.alive(entry) || entry.el !== el || shown === c.id) return;
           shown = c.id;
           entry.state.cat = c.id;
           A.$$('.cat', catsBox).forEach(function (x) { x.classList.toggle('on', x.getAttribute('data-id') === String(c.id)); });
@@ -899,9 +953,13 @@
           A.$('.vtrack', grid.parentNode.parentNode)._off = 0;
           grid.parentNode.style.transform = 'translateY(0)';
           A.loadList(type, c.id, function (err, list) {
-            if (!A.alive(entry) || shown !== c.id) return;
+            if (!A.alive(entry) || entry.el !== el || shown !== c.id) return;
             grid.innerHTML = '';
-            if (err) { grid.innerHTML = '<div class="empty">Yüklenemedi: ' + esc(err) + '</div>'; return; }
+            if (err) {
+              grid.innerHTML = '<div class="empty">Yüklenemedi: ' + esc(err) + '</div>';
+              if (restoreGrid) { restoreGrid = false; focusCategory(c); }
+              return;
+            }
             if (type !== 'live') list = list.slice().sort(function (a, b) { return b.added - a.added; });
             var total = list.length;
             list = list.slice(0, type === 'live' ? 400 : 240);
@@ -920,13 +978,17 @@
             if (!list.length) grid.innerHTML = '<div class="empty">Bu kategoride içerik yok.</div>';
             if (total > list.length) grid.appendChild(h('div', 'empty', 'İlk ' + list.length + ' / ' + total + ' gösteriliyor · tamamı için Ara'));
             A.lazy();
-            if (restore && entry.focusKey && entry.focusKey.charAt(0) === 'g') { var e = F.byKey(entry.focusKey); if (e) F.set(e); restore = false; }
+            if (restoreGrid) {
+              restoreGrid = false;
+              var e = F.byKey(entry.focusKey);
+              if (e) F.set(e); else focusCategory(c);
+            }
           });
         }
 
         A.loadCats(type, function (err, cats) {
-          if (!A.alive(entry)) return;
-          if (err) { catsBox.innerHTML = '<div class="empty" style="padding:30px">Kategoriler alınamadı</div>'; return; }
+          if (!A.alive(entry) || entry.el !== el) return;
+          if (err) { catsBox.innerHTML = '<div class="empty" style="padding:30px">Kategoriler alınamadı</div>'; focusCategory(); return; }
           cats.forEach(function (c) {
             var e = h('div', 'cat', esc(c.name));
             e.setAttribute('data-id', c.id);
@@ -935,16 +997,260 @@
             catsBox.appendChild(e);
           });
           var start = cats.filter(function (c) { return String(c.id) === String(entry.state.cat); })[0] || cats[0];
+          var waitForGrid = restoreGrid && start;
           if (start) showCat(start);
-          if (restore && entry.focusKey && entry.focusKey.charAt(0) === 'g') return; // ızgara yüklenince odaklanır
-          F.set(F.byKey('cat-' + (start && start.id)) || F.all()[0]);
+          if (waitForGrid) return; // restore after the grid is populated, even from a synchronous cache hit
+          focusCategory(start);
         });
       }
     };
   }
-  A.screens.movies = browse('movie', 'movies');
-  A.screens.series = browse('series', 'series');
+  A.screens['movie-categories'] = browse('movie', 'movies');
+  A.screens['series-categories'] = browse('series', 'series');
   A.screens.live = browse('live', 'live');
+
+  // ---------------------------------------------------------------- Movies and series discovery
+
+  var genreColors = {
+    Action:'#9d3745', Adventure:'#276d67', Animation:'#69529b', Comedy:'#9c531e', Crime:'#485675',
+    Documentary:'#315e70', Drama:'#694760', Family:'#407043', Fantasy:'#584a89', History:'#80572c',
+    Horror:'#713147', Kids:'#287088', Music:'#893f79', Mystery:'#424d82', News:'#416778',
+    Reality:'#83543c', Romance:'#a2485f', 'Science Fiction':'#3c5b96', Soap:'#894b75',
+    'Talk Show':'#846337', Thriller:'#65514d', Sports:'#3c735b', War:'#52623d', Western:'#92572f'
+  };
+
+  A.discoveryUI = {
+    genreCard: function (type, genre, key, compact) {
+      var poster = '';
+      (genre.items || []).some(function (item) { poster = A.img(item.poster, 'w342'); return !!poster; });
+      var tile = h('div', 'genre-tile' + (compact ? ' compact' : ''),
+        '<div class="genre-copy"><div class="genre-name nt">' + esc(genre.name) + '</div>' +
+        (compact ? '<div class="genre-type">' + (type === 'movie' ? 'Filmler' : 'Diziler') + '</div>' : '') + '</div>' +
+        '<div class="genre-art' + (poster ? '' : ' no-art') + '"' + (poster ? ' data-bg="' + esc(poster) + '"' : '') + '>' +
+        (poster ? '' : A.icon[type === 'movie' ? 'film' : 'series']) + '</div>');
+      tile.style.backgroundColor = genreColors[genre.name] || '#465d77';
+      return A.fc(tile, key, function () { F.set(tile); R.go(type + '-genres', { genre: genre.name }); });
+    }
+  };
+
+  function discoveryArtwork(art, item, detail, type) {
+    detail = detail || {};
+    var backdrop = A.img(detail.backdrop, 'w1280') || A.img(item && item.backdrop, 'w1280');
+    var poster = A.img(item && item.poster, 'w500');
+    var image = h('img', 'discovery-image');
+    var fallback = h('div', 'discovery-art-fallback', A.icon[type === 'movie' ? 'film' : 'series']);
+    art.appendChild(fallback);
+    function noImage() {
+      art.classList.add('art-empty');
+      image.style.display = 'none';
+    }
+    image.setAttribute('alt', '');
+    var usePoster = !backdrop;
+    art.classList.toggle('portrait', usePoster);
+    image.onerror = function () {
+      if (!usePoster && poster) {
+        usePoster = true;
+        art.classList.add('portrait');
+        image.setAttribute('src', poster);
+      } else noImage();
+    };
+    if (backdrop || poster) {
+      art.appendChild(image);
+      image.setAttribute('src', backdrop || poster);
+    } else noImage();
+  }
+
+  function discoveryLanding(type, railKey) {
+    return {
+      rail: true, railKey: railKey, rowNavigation: true,
+      render: function (el, p, entry, restore) {
+        entry.waitFocus = true;
+        entry.state = entry.state || {};
+        var state = entry.state;
+        var featureInfo = state.featureInfo || (state.featureInfo = Object.create(null));
+        var requested = Object.create(null), detailTimer, focusTimer;
+        var items = [], current = 0, catalogReady = false, loadingTouched = false;
+        el.innerHTML = '<div class="vs discovery-vs" data-toppad="70"><div class="vtrack discovery-track">' +
+          '<div class="discovery-feature"></div><div class="rows"></div></div></div>';
+        var feature = A.$('.discovery-feature', el), rows = A.$('.rows', el);
+
+        function alive() { return A.alive(entry) && entry.el === el; }
+
+        function requestFeatureInfo(item) {
+          clearTimeout(detailTimer);
+          if (type !== 'movie' || !item || (item.backdrop && item.plot) || requested[item.id] || featureInfo[item.id]) return;
+          detailTimer = setTimeout(function () {
+            if (!alive() || items[current] !== item || !F.cur || !feature.contains(F.cur) || F.cur.getAttribute('data-key') === 'hero-categories') return;
+            requested[item.id] = true;
+            A.api({ action: 'get_vod_info', vod_id: item.id }, function (err, data) {
+              if (err || !data || !data.info || !alive()) return;
+              var info = data.info;
+              featureInfo[item.id] = { backdrop: Array.isArray(info.backdrop_path) ? info.backdrop_path[0] : info.backdrop_path,
+                plot: info.plot || info.description, genre: info.genre };
+              if (items[current] === item) showFeature(current);
+            });
+          }, 500);
+        }
+
+        function showFeature(index, status, preferDetails) {
+          clearTimeout(detailTimer);
+          var item = items[index];
+          current = index;
+          var focusedKey = F.cur && feature.contains(F.cur) ? F.cur.getAttribute('data-key') : null;
+          if (preferDetails && item) focusedKey = 'hero-info';
+          if (item) state.heroId = item.id;
+          var extra = item && featureInfo[item.id] || {};
+          var genre = item && (extra.genre || item.genre);
+          if (Array.isArray(genre)) genre = genre.join(', ');
+          var meta = item ? [item.year, item.rating ? '★ ' + item.rating : '', genre].filter(Boolean).map(esc).join('<span class="sep"></span>') : '';
+          var plot = item && (extra.plot || item.plot);
+          feature.innerHTML = '<div class="discovery-art"></div><div class="discovery-copy">' +
+            '<h2 class="discovery-latest">' + (type === 'movie' ? 'En yeni filmler' : 'En yeni diziler') + '</h2>' +
+            '<h1 class="discovery-title clamp2' + (item ? ' nt' : ' discovery-status') + '">' + esc(item ? item.title : status || 'Yükleniyor…') + '</h1>' +
+            (item ? '<div class="meta discovery-meta nt">' + meta + '</div>' + (plot ? '<p class="discovery-plot clamp2 nt">' + esc(plot) + '</p>' : '') : '') +
+            '<div class="discovery-actions"></div></div>';
+          discoveryArtwork(A.$('.discovery-art', feature), item, extra, type);
+          var copy = A.$('.discovery-copy', feature), actions = A.$('.discovery-actions', copy), buttons = [];
+          if (item) buttons.push(A.fc(h('span', 'btn discovery-detail', A.icon.info + 'Detaylar'), 'hero-info', function () { A.openItem(item); }));
+          buttons.push(A.fc(h('span', 'btn discovery-categories', 'Kategoriler'), 'hero-categories', function () { R.go(type + '-categories'); }));
+          var dots;
+          if (item) {
+            dots = A.fc(h('div', 'dots'), 'hero-dots');
+            dots.setAttribute('data-top', '1');
+            dots.setAttribute('aria-label', 'Carousel pages ' + (index + 1) + ' / ' + items.length);
+            items.forEach(function (it, j) {
+              var dot = h('i', j === index ? 'on' : '');
+              dot.addEventListener('click', function (e) {
+                e.stopPropagation();
+                F.set(dots);
+                if (j !== current) showFeature(j);
+              });
+              dots.appendChild(dot);
+            });
+            dots.onfocusx = function () { requestFeatureInfo(item); };
+            dots.onnav = function (dir) {
+              if (dir === 'left' || dir === 'right') {
+                if (items.length > 1) showFeature((current + (dir === 'left' ? -1 : 1) + items.length) % items.length);
+                return true;
+              }
+              if (dir === 'up') { F.set(F.byKey(state.buttonKey) || buttons[0]); return true; }
+              return false;
+            };
+            copy.appendChild(dots);
+          }
+          buttons.forEach(function (button, j) {
+            button.setAttribute('data-top', '1');
+            actions.appendChild(button);
+            button.onfocusx = function () {
+              state.buttonKey = button.getAttribute('data-key');
+              if (state.buttonKey === 'hero-info') requestFeatureInfo(item); else clearTimeout(detailTimer);
+            };
+            button.onblurx = function () { if (!catalogReady) loadingTouched = true; };
+            button.onnav = function (dir) {
+              if (!catalogReady) loadingTouched = true;
+              if (dir === 'down' && dots) { F.set(dots); return true; }
+              if (dir === 'right') { if (buttons[j + 1]) F.set(buttons[j + 1]); return true; }
+              if (dir === 'left' && j > 0) { F.set(buttons[j - 1]); return true; }
+              return false;
+            };
+          });
+          buttons[0].setAttribute('data-autofocus', '1');
+          if (focusedKey) F.set(F.byKey(focusedKey) || buttons[0], { noScroll: true });
+        }
+
+        showFeature(0);
+        if (!restore) focusTimer = setTimeout(function () { if (alive()) A.restoreFocus(entry, false); }, 0);
+        entry.discoveryCleanup = function () { clearTimeout(detailTimer); clearTimeout(focusTimer); };
+        function showCatalog(err, catalog) {
+          if (!alive()) return;
+          clearTimeout(focusTimer);
+          var preferDetails = !restore && !loadingTouched && F.cur && feature.contains(F.cur);
+          catalogReady = true;
+          if (err || !catalog) {
+            showFeature(0, 'İçerik yüklenemedi');
+          } else {
+            state.catalogSnapshot = catalog;
+            items = (catalog.latest || []).slice(0, 5);
+            var savedIndex = 0;
+            items.some(function (item, i) { if (String(item.id) === String(state.heroId)) { savedIndex = i; return true; } return false; });
+            showFeature(savedIndex, 'Bu kategoride içerik yok.', preferDetails);
+            var picks = (catalog.picks || []).slice(0, 30);
+            if (picks.length) rows.appendChild(rowEl(catalog.trending ? (type === 'movie' ? 'Trend filmler' : 'Trend diziler') : 'Son çıkanlardan seçkiler',
+              picks.map(function (item) { return posterCard(item, 'pick-' + item.id, true); }), 'discovery-picks'));
+            var genres = catalog.genres || [];
+            for (var i = 0; i < genres.length; i += 4) {
+              rows.appendChild(rowEl(i ? '' : 'Türe göre göz at', genres.slice(i, i + 4).map(function (genre) {
+                return A.discoveryUI.genreCard(type, genre, 'genre-' + genre.name, false);
+              }), 'genre-row' + (i ? ' genre-next' : '')));
+            }
+          }
+          if (!F.cur || !F.cur.offsetParent) A.restoreFocus(entry, restore);
+          A.lazy();
+        }
+        if (restore && state.catalogSnapshot) showCatalog(null, state.catalogSnapshot);
+        else A.discovery.load(type, showCatalog);
+      },
+      leave: function (entry) { if (entry.discoveryCleanup) entry.discoveryCleanup(); }
+    };
+  }
+
+  function discoveryGenre(type, railKey) {
+    return {
+      rail: true, railKey: railKey, rowNavigation: true,
+      render: function (el, p, entry, restore) {
+        entry.waitFocus = true;
+        entry.state = entry.state || {};
+        el.innerHTML = '<div class="vs discovery-vs" data-toppad="60"><div class="vtrack discovery-track genre-results">' +
+          '<div class="genre-results-head"><h2>' + (type === 'movie' ? 'Filmler' : 'Diziler') + '</h2><h1 class="t-xl nt">' + esc(p.genre) + '</h1></div>' +
+          '<div class="rows"></div><div class="genre-status">Yükleniyor…</div></div></div>';
+        var rows = A.$('.rows', el), status = A.$('.genre-status', el), items = [], shown = 0, moreRow;
+        function alive() { return A.alive(entry) && entry.el === el; }
+        function appendPage(limit) {
+          if (moreRow) { rows.removeChild(moreRow); moreRow = null; }
+          var first;
+          for (var i = shown; i < limit; i += 8) {
+            var cards = items.slice(i, Math.min(i + 8, limit)).map(function (item) { return posterCard(item, 'genre-item-' + item.id, true); });
+            if (!first) first = cards[0];
+            rows.appendChild(rowEl('', cards, 'discovery-result-row'));
+          }
+          shown = entry.state.shown = limit;
+          if (shown < items.length) {
+            var more = A.fc(h('span', 'btn', 'Daha fazla göster'), 'genre-more', function () {
+              var next = appendPage(Math.min(shown + 48, items.length));
+              if (next) F.set(next);
+              A.lazy();
+            });
+            moreRow = rowEl('', [more], 'discovery-more-row');
+            rows.appendChild(moreRow);
+          }
+          return first;
+        }
+        function showItems(err, snapshot) {
+          if (!alive()) return;
+          if (!snapshot || !snapshot.length) {
+            status.textContent = err ? 'İçerik yüklenemedi' : 'Tür bulunamadı';
+            F.set(F.byKey('rail-' + railKey));
+            return;
+          }
+          status.classList.add('hidden');
+          items = entry.state.genreSnapshot = snapshot;
+          appendPage(Math.min(entry.state.shown || 48, items.length));
+          if (!F.cur || !F.cur.offsetParent) A.restoreFocus(entry, restore);
+          A.lazy();
+        }
+        if (restore && entry.state.genreSnapshot) showItems(null, entry.state.genreSnapshot);
+        else A.discovery.load(type, function (err, catalog) {
+          var genre = !err && catalog && (catalog.genres || []).filter(function (group) { return group.name === p.genre; })[0];
+          showItems(err, genre && genre.items);
+        });
+      }
+    };
+  }
+
+  A.screens.movies = discoveryLanding('movie', 'movies');
+  A.screens.series = discoveryLanding('series', 'series');
+  A.screens['movie-genres'] = discoveryGenre('movie', 'movies');
+  A.screens['series-genres'] = discoveryGenre('series', 'series');
 
   // ---------------------------------------------------------------- listem
 
@@ -962,28 +1268,50 @@
 
   // ---------------------------------------------------------------- arama
 
-  var index = null, indexLoading = false, indexWaiters = [];
+  var searchIndex = null;
+  A.clearSearchIndex = function () { searchIndex = null; };
   function loadIndex(cb) {
-    if (index) { cb(index); return; }
-    indexWaiters.push(cb);
-    if (indexLoading) return;
-    indexLoading = true;
-    var out = { movie: [], series: [], live: [] }, types = ['movie', 'series', 'live'], i = 0;
+    if (!searchIndex || searchIndex.account !== A.creds) searchIndex = {account:A.creds, movie:null, series:null, live:null, pending:false, waiters:[]};
+    var state = searchIndex;
+    if (state.movie && state.series && state.live) { cb(state, false, false); return; }
+    state.waiters.push(cb);
+    if (state.pending) { cb(state, false, true); return; }
+    state.pending = true;
+    var types = ['movie', 'series', 'live'], i = 0;
+    function progress() { state.waiters.slice().forEach(function (f) { f(state, false, true); }); }
+    progress();
     (function next() {
+      if (state !== searchIndex || state.account !== A.creds) return;
       if (i >= types.length) {
-        index = out;
-        indexLoading = false;
-        indexWaiters.forEach(function (f) { f(index); });
-        indexWaiters = [];
+        var waiters = state.waiters;
+        state.pending = false;
+        state.waiters = [];
+        var failed = !(state.movie && state.series && state.live);
+        waiters.forEach(function (f) { f(state, failed, false); });
         return;
       }
       var t = types[i++];
-      A.loadCats(t, function () {
-        var names = {};
-        (A.cats[t] || []).forEach(function (c) { names[c.id] = c.name; });
-        A.loadList(t, null, function (err, list) {
-          if (!err && list) out[t] = list.map(function (it) { it.catName = names[it.cat] || ''; return { n: A.norm(it.title), it: it }; });
-          A.dropCache(t === 'movie' ? 'get_vod_streams' : t === 'series' ? 'get_series' : 'get_live_streams');
+      if (state[t]) { next(); return; }
+      if (t !== 'live') {
+        A.discovery.load(t, function (err, catalog) {
+          if (!err && state === searchIndex && state.account === A.creds) { state[t] = catalog; progress(); }
+          next();
+        });
+        return;
+      }
+      A.loadCats('live', function (err, categories) {
+        if (state !== searchIndex || state.account !== A.creds) return;
+        if (err) { next(); return; }
+        var names = Object.create(null);
+        (categories || A.cats.live || []).forEach(function (c) { names[c.id] = c.name; });
+        A.loadList('live', null, function (error, list) {
+          if (state !== searchIndex || state.account !== A.creds) return;
+          if (!error && list) {
+            list.forEach(function (it) { it.catName = names[it.cat] || ''; it.searchName = A.norm(it.title); });
+            state.live = list;
+            A.dropCache('get_live_streams', true);
+            progress();
+          }
           next();
         });
       });
@@ -993,11 +1321,11 @@
   function searchIn(list, q) {
     var starts = [], words = [], contains = [];
     for (var i = 0; i < list.length; i++) {
-      var n = list[i].n, p = n.indexOf(q);
+      var item = list[i], n = item.searchName || A.norm(item.title), p = n.indexOf(q);
       if (p < 0) continue;
-      if (p === 0) starts.push(list[i].it);
-      else if (n.charAt(p - 1) === ' ') words.push(list[i].it);
-      else contains.push(list[i].it);
+      if (p === 0) starts.push(item);
+      else if (n.charAt(p - 1) === ' ') { if (words.length < 30) words.push(item); }
+      else if (contains.length < 30) contains.push(item);
       if (starts.length >= 30) break;
     }
     return starts.concat(words, contains).slice(0, 30);
@@ -1005,12 +1333,14 @@
 
   A.screens.search = {
     rail: true,
-    render: function (el, p, entry) {
+    render: function (el, p, entry, restore) {
       entry.state = entry.state || { q: '' };
+      var restoreResults = restore !== false && /^r-/.test(entry.focusKey || '') && entry.state.q.trim().length >= 2;
+      if (restoreResults) entry.waitFocus = true;
       el.innerHTML = '<div class="kbdpanel"><div class="sfield">' +
         '<div class="search-display"></div><input class="search-native hidden nt" type="text" maxlength="160" autocomplete="off">' +
         '</div><div class="search-voice"></div><div class="keys"></div>' +
-        '<div class="dim" style="margin-top:22px; font-size:24px;">Film, dizi ve kanal adlarında arar.</div></div>' +
+        '<div class="dim" style="margin-top:22px; font-size:24px;">Film, dizi ve kanal adlarını veya türleri ara.</div></div>' +
         '<div class="vs" style="left:840px; top:0; width:1080px; height:1080px;" data-toppad="40"><div class="vtrack" style="padding-left:20px"><div class="results" style="padding-top:64px"></div></div></div>';
       var field = A.$('.search-display', el), input = A.$('.search-native', el);
       var keys = A.$('.keys', el), results = A.$('.results', el), timer = null, composing = false;
@@ -1070,19 +1400,41 @@
           run();
         }
       });
+      var querySerial = 0;
       function run() {
+        var serial = ++querySerial;
         var q = A.norm(entry.state.q.trim());
         if (q.length < 2) { results.innerHTML = '<div class="empty">En az 2 harf yaz.</div>'; return; }
-        if (!index) results.innerHTML = '<div class="empty">Arşiv hazırlanıyor… (ilk aramada birkaç saniye sürer)</div>';
-        loadIndex(function (ix) {
-          if (!A.alive(entry) || A.norm(entry.state.q.trim()) !== q) return;
-          results.innerHTML = '';
-          var groups = [['Diziler', searchIn(ix.series, q)], ['Filmler', searchIn(ix.movie, q)], ['Canlı TV', searchIn(ix.live, q)]];
-          var any = false;
-          groups.forEach(function (g) {
-            if (!g[1].length) return;
+        results.innerHTML = '';
+        var drawn = {}, any = false, genreRow = null, loading = null;
+        loadIndex(function (ix, failed, pending) {
+          if (!A.alive(entry) || entry.el !== el || querySerial !== serial || A.norm(entry.state.q.trim()) !== q) return;
+          var genreCards = [];
+          ['movie','series'].forEach(function (type) {
+            if (!ix[type] || drawn[type]) return;
+            A.discovery.matchGenres(ix[type], q).forEach(function (genre) {
+              genreCards.push(A.discoveryUI.genreCard(type, genre, 'r-genre-' + type + '-' + genre.name, true));
+            });
+          });
+          if (genreCards.length) {
             any = true;
-            var row = rowEl(g[0] + ' · ' + g[1].length, g[1].map(function (it) {
+            if (!genreRow) {
+              genreRow = rowEl('Türler', genreCards, 'genre-search-row');
+              A.$('.hs', genreRow).setAttribute('data-lpad', '0');
+              results.appendChild(genreRow);
+            } else {
+              var track = A.$('.track', genreRow);
+              genreCards.forEach(function (card) { track.appendChild(card); });
+            }
+          }
+          [['series','Diziler'], ['movie','Filmler'], ['live','Canlı TV']].forEach(function (g) {
+            var type = g[0];
+            if (!ix[type] || drawn[type]) return;
+            drawn[type] = true;
+            var matches = searchIn(type === 'live' ? ix.live : ix[type].items, q);
+            if (!matches.length) return;
+            any = true;
+            var row = rowEl(g[1] + ' · ' + matches.length, matches.map(function (it) {
               if (it.type === 'live') {
                 var c = h('div', 'pc sm', '<div class="im" style="background-size:contain; background-color:#1b1d23"' + (A.img(it.poster, 'w185') ? ' data-bg="' + esc(it.poster) + '"' : '') + '></div><div class="pt nt">' + esc(it.title) + '</div><div class="pm nt">' + esc(it.catName) + '</div>');
                 return A.fc(c, 'r-' + it.type + it.id, function () { A.playLive(it); });
@@ -1093,7 +1445,11 @@
             A.$('.hs', row).setAttribute('data-lpad', '0');
             results.appendChild(row);
           });
-          if (!any) results.innerHTML = '<div class="empty">"' + esc(entry.state.q) + '" için sonuç yok.</div>';
+          if (!any && pending && !loading) { loading = h('div', 'empty', 'Arşiv hazırlanıyor… (ilk aramada birkaç saniye sürer)'); results.appendChild(loading); }
+          if (loading && (any || !pending)) { results.removeChild(loading); loading = null; }
+          if (!pending && !any && !failed) results.innerHTML = '<div class="empty">"' + esc(entry.state.q) + '" için sonuç yok.</div>';
+          if (!pending && failed) results.appendChild(h('div', 'empty', 'Bazı sonuçlar yüklenemedi.'));
+          if (restoreResults && (!pending || F.byKey(entry.focusKey))) { restoreResults = false; entry.waitFocus = false; A.restoreFocus(entry, true); }
           A.lazy();
         });
       }

@@ -2,6 +2,28 @@
 (function (A) {
   'use strict';
 
+  function byteCount(value) {
+    return typeof value === 'number' && isFinite(value) && value >= 0 && value <= 9007199254740991 && Math.floor(value) === value;
+  }
+
+  function indexDiagnostics(result) {
+    var out = {};
+    if (typeof result.partialCacheHit === 'boolean') out.partialCacheHit = result.partialCacheHit ? 1 : 0;
+    if (byteCount(result.indexTotalBytes)) out.indexTotalBytes = result.indexTotalBytes;
+    if (byteCount(result.indexInitialBytes) && byteCount(result.indexTotalBytes) && result.indexInitialBytes <= result.indexTotalBytes) {
+      out.indexInitialBytes = result.indexInitialBytes;
+    }
+    if (byteCount(result.mediaTotalBytes)) out.mediaTotalBytes = result.mediaTotalBytes;
+    return out;
+  }
+
+  function currentStartup() {
+    var entry = A.router && A.router.top && A.router.top();
+    var records = window.__velvoStartup;
+    if (entry && entry.name === 'player' && Array.isArray(records)) return records[records.length - 1];
+    return null;
+  }
+
   function open(url, container, onReady, fastStart, warmSeconds) {
     if (!window.webOS || !window.webOS.service || (container !== 'mkv' && container !== 'mp4')) {
       onReady(null);
@@ -39,7 +61,7 @@
         if (ready) return;
         ready = true;
         clearTimeout(deadline);
-        onReady(result.url, !!result.cacheHit, result.container, result.frontIndexed);
+        onReady(result.url, !!result.cacheHit, result.container, result.frontIndexed, indexDiagnostics(result));
       },
       onFailure: fail
     });
@@ -51,7 +73,7 @@
   var warm;
   A.warmVod = function (url, seconds, callback) {
     if (warm) warm.stop();
-    var job = warm = {}, timer, cancelScan, closeRelay, consumer, local, hit, kind, frontIndexed, handedOff;
+    var job = warm = {}, timer, cancelScan, closeRelay, consumer, local, hit, kind, frontIndexed, diagnostics, handedOff;
     function close() {
       if (warm === job) warm = null;
       clearTimeout(timer);
@@ -64,7 +86,7 @@
       if (consumer) {
         if (handedOff) return;
         handedOff = true;
-        consumer(local, hit, kind, frontIndexed);
+        consumer(local, hit, kind, frontIndexed, diagnostics);
       } else {
         if (!local) close();
         callback(tracks);
@@ -87,12 +109,13 @@
       return close;
     };
     timer = setTimeout(close, 60000);
-    closeRelay = open(url, 'mp4', function (source, reused, container, front) {
+    closeRelay = open(url, 'mp4', function (source, reused, container, front, metrics) {
       if (job.closed) return;
       local = source;
       hit = reused;
       kind = container;
       frontIndexed = front;
+      diagnostics = metrics;
       if (!source || consumer) { deliver(null); return; }
       cancelScan = A.readRelayTracks(source, kind, function (tracks) {
         if (job.closed) return;
@@ -107,8 +130,22 @@
   };
 
   A.openVodRelay = function (url, container, onReady, fastStart, resumeAt) {
-    if (warm && warm.url === url) return warm.claim(onReady);
+    var record = currentStartup(), claimed = !!(warm && warm.url === url);
+    function ready(source, hit, kind, front, diagnostics) {
+      // The browsing warm-up has no playback record until claimed. Attach
+      // the sanitized snapshot only to the current consumer's startup.
+      if (record && currentStartup() === record && source && kind === 'mp4') {
+        var metrics = diagnostics || {};
+        metrics.cacheHit = hit ? 1 : 0;
+        metrics.warmClaim = claimed ? 1 : 0;
+        if (typeof front === 'boolean') metrics.frontIndexed = front ? 1 : 0;
+        record.mp4Relay = metrics;
+      }
+      if (arguments.length === 1) onReady(source);
+      else onReady(source, hit, kind, front);
+    }
+    if (claimed) return warm.claim(ready);
     if (warm) warm.stop();
-    return open(url, container, onReady, fastStart, resumeAt || undefined);
+    return open(url, container, ready, fastStart, resumeAt || undefined);
   };
 }(App));

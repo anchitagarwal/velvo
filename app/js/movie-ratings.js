@@ -6,7 +6,7 @@
   var apiKey = A.store.get(KEY, '');
   var cache = A.store.get(CACHE, {}) || {};
   var inflight = Object.create(null), outstanding = 0, blockedUntil = 0, generation = 0;
-  var catalogAccount, catalog = Object.create(null), metadataPending = false;
+  var catalogAccount, catalog = Object.create(null), metadataPending = false, catalogRevision = 0;
   var day = 86400000;
 
   function normalize(s) {
@@ -265,6 +265,7 @@
     if (catalogAccount !== A.creds) {
       catalogAccount = A.creds;
       catalog = Object.create(null);
+      catalogRevision++;
     }
     return item.id == null ? '' : String(item.id) + '|' + item.title + '|' + item.year;
   }
@@ -288,6 +289,9 @@
     var target = {title:cleaned.title || item.title, year:year, imdbId:id};
     var key = catalogKey(item);
     if (key) {
+      var before = catalog[key] && lookup(catalog[key].item);
+      var after = lookup(target);
+      if (after.key !== (before ? before.key : lookup(item).key)) catalogRevision++;
       catalog[key] = {item:lookup(target).key ? target : item, until:Date.now() + day};
       var keys = Object.keys(catalog);
       if (keys.length > 400) delete catalog[keys[0]];
@@ -297,6 +301,19 @@
 
   A.movieRatings = {
     enabled: function () { return !!apiKey; },
+    // A small fingerprint of scores that can affect ranking. Expired hits,
+    // key removal and provider IMDb-ID discoveries also change the snapshot.
+    rankingRevision: function () {
+      if (!apiKey) return 'disabled';
+      var now = Date.now();
+      return String(catalogRevision) + '|' + Object.keys(cache).filter(function (key) {
+        var record = cache[key];
+        return record && record.until > now && record.scores && +record.scores.imdb > 0;
+      }).map(function (key) {
+        var record = cache[key];
+        return key + ':' + record.scores.imdb + ':' + (record.title || '');
+      }).join('|');
+    },
     fromDetails: fromDetails,
     // Snapshot the available scores once per row. Network responses update
     // badges without moving a card while the viewer is navigating.

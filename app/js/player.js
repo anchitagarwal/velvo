@@ -982,7 +982,7 @@
     selectSub(recovery.subtitle, function (err) { if (err) P.subSel = -1; labels(); });
   }
 
-  function load(item) {
+  function load(item, activation) {
     cancelOnlineSubtitle();
     P.readTracks = null;
     if (P.cancelProbe) P.cancelProbe();
@@ -1013,7 +1013,7 @@
     if (P.stopStats) P.stopStats();
     P.v.pause(); P.v.removeAttribute('src'); P.v.load();
     closeVodRelay();
-    P.stopStats = A.trackStartup && item.kind !== 'live' ? A.trackStartup(P.v) : null;
+    P.stopStats = A.trackStartup && item.kind !== 'live' ? A.trackStartup(P.v, activation) : null;
     function startVideo(relayUrl) {
       if (P.loadRequest !== request) return;
       P.usingRelay = !!relayUrl;
@@ -1030,6 +1030,7 @@
       // track index. Ask the relay for those same bytes once metadata loads.
       var saved = item.resume && A.progress && A.progress.get((item.kind === 'movie' ? 'm' : 'e') + item.id);
       var resumeAt = saved && saved.t > 30 && saved.t < saved.dur * 0.95 ? saved.t : 0;
+      if (P.stopStats && P.stopStats.setResumeTarget) P.stopStats.setResumeTarget(resumeAt);
       var started = false;
       var prepare = function (container, scan) {
         if (!A.openVodRelay || request !== P.loadRequest) return false;
@@ -1063,12 +1064,13 @@
   }
 
   function playQueue(i) {
+    var activation = A.startupNow ? A.startupNow() : null;
     saveProgress(true);
     var ep = P.queue[i], base = P.item;
     P.qi = i;
     closePop(true);
     load({ kind: 'series', id: ep.id, ext: ep.ext, title: base.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
-      seriesId: base.seriesId, season: ep.season, epNum: ep.num, epTitle: ep.title, poster: base.poster, backdrop: base.backdrop, resume: true });
+      seriesId: base.seriesId, season: ep.season, epNum: ep.num, epTitle: ep.title, poster: base.poster, backdrop: base.backdrop, resume: true }, activation);
   }
 
   function zap(d) {
@@ -1096,9 +1098,9 @@
       if ((!recovery || !recovery.position) && !P.resumeDone && it.resume && it.kind !== 'live') {
         P.resumeDone = true;
         var saved = A.progress.get((it.kind === 'movie' ? 'm' : 'e') + it.id);
-        if (saved && saved.t > 30 && saved.dur && saved.t < saved.dur * 0.95) {
-          v.currentTime = saved.t;
-        }
+        var resumeAt = saved && saved.t > 30 && saved.dur && saved.t < saved.dur * 0.95 ? saved.t : 0;
+        if (P.stopStats && P.stopStats.setResumeTarget) P.stopStats.setResumeTarget(resumeAt);
+        if (resumeAt) v.currentTime = resumeAt;
       }
       updateBar();
       if (!recovery) applyPrefs();
@@ -1238,7 +1240,7 @@
       clearInterval(P.saveTimer);
       P.saveTimer = setInterval(function () { saveProgress(false); }, 10000);
       entry.waitFocus = true;
-      load(params.item);
+      load(params.item, params.activation);
     },
 
     onKey: function (k, e) {

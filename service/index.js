@@ -5,8 +5,21 @@ const Service = require('webos-service');
 const pkg = require('./package.json');
 const {openRelay} = require('./vod-relay');
 const service = new Service(pkg.name);
+// Keep the bounded in-memory index available for a short retry on the TV.
+if (service.activityManager) service.activityManager.idleTimeout = 90;
 const types = {mkv: 'video/x-matroska', mp4: 'video/mp4'};
 let current;
+
+function mp4Diagnostics(relay, response) {
+  if (relay.container !== 'mp4') return;
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  if (typeof relay.partialCacheHit === 'boolean') response.partialCacheHit = relay.partialCacheHit;
+  if (count(relay.indexTotalBytes)) response.indexTotalBytes = relay.indexTotalBytes;
+  if (count(relay.indexInitialBytes) && count(relay.indexTotalBytes) && relay.indexInitialBytes <= relay.indexTotalBytes) {
+    response.indexInitialBytes = relay.indexInitialBytes;
+  }
+  if (count(relay.mediaTotalBytes)) response.mediaTotalBytes = relay.mediaTotalBytes;
+}
 
 function close(session) {
   session.probe.closed = true;
@@ -32,7 +45,9 @@ service.register('open', async message => {
     }, typeof userAgent === 'string' && /^[ -~]{1,256}$/.test(userAgent) ? userAgent : 'Velvo', session.probe);
     if (session !== current) { relay.close(); return; }
     session.relay = relay;
-    message.respond({returnValue: true, url: relay.url, cacheHit: relay.cacheHit, container: relay.container, frontIndexed: relay.frontIndexed});
+    const response = {returnValue: true, url: relay.url, cacheHit: relay.cacheHit, container: relay.container, frontIndexed: relay.frontIndexed};
+    mp4Diagnostics(relay, response);
+    message.respond(response);
   } catch (error) {
     if (session !== current) return;
     current = null;

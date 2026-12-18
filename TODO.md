@@ -1,26 +1,36 @@
 # Velvo tasks
 
+## Content details
+
+- [ ] Fix the overlap between the Play button and More Like This on the content page. Verify long titles, synopsis text and multiple rows of badges on the TV.
+
+## Continue Watching
+
+- [ ] Add a heart beside Remove to add or remove the movie or series from My List without opening Details. Keep OK on the tile as direct resume.
+
 ## Genre search
 
-- [ ] Let viewers search for movie genres by name and open the matching genre from Search.
-- [ ] Map provider categories and title metadata to genres, including films that belong to several genres.
-- [ ] Order results by newest release year, then highest rating within each year.
+- [ ] Press Right on the last genre tile in a Movies or Series row to reach the first tile of the next row. Stay on the final tile if no row follows.
+- [x] Search by genre and open the matching movie or series collection. Preserve the search and selection on Back.
+- [x] Map provider categories and available metadata to genres, including films that belong to several genres.
+- [x] Order results by newest release year, then highest rating within each year. Refresh IMDb rankings on new visits and preserve the current page on Back.
 
 ## Movies landing page
 
-- [ ] Open Movies on a discovery page and keep the provider category list accessible.
-- [ ] Feature new releases in a Latest carousel with selectable dots.
-- [ ] Add a Trending movies row, ordered by newest release year and then highest rating.
-- [ ] Add colorful, Spotify-style genre tiles. Each tile opens that genre's movies, newest year first and highest rated first within each year.
+- [x] After opening Movies from Home, press Left to highlight Movies in the sidebar. Press Right to restore the previous item. Check Series and provider categories too.
+- [x] Open Movies on a discovery page and keep the provider category list accessible.
+- [x] Feature new releases in a Latest carousel with selectable dots.
+- [x] Add a Trending movies row, ordered by newest release year and then highest rating.
+- [x] Add colorful genre tiles. Each tile opens that genre's movies, newest year first and highest rated first within each year.
 
 ## Series landing page
 
-- [ ] Open Series on a discovery page with access to the original provider categories.
-- [ ] Feature new series in a Latest carousel with selectable dots.
-- [ ] Add a Trending series row, ordered by newest release year and then highest rating.
-- [ ] Add genre tiles that open series results in the same order as Trending.
+- [x] Open Series on a discovery page with access to the original provider categories.
+- [x] Feature new series in a Latest carousel with selectable dots.
+- [x] Show Trending series when supplied, otherwise Top recent picks. Order by newest release year and then highest rating.
+- [x] Add genre tiles that open series results in the same order as Trending.
 
-For both landing pages, check whether the provider supplies popularity data. If it doesn't, label the row “Top recent picks” so the name reflects the ranking.
+TV checks covered both carousels, provider categories, sidebar focus and the first 48 results in each Action collection. The playlist supplied Trending for movies only.
 
 ## Home movie sorting
 
@@ -58,7 +68,13 @@ For both landing pages, check whether the provider supplies popularity data. If 
 ## Performance follow-up
 
 - [x] Avoid waiting for another relay connection and a full track scan when fast startup fails.
-- [ ] Get cold starts consistently under five seconds. Measure from Play until the media clock advances at the requested position. Log preparation time separately.
+- [ ] Get cold starts consistently under five seconds. Measure from pressing Play through the first moving frames at the requested position. Track preparation, the media clock and any immediate buffering separately.
+- [x] Separate timing from Play until clock movement, reported video frames and sustained playback. The TV exposed frame callbacks but delivered none in the first two tests.
+- [ ] Diagnose and fix stalls after a successful resume seek. In a muted test with the complete MP4 index cached, the seek completed at 1.02 s. The TV reported playing but showed zero clock movement and no buffered range at the target throughout the 80 s test. Previous tests reproduced the stall without automatic track changes.
+- [x] Compare the TV’s network speed with the movie transfer. The TV reached 110–116 Mbps in independent downloads. Both direct and relayed requests for one MP4 ran at about 4 Mbps. Its 12.3 MB front index alone needs roughly 25–27 seconds at that rate.
+- [x] Reuse verified partial MP4 indexes on quick retries. After an 8.5 s gap, the TV returned the same 1.25 MiB in 16 ms instead of 2.68 s once the relay opened.
+- [x] Start preparing the movie while loading Details. On the TV a single preparation started 0.56 s before the provider returned the movie details.
+- [x] Separate metadata loading from startup after a seek. The original 14.66 s result measured the clock. Subsequent tests took 26.4 s for cold metadata, 23.8 s with 1.84 MB retained and 1.0 s with the full index ready. The fully cached seek still stalled with automatic track selection disabled.
 - [ ] Check more MKV files, including ones with missing or incomplete cue tables.
 - [ ] Verify the latest relay changes during a full-length playback session.
 

@@ -119,6 +119,64 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .dots i.on:before { width: 30px; margin-left: -15px; background: #fff; }
 .dots.focus i.on:before { background: #ff8fb7; }
 
+/* ---------- Movies and series discovery ---------- */
+.discovery-vs { left: 150px; top: 0; width: 1770px; height: 1080px; }
+.discovery-track { padding: 0 40px; }
+.discovery-feature { position: relative; height: 510px; }
+.discovery-copy { position: absolute; left: 0; top: 35px; bottom: 0; width: 850px; }
+.discovery-latest { margin: 0 0 12px; color: #ff8fb7; font-size: 28px; font-weight: 700; }
+.discovery-title { margin: 0; font-size: 72px; font-weight: 800; letter-spacing: -1.5px; line-height: 1.03; color: #f4f5f8; }
+.discovery-title.discovery-status { font-size: 58px; color: #b3b8c1; }
+.discovery-meta { margin: 12px 0 8px; font-size: 25px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.discovery-plot { margin: 0; color: #c6cad1; font-size: 24px; line-height: 1.3; }
+.discovery-actions { position: absolute; bottom: 67px; left: 0; white-space: nowrap; }
+.discovery-actions .btn { height: 72px; line-height: 72px; padding: 0 32px; font-size: 28px; border: 2px solid transparent; }
+.discovery-actions .discovery-detail { background: #482638; color: #fff; border-color: #694155; }
+.discovery-actions .discovery-categories { background: #191d26; border-color: #353c48; }
+.discovery-actions .btn.focus { background: #fff; color: #0a0b0f; border-color: #fff; box-shadow: 0 0 0 4px rgba(255,255,255,.24); }
+.discovery-copy .dots { position: absolute; left: 0; bottom: 17px; display: inline-block; line-height: 0; font-size: 0; padding: 6px 10px; border: 2px solid transparent; border-radius: 22px; white-space: nowrap; }
+.discovery-copy .dots.focus { border-color: #fff; background: rgba(255,255,255,.12); }
+.discovery-art { position: absolute; top: 33px; right: 2px; width: 794px; height: 446px; overflow: hidden;
+  border-radius: 22px; background: #1a1e29; box-shadow: 0 18px 48px rgba(0,0,0,.42); }
+.discovery-art .discovery-image { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: cover; }
+.discovery-art.portrait { right: 36px; width: 600px; height: 446px; background: linear-gradient(125deg, #151a24 0%, #272635 55%, #202934 100%); }
+.discovery-art.portrait .discovery-image { left: 154px; top: 0; width: 298px; height: 446px; box-shadow: 0 12px 48px rgba(0,0,0,.6); }
+.discovery-art-fallback { display: none; position: absolute; left: 50%; top: 50%; width: 184px; height: 184px; margin: -92px 0 0 -92px;
+  border: 2px solid rgba(255,255,255,.15); border-radius: 28px; color: #697587; text-align: center; line-height: 182px; }
+.discovery-art-fallback svg { width: 96px; height: 96px; }
+.discovery-art.art-empty .discovery-art-fallback { display: block; }
+.discovery-picks { height: 462px; }
+.discovery-picks .pc.sm { width: 194px; margin: 0 26px 0 0; }
+.discovery-picks .pc.sm .im { width: 194px; height: 291px; }
+.discovery-picks .pc.sm .tile-ratings { font-size: 17px; }
+.genre-row { height: 302px; }
+.genre-row.genre-next { height: 250px; }
+.genre-row.genre-next .t-row, .discovery-result-row .t-row, .discovery-more-row .t-row { display: none; }
+.genre-tile { position: relative; width: 390px; height: 220px; margin-right: 26px; border-radius: 17px; overflow: hidden;
+  color: #fff; background: #465d77; transition: transform .15s; }
+.genre-tile.focus { transform: scale(1.035); box-shadow: 0 0 0 5px #fff, 0 15px 35px rgba(0,0,0,.5); }
+.genre-copy { position: absolute; z-index: 2; left: 20px; top: 18px; width: 242px; }
+.genre-name { font-size: 35px; line-height: 1.12; font-weight: 800; word-wrap: break-word; }
+.genre-art { position: absolute; right: 12px; bottom: -49px; width: 156px; height: 234px; border-radius: 9px; background: #242833 center no-repeat;
+  background-size: cover; transform: rotate(13deg); box-shadow: -8px 12px 25px rgba(0,0,0,.42); }
+.genre-art.no-art { background: rgba(0,0,0,.21); color: rgba(255,255,255,.7); text-align: center; line-height: 210px; }
+.genre-art.no-art svg { width: 90px; height: 90px; }
+.genre-tile.compact { width: 220px; height: 156px; margin-right: 18px; border-radius: 13px; }
+.genre-tile.compact .genre-copy { left: 13px; top: 12px; width: 142px; }
+.genre-tile.compact .genre-name { font-size: 26px; }
+.genre-tile.compact .genre-type { margin-top: 8px; color: rgba(255,255,255,.86); font-size: 18px; font-weight: 600; }
+.genre-tile.compact .genre-art { width: 95px; height: 142px; right: -6px; bottom: -31px; }
+.genre-tile.compact .genre-art.no-art { line-height: 125px; }
+.genre-tile.compact .genre-art.no-art svg { width: 52px; height: 52px; }
+.row.genre-search-row { height: 235px; }
+.genre-results-head { padding: 52px 0 30px; }
+.genre-results-head h2 { margin: 0 0 8px; font-size: 26px; color: #ff8fb7; }
+.genre-results-head h1 { font-size: 64px; }
+.genre-results .discovery-result-row { height: 375px; }
+.genre-results .discovery-result-row .pc.sm { margin-bottom: 0; }
+.genre-results .discovery-more-row { height: 136px; padding-top: 14px; }
+.genre-status { font-size: 29px; color: #aeb3bd; padding: 18px 0; }
+
 /* ---------- detay ---------- */
 .seg { display: inline-block; background: rgba(255,255,255,.08); border-radius: 14px; padding: 6px; white-space: nowrap; }
 .seg span { display: inline-block; padding: 12px 26px; border-radius: 10px; font-size: 26px; font-weight: 600; color: #c4c8d0; }
