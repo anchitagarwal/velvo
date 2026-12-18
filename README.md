@@ -63,37 +63,40 @@ https://ftanborn.github.io/velvo/demo.m3u
 
 Velvo also reads two optional M3U attributes, `tvg-backdrop` (a landscape image for the home screen and detail page) and `tvg-plot` (a short summary). The demo playlist shows how to use them.
 
-## Install on your TV (Developer Mode)
+## TV setup and releases
 
-Velvo isn't in the LG Content Store yet. Until it is, you can install it with LG's free developer tools:
+Velvo uses LG's free developer tools for TV releases.
 
 1. Create a free account at [webostv.developer.lge.com](https://webostv.developer.lge.com).
 2. On the TV, install **Developer Mode** from the LG Content Store. Sign in with that account, turn on *Dev Mode Status* and restart the TV.
 3. Open Developer Mode again and turn on *Key Server*.
-4. On your computer, run:
+4. On the release Mac, install Node.js 24 LTS, GitHub CLI (`gh`), and the webOS CLI.
 
 ```bash
-npm install -g @webos-tools/cli
+npm install -g @webos-tools/cli@3.2.6
 ```
 
 ```bash
 ares-setup-device
 ```
 
-Add the TV with its IP address, port `9922` and user `prisoner`.
+Add the TV as `lg-tv` with its IP address, port `9922` and user `prisoner`.
 
 ```bash
-ares-novacom --device tv --getkey
+ares-novacom --device lg-tv --getkey
 ```
 
 Enter the passphrase shown in the Developer Mode app.
 
-```bash
-ares-package app service -o dist
-```
+Run the release script from the repository root on the Mac. The Git remote `fork` must point to the GitHub fork that releases Velvo, and `gh` must have read access to its Actions runs.
+
+- `node scripts/tv-release.cjs` checks a fresh export of `fork/main`, builds the app and service, and reports CI status. Local checks can pass while CI is pending or unavailable. The command removes its temporary package and does not contact the TV.
+- `node scripts/tv-release.cjs --deploy --playback-cleared` installs on `lg-tv`. Run only with explicit authorization to deploy from this Mac and after confirming the TV is idle or getting current permission to interrupt. The script requires a successful **Velvo CI** push run for the current `fork/main` revision, builds from a fresh export, and rechecks CI and the branch head before updating the app in place. It launches Velvo and verifies it is running.
+
+To package a feature build locally for development, run the following command. Use the Mac release script for every TV install, including tests.
 
 ```bash
-ares-install --device tv dist/*.ipk
+ares-package app service -o dist
 ```
 
 The Developer Mode session expires after about 50 hours. Use *Extend* in the Developer Mode app to keep the app installed.
@@ -120,7 +123,7 @@ The Developer Mode session expires after about 50 hours. Use *Extend* in the Dev
 - For on-TV debugging, run:
 
 ```bash
-ares-inspect --device tv --app io.github.ftanborn.velvo --open
+ares-inspect --device lg-tv --app io.github.ftanborn.velvo --open
 ```
 
 ```
