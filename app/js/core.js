@@ -773,7 +773,9 @@ var App = (function () {
     var hs = A.parentWith(el, 'hs');
     if (hs) {
       var track = hs.firstElementChild, off = track._off || 0;
-      var hr = hs.getBoundingClientRect(), er = el.getBoundingClientRect();
+      // Continue Watching actions are hidden until their card has focus and
+      // report an empty rectangle at that moment. Scroll by the card instead.
+      var hr = hs.getBoundingClientRect(), er = (A.parentWith(el, 'lc') || el).getBoundingClientRect();
       var lpad = +(hs.getAttribute('data-lpad') || 0);
       // Measure from the track origin, even halfway through a transition.
       var dx = hr.left - track.getBoundingClientRect().left + off;
@@ -787,11 +789,15 @@ var App = (function () {
     if (vs) {
       var vt = vs.firstElementChild, voff = vt._off || 0;
       var target = el.hasAttribute('data-top') ? null : (A.parentWith(el, 'row') || el);
-      var vr = vs.getBoundingClientRect();
-      if (!target) voff = 0;
-      else {
+      var vr = vs.getBoundingClientRect(), botPad = 40;
+      if (!target) {
+        // Show the top of the page, unless a tall header would push this
+        // top-anchored control below the visible area.
+        var below = el.getBoundingClientRect().bottom + vr.top - vt.getBoundingClientRect().top - (vr.bottom - botPad);
+        voff = below > 0 ? -below : 0;
+      } else {
         var tr = target.getBoundingClientRect();
-        var topPad = +(vs.getAttribute('data-toppad') || 40), botPad = 40;
+        var topPad = +(vs.getAttribute('data-toppad') || 40);
         var dy = vr.top - vt.getBoundingClientRect().top + voff;
         if (tr.top + dy < vr.top + topPad) voff += vr.top + topPad - tr.top - dy;
         else if (tr.bottom + dy > vr.bottom - botPad) voff -= tr.bottom + dy - (vr.bottom - botPad);

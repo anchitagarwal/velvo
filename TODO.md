@@ -3,15 +3,21 @@
 ## Content details
 
 - [ ] Fix the overlap between the Play button and More Like This on the content page. Verify long titles, synopsis text and multiple rows of badges on the TV.
+  - Done locally: More Like This and the series episodes now follow the header's real height, never starting higher than before. Actions scroll the header back into view, and late language or rating changes keep the focused item visible. The cast line keeps its two-line limit. Unit tests and an offline browser fixture with synthetic two-line titles, long synopsis and cast, and three rows of badges showed no overlap.
+  - TV check pending: the same cases on the C3, including focus movement between the actions and the rows below.
 
 ## Continue Watching
 
 - [x] Remember a working alternate movie across app restarts for the current IPTV account and profile. After a full close and relaunch on the C3, Continue Watching opened only the verified MP4, with no lookup or copy picker. The clock advanced near the saved position after about 10 seconds. Watch history was unchanged during the muted test.
 - [ ] Add a heart beside Remove to add or remove the movie or series from My List without opening Details. Keep OK on the tile as direct resume.
+  - Done locally: the heart saves the original movie or series, not the episode or an alternate copy. My List and a matching carousel heart update at once, without reloading Home. Up from the tile reaches Remove, then the dots. Left and Right move between Remove and the heart, and Down or Back returns to the tile. Unit tests cover the remote, pointer and saved states. An offline browser fixture checked the layout.
+  - TV check pending: remote and pointer use on the C3, and My List after a relaunch.
 
 ## Genre search
 
 - [ ] Press Right on the last genre tile in a Movies or Series row to reach the first tile of the next row. Stay on the final tile if no row follows.
+  - Done locally: Right goes to the next row's first tile even when another tile in that row was selected before. It stays on the last tile of a short final row. Up, Down, the sidebar, Back, Trending and the compact genre search are unchanged. Unit tests cover Movies and Series.
+  - TV check pending: Movies and Series on the C3.
 - [x] Search by genre and open the matching movie or series collection. Preserve the search and selection on Back.
 - [x] Map provider categories and available metadata to genres, including films that belong to several genres.
 - [x] Order results by newest release year, then highest rating within each year. Refresh IMDb rankings on new visits and preserve the current page on Back.

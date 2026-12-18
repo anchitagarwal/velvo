@@ -1,0 +1,118 @@
+// Minimal DOM used by the screen tests. Layout is not simulated: every
+// element reports the same rectangle unless a test supplies its own.
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+class Node {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.attrs = {};
+    this.style = {};
+    this.classes = new Set();
+    this.text = '';
+    this.handlers = {};
+    this.classList = {
+      contains: c => this.classes.has(c), add: c => this.classes.add(c), remove: c => this.classes.delete(c),
+      toggle: (c, on = !this.classes.has(c)) => on ? this.classes.add(c) : this.classes.delete(c)
+    };
+  }
+  set className(value) {this.classes = new Set(value.split(/\s+/).filter(Boolean));}
+  get className() {return [...this.classes].join(' ');}
+  get offsetParent() {return this.parentNode && !this.classes.has('hidden') ? this.parentNode : null;}
+  get firstElementChild() {return this.children[0];}
+  get firstChild() {return this.children[0] || null;}
+  get nextSibling() {return this.parentNode && this.parentNode.children[this.parentNode.children.indexOf(this) + 1] || null;}
+  get previousElementSibling() {return this.parentNode.children[this.parentNode.children.indexOf(this) - 1];}
+  get nextElementSibling() {return this.parentNode.children[this.parentNode.children.indexOf(this) + 1];}
+  appendChild(n) {if (n.parentNode) n.parentNode.removeChild(n); this.children.push(n); n.parentNode = this; return n;}
+  insertBefore(n, ref) {
+    if (!ref) return this.appendChild(n);
+    if (n.parentNode) n.parentNode.removeChild(n);
+    this.children.splice(this.children.indexOf(ref), 0, n);
+    n.parentNode = this;
+    return n;
+  }
+  replaceChild(n, old) {this.insertBefore(n, old); return this.removeChild(old);}
+  removeChild(n) {this.children.splice(this.children.indexOf(n), 1); n.parentNode = null; return n;}
+  contains(n) {return n === this || this.children.some(child => child.contains(n));}
+  setAttribute(key, value) {if (key === 'class') this.className = String(value); else this.attrs[key] = String(value);}
+  getAttribute(key) {return key in this.attrs ? this.attrs[key] : null;}
+  hasAttribute(key) {return key in this.attrs;}
+  addEventListener(name, fn) {this.handlers[name] = fn;}
+  getBoundingClientRect() {return {left:0, top:0, right:100, bottom:100, width:100, height:100};}
+  get textContent() {return this.text + this.children.map(child => child.textContent).join('');}
+  set textContent(value) {this.innerHTML = ''; this.text = String(value);}
+  get innerHTML() {return this.rawHTML || '';}
+  set innerHTML(html) {
+    this.rawHTML = html;
+    this.children.forEach(child => {child.parentNode = null;});
+    this.children = [];
+    this.text = '';
+    const stack = [this];
+    for (const token of html.match(/<[^>]+>|[^<]+/g) || []) {
+      const parent = stack.at(-1);
+      if (token.startsWith('</')) {stack.pop(); continue;}
+      const tag = /^<(\w+)/.exec(token);
+      if (!tag) {parent.text += token; continue;}
+      const n = parent.appendChild(new Node(tag[1]));
+      for (const match of token.matchAll(/([\w-]+)="([^"]*)"/g)) n.setAttribute(match[1], match[2]);
+      if (!/\/>$/.test(token) && !/^(img|input|br|hr)$/i.test(tag[1])) stack.push(n);
+    }
+  }
+  descendants() {return this.children.flatMap(child => [child, ...child.descendants()]);}
+  matches(selector) {
+    if (selector.includes(' > ')) {
+      const [parent, child] = selector.split(' > ');
+      return this.matches(child) && this.parentNode && this.parentNode.matches(parent);
+    }
+    if (selector.includes(' ')) {
+      const [parent, child] = selector.split(' ');
+      if (!this.matches(child)) return false;
+      for (let n = this.parentNode; n; n = n.parentNode) if (n.matches(parent)) return true;
+      return false;
+    }
+    if (selector.startsWith('.')) return this.classes.has(selector.slice(1));
+    if (selector.startsWith('#')) return this.attrs.id === selector.slice(1);
+    if (selector.startsWith('[')) return this.hasAttribute(selector.slice(1, -1));
+    return this.tagName.toLowerCase() === selector;
+  }
+  querySelectorAll(selector) {return this.descendants().filter(node => node.matches(selector));}
+  querySelector(selector) {return this.querySelectorAll(selector)[0] || null;}
+}
+
+// Load core.js and the screen definitions with an empty rail and screen host.
+function loadApp() {
+  const body = new Node('body'), rail = body.appendChild(new Node('div')), host = body.appendChild(new Node('div'));
+  rail.setAttribute('id', 'rail');
+  rail.className = 'rail-zone';
+  host.setAttribute('id', 'screens');
+  body.appendChild(new Node('div')).setAttribute('id', 'toast');
+  const handlers = {};
+  const document = {body, createElement: tag => new Node(tag), addEventListener(name, fn) {handlers[name] = fn;},
+    querySelector: selector => body.querySelector(selector), querySelectorAll: selector => body.querySelectorAll(selector)};
+  const store = new Map(), timers = new Map();
+  let timerId = 0;
+  const context = vm.createContext({window: {}, navigator: {}, document,
+    localStorage: {getItem: k => store.get(k), setItem: (k, v) => store.set(k, v)},
+    setTimeout(fn, delay) {timers.set(++timerId, {fn, delay}); return timerId;}, clearTimeout(id) {timers.delete(id);},
+    setInterval() {}, clearInterval() {}});
+  vm.runInContext(fs.readFileSync('app/js/core.js', 'utf8'), context);
+  const A = context.App;
+  ['profiles', 'home', 'movies', 'series', 'search'].forEach(key => {
+    const node = A.fc(A.h('div', 'ri'), 'rail-' + key, () => A.router.root(key));
+    node.setAttribute('data-go', key);
+    rail.appendChild(node);
+  });
+  A.movieRatings = {enabled: () => false};
+  A.streamUrl = () => '';
+  const source = fs.readFileSync('app/js/screens.js', 'utf8').split('  // ---------------------------------------------------------------- başlangıç')[0] + '}(App));';
+  vm.runInContext(source, context);
+  function press(name) {handlers.keydown({keyCode: A.KEY[name], preventDefault() {}});}
+  const pointer = {hover: target => handlers.mouseover({target}), click: target => handlers.click({target})};
+  return {A, F: A.focus, R: A.router, body, rail, timers, press, pointer,
+    key: () => A.focus.cur && A.focus.cur.getAttribute('data-key')};
+}
+
+module.exports = {Node, loadApp};

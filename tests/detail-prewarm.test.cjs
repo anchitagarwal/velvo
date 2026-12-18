@@ -20,7 +20,7 @@ function setup({extension='mp4', detailExtension=extension, webOS=true, saved={t
   const entry={el,name:'detail'};
   current=entry;
   const App={
-    router:{top:()=>current},focus:{cur:node()},screens:{},h:node,esc:value=>String(value),extend:Object.assign,
+    router:{top:()=>current},focus:{cur:node(),reveal(){}},screens:{},h:node,esc:value=>String(value),extend:Object.assign,
     $(selector,root){if(selector==='.loading')return root.children.find(child=>child.loading);return selectors[selector];},
     fc(el,key,onok){el.key=key;el.onok=onok;return el;},icon:{},img:value=>value,fmtDuration:()=>'120 min',fmtTime:()=>'3:00',
     clean:title=>({title,year:'',badges:[],rating:''}),resBadge:()=>'',

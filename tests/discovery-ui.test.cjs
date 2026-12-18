@@ -70,7 +70,7 @@ class Node {
   querySelector(selector) {return this.querySelectorAll(selector)[0] || null;}
 }
 
-function setup({deferred=false, count=61} = {}) {
+function setup({deferred=false, count=61, genreNames=['Action','Comedy']} = {}) {
   const body = new Node('body'), rail = body.appendChild(new Node('div')), host = body.appendChild(new Node('div'));
   rail.setAttribute('id','rail');
   rail.className = 'rail-zone';
@@ -95,7 +95,7 @@ function setup({deferred=false, count=61} = {}) {
     const items = Array.from({length:count},(_,id)=>({type,id,title:`Sample ${id}`,poster:`fixture-${id}.jpg`,year:'2025',rating:'8.1'}));
     if (type === 'series') items[0].backdrop = 'fixture-landscape.jpg';
     catalog[type] = {items,latest:items.slice(0,3),picks:items.slice(0,30),trending:type === 'movie',
-      genres:[{name:'Action',items},{name:'Comedy',items:items.slice(0,3)}]};
+      genres:genreNames.map((name,i)=>({name,items:i ? items.slice(0,3) : items}))};
   }
   const pending=[], detailRequests=[];
   A.discovery = {load(type,cb) {if (deferred) pending.push({type,cb}); else cb(null,catalog[type]);}};
@@ -295,4 +295,63 @@ test('compact genre card opens a series genre from Search and restores its key',
   assert.equal(s.R.top().name,'series-genres');
   s.R.back();
   assert.equal(s.key(),'search-genre-series-Action');
+});
+
+test('Right at the end of a genre row starts the next row at its first tile and stops on the final partial row', () => {
+  const s=setup({genreNames:['Action','Comedy','Drama','Horror','Sci-Fi','Western']});
+  for (const route of ['movies','series']) {
+    s.R.root(route);
+    const rows=s.A.$$('.genre-row',s.el());
+    assert.deepEqual(Array.from(rows,row=>Array.from(s.A.$$('.fc',row),card=>card.getAttribute('data-key'))),
+      [['genre-Action','genre-Comedy','genre-Drama','genre-Horror'],['genre-Sci-Fi','genre-Western']]);
+    // Remember the last tile of the second row, then return to the first row.
+    s.F.set(s.F.byKey('genre-Western'));
+    s.press('up');
+    assert.equal(s.key(),'genre-Action');
+    s.press('right');
+    assert.equal(s.key(),'genre-Comedy');
+    s.press('right');
+    s.press('right');
+    assert.equal(s.key(),'genre-Horror');
+    s.press('right');
+    assert.equal(s.key(),'genre-Sci-Fi');
+    s.press('right');
+    assert.equal(s.key(),'genre-Western');
+    s.press('right');
+    assert.equal(s.key(),'genre-Western');
+    s.press('left');
+    s.press('left');
+    assert.equal(s.key(),'rail-' + route);
+    s.press('right');
+    assert.equal(s.key(),'genre-Sci-Fi');
+    // Vertical movement still restores the remembered tile.
+    s.F.set(s.F.byKey('genre-Drama'));
+    s.press('down');
+    assert.equal(s.key(),'genre-Sci-Fi');
+    s.press('up');
+    assert.equal(s.key(),'genre-Drama');
+    s.F.set(s.F.byKey('genre-Horror'));
+    s.ok();
+    assert.equal(s.R.top().name,(route === 'movies' ? 'movie' : 'series') + '-genres');
+    s.R.back();
+    assert.equal(s.key(),'genre-Horror');
+  }
+});
+
+test('a single genre row, the trending row and compact Search genres keep their normal Right behavior', () => {
+  const s=setup({genreNames:['Action','Comedy','Drama','Horror']});
+  s.R.root('movies');
+  s.F.set(s.F.byKey('genre-Horror'));
+  s.press('right');
+  assert.equal(s.key(),'genre-Horror');
+  s.F.set(s.F.byKey('pick-29'));
+  s.press('right');
+  assert.equal(s.key(),'pick-29');
+  assert.equal(s.F.byKey('pick-29').onnav,undefined);
+  s.A.screens.search = {rail:true,render(el) {
+    el.appendChild(s.A.discoveryUI.genreCard('movie',s.catalog.movie.genres[0],'search-genre-movie-Action',true));
+  }};
+  s.R.root('search');
+  assert.equal(s.key(),'search-genre-movie-Action');
+  assert.equal(s.F.cur.onnav,undefined);
 });
