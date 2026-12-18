@@ -65,6 +65,7 @@ TV checks covered both carousels, provider categories, sidebar focus and the fir
 - [x] Verify removal from Continue Watching on the TV using a copy of saved progress.
 - [x] Repeat the Home checks after packaging the carousel update.
 - [x] Publish the tested build's source to the GitHub fork.
+- [ ] Verify the first hosted Velvo CI run on a pull request and a push to the fork's `main`. On the next authorized TV deployment, confirm the Mac installs that exact green head and launches Velvo in place.
 
 ## Performance follow-up
 
