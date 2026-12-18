@@ -139,6 +139,21 @@ function readPrefix(response, size) {
   });
 }
 
+// Report each startup milestone at most once per relay. The subscriber
+// stamps it on the TV clock; no offsets, URLs or byte contents leave here.
+function evidence(media, name) {
+  if (!media.onStartup || media.reported[name]) return;
+  media.reported[name] = true;
+  try { media.onStartup(name); } catch (_) { /* subscriber closed */ }
+}
+
+// Native demand has consumed the final byte of the whole prepared range.
+// A prepared range that ends the file is not reported: no origin request
+// follows it. A transfer that ends early is a stall, not this end.
+function preparedFinal(media, ahead, next) {
+  return next >= ahead.start + ahead.bytes.length && next < media.total;
+}
+
 function discardInitial(media) {
   if (!media.initial) return;
   clearTimeout(media.initial.timer);
@@ -243,6 +258,15 @@ function resumeWriter(res, sample, onAccept) {
 async function sendMedia(res, origin, range, media, state, onResume, writer = res, retrying = false) {
   let next = range.start, attempts = 0, lastReset = 0;
   let etag = retrying ? state.resumeEtag || media.etag : media.etag;
+  // Native prepared bytes count as a hit only once they are forwarded. A
+  // guarded resume holds a zero prefix: it counts if accepted on this attempt
+  // (even when origin bytes accept it), never when discarded or canceled.
+  let preparedPending = false;
+  function settleHit() {
+    if (!preparedPending || writer !== res && !writer.accepted) return;
+    preparedPending = false;
+    if (media.onHit) { media.onHit(); media.onHit = null; }
+  }
   // The cache contains only initialized bytes through the end of moov.
   // It also covers short native header probes such as bytes=0-1.
   const index = media.index;
@@ -266,6 +290,9 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
   if (ahead && next >= ahead.start && next < ahead.start + ahead.bytes.length) {
     // Let a matching in-flight range feed the decoder directly. Give up if
     // it stalls, then use the normal origin retry path at the exact next byte.
+    // Only native demand reports prepared use. Browser XHRs carry an Origin
+    // header and may read these bytes without taking the native first hit.
+    const prepared = ahead !== tail && state.native;
     let deadline = Date.now() + 2400;
     while (!state.closed && !ahead.closed && next < ahead.start + ahead.bytes.length) {
       if (next >= ahead.next) {
@@ -277,18 +304,36 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         state.resumeEtag = state.resumeEtag || media.etag || ahead.etag;
         state.resumeModified = state.resumeModified || media.modified || ahead.modified;
       }
-      if (ahead !== tail && media.onHit) { media.onHit(); media.onHit = null; }
       const stop = Math.min(range.end + 1, ahead.next);
       const bytes = ahead.bytes.subarray(next - ahead.start, stop - ahead.start);
-      if (stop > range.end) { writer.end(bytes); return; }
+      if (prepared) preparedPending = true;
+      if (stop > range.end) {
+        writer.end(bytes);
+        settleHit();
+        // A response that ends exactly on the final prepared byte is the
+        // end too: the next native range starts outside the prepared range.
+        if (prepared && preparedFinal(media, ahead, stop)) evidence(media, 'preparedEnd');
+        return;
+      }
       next = stop;
-      if (!writer.write(bytes)) await waitForDrain(res);
+      const flushed = writer.write(bytes);
+      settleHit();
+      if (!flushed) await waitForDrain(res);
       deadline = Date.now() + 1200;
+    }
+    // Open native demand leaving the prepared range before its end falls
+    // back to the origin: a stall, even if the range never delivered a byte.
+    if (prepared && !state.closed) {
+      if (next < ahead.start + ahead.bytes.length) evidence(media, 'preparedStall');
+      else if (preparedFinal(media, ahead, next)) evidence(media, 'preparedEnd');
     }
     if (!state.closed && !ahead.done && ahead !== tail) cancelAhead(media);
   }
   while (next <= range.end && !state.closed) {
     const before = next;
+    // The first demand for missing index bytes, just before their transfer
+    // is reused or requested and before any of them can be appended.
+    if (index && next < index.bytes.length && index.next < index.bytes.length) evidence(media, 'indexDemand');
     try {
       // Resume interrupted transfers through the authorized origin.
       let part;
@@ -319,14 +364,23 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         // A native range can end before the open-ended initial response.
         const bytes = chunk.subarray(0, range.end - next + 1);
         if (index && index.next < index.bytes.length) {
-          index.append(next, bytes);
+          // Keep the whole validated chunk, not only this demand, so the next
+          // native range does not download already received index bytes again.
+          const before = index.next;
+          index.append(next, chunk);
+          if (index.next > before) {
+            evidence(media, 'indexFillStart');
+            if (index.next === index.bytes.length) evidence(media, 'indexFilled');
+          }
           // A native cold load will request its own exact seek range as soon
           // as it decodes the index. Do not race it with another connection.
           if (index.next === index.bytes.length && range.end + 1 === index.next && media.resumeEarly) media.resumeEarly();
         }
         next += bytes.length;
         if (reportResume && onResume) { onResume(); reportResume = false; }
-        if (!writer.write(bytes)) await waitForDrain(res);
+        const flushed = writer.write(bytes);
+        settleHit();
+        if (!flushed) await waitForDrain(res);
         if (next > range.end) break;
       }
       if (retrying && !writer.accepted && next <= range.end) throw new Error('Incomplete resume validation');
@@ -358,6 +412,7 @@ async function sendRange(res, origin, range, media, state, onResume) {
   if (!sample || range.start !== sample.offset || range.end - range.start + 1 < Math.min(16 * 1024, sample.size)) {
     return sendMedia(res, origin, range, media, state, onResume);
   }
+  evidence(media, 'resumeDemand');
   while (media.resumeCheck && !state.closed) await media.resumeCheck;
   if (state.closed) return;
   if (media.resumeInvalid) { closeInvalidDemand(res, state); return; }
@@ -369,7 +424,7 @@ async function sendRange(res, origin, range, media, state, onResume) {
     if (media.resumeCheck === check) media.resumeCheck = null;
     release();
   }
-  function accept() { media.resumeValidated = true; releaseCheck(); }
+  function accept() { media.resumeValidated = true; evidence(media, 'resumeAccepted'); releaseCheck(); }
   try {
     await sendMedia(res, origin, range, media, state, onResume, resumeWriter(res, sample, accept));
   } catch (error) {
@@ -454,6 +509,8 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   media.onHit = probe.onHit;
   media.resumeAt = type === 'video/mp4' && Number.isFinite(probe.warmSeconds) && probe.warmSeconds > 30 ? probe.warmSeconds : 0;
   media.onInvalidResume = probe.onInvalidResume;
+  media.onStartup = probe.onStartup;
+  media.reported = {};
   const route = '/' + randomBytes(24).toString('hex');
   const clients = new Map();
   let canPrepare = Number.isFinite(probe.warmSeconds) && probe.warmSeconds >= 0;

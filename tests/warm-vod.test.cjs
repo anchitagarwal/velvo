@@ -12,15 +12,16 @@ function setup() {
    requests.push(opts);
    return {cancel(){opts.canceled=true;}};
  }};
- const page={entry:{name:'home'}};
+ const page={entry:{name:'home'}},clock={now:1000};
  A.router={top:()=>page.entry};
+ A.startupNow=()=>clock.now;
  const window={webOS:{service},__velvoStartup:[]};
  const url='http://127.0.0.1:1282/'+'0'.repeat(48);
  vm.runInNewContext(fs.readFileSync('app/js/vod-relay.js','utf8'),{
    App:A,window,navigator:{userAgent:'test'},
    setTimeout(fn){timers.add(fn);return fn;},clearTimeout(fn){timers.delete(fn);}
  });
- return {A,url,requests,scans,remembered,timers,window,page};
+ return {A,url,requests,scans,remembered,timers,window,page,clock};
 }
 for (const phase of ['opening','scanning','ready']) test('play takes over '+phase+' relay without closing or starting twice',()=>{
  const {A,url,requests,scans,timers}=setup();
@@ -204,5 +205,109 @@ test('an ordinary VOD relay opening timeout goes directly to the usual fallback'
  const leave=A.openVodRelay('movie','mp4',source=>seen.push(source),true,0);
  const timer=Array.from(timers).at(-1);timers.delete(timer);timer();
  assert.equal(requests.length,1);assert.deepEqual(seen,[null]);
+ leave();
+});
+
+function startupRecord(window){
+ const marks=[],record={};
+ Object.defineProperty(record,'mark',{value:(name,stamp)=>marks.push([name,stamp])});
+ window.__velvoStartup.push(record);
+ return marks;
+}
+const milestone=name=>({returnValue:true,event:'startup',milestone:name});
+
+test('relay milestones reach only the active startup after the relay is ready',()=>{
+ const {A,url,requests,page,window,clock}=setup();
+ page.entry={name:'player'};
+ const marks=startupRecord(window);
+ const leave=A.openVodRelay('movie','mp4',()=>{},true,100);
+ requests[0].onSuccess(milestone('indexFilled'));
+ clock.now=1300;requests[0].onSuccess({url,container:'mp4',frontIndexed:true});
+ clock.now=1400;requests[0].onSuccess(milestone('indexDemand'));
+ clock.now=1500;requests[0].onSuccess(milestone('indexFillStart'));
+ clock.now=1600;requests[0].onSuccess({returnValue:true,event:'buffered'});
+ requests[0].onSuccess(milestone('private'));
+ requests[0].onSuccess(milestone('constructor'));
+ requests[0].onSuccess(milestone('request'));
+ requests[0].onSuccess(milestone('ready'));
+ clock.now=1700;requests[0].onSuccess(milestone('resumeAccepted'));
+ // A cold open: the subscription request, its ready result, then demand.
+ assert.deepEqual(marks,[['request',1000],['ready',1300],['indexDemand',1400],['indexFillStart',1500],
+   ['preparedHit',1600],['resumeAccepted',1700]]);
+ startupRecord(window);
+ requests[0].onSuccess(milestone('preparedEnd'));
+ assert.equal(marks.length,6);
+ leave();
+ window.__velvoStartup.pop();
+ requests[0].onSuccess(milestone('preparedEnd'));
+ assert.equal(marks.length,6);
+});
+
+test('browsing milestones are replayed with their original stamps only to the matching playback claim',()=>{
+ const {A,url,requests,scans,page,window,clock}=setup();
+ A.warmVod('movie',100,()=>{});
+ clock.now=1050;requests[0].onSuccess({url,container:'mp4',frontIndexed:true});
+ clock.now=1100;requests[0].onSuccess(milestone('indexFillStart'));
+ clock.now=1200;requests[0].onSuccess(milestone('indexFilled'));
+ scans[0].cb({status:'tamam',container:'mp4'});
+ page.entry={name:'player'};
+ const marks=startupRecord(window);
+ clock.now=2000;
+ const leave=A.openVodRelay('movie','mp4',()=>{},true,100);
+ // The claim keeps the real browsing request and ready stamps from before Play.
+ assert.deepEqual(marks,[['request',1000],['ready',1050],['indexFillStart',1100],['indexFilled',1200]]);
+ clock.now=2500;requests[0].onSuccess(milestone('resumeDemand'));
+ assert.deepEqual(marks.at(-1),['resumeDemand',2500]);
+ leave();
+ requests[0].onSuccess(milestone('resumeAccepted'));
+ assert.equal(marks.length,5);
+});
+
+test('a replaced browsing relay or a timed-out first subscription cannot mark playback',()=>{
+ const {A,url,requests,page,window,timers}=setup();
+ A.warmVod('one',100,()=>{});
+ requests[0].onSuccess({url,container:'mp4'});
+ requests[0].onSuccess(milestone('indexFilled'));
+ page.entry={name:'player'};
+ const marks=startupRecord(window);
+ const leave=A.openVodRelay('two','mp4',()=>{},true,100);
+ requests[0].onSuccess(milestone('indexFillStart'));
+ assert.deepEqual(marks,[]);
+ const timer=Array.from(timers).at(-1);timers.delete(timer);timer();
+ assert.equal(requests.length,3);
+ requests[1].onSuccess({url,container:'mp4'});
+ requests[1].onSuccess(milestone('resumeDemand'));
+ assert.deepEqual(marks,[]);
+ requests[2].onSuccess({url,container:'mp4'});
+ requests[2].onSuccess(milestone('resumeDemand'));
+ assert.deepEqual(marks.map(m=>m[0]),['request','ready','resumeDemand']);
+ leave();
+});
+
+test('a full index hit still reports the opening request and ready stamps',()=>{
+ const {A,url,requests,page,window,clock}=setup();
+ page.entry={name:'player'};
+ const marks=startupRecord(window);
+ clock.now=2000;
+ const leave=A.openVodRelay('movie','mp4',()=>{},true,100);
+ clock.now=2600;requests[0].onSuccess({url,container:'mp4',frontIndexed:true,cacheHit:true});
+ clock.now=2700;requests[0].onSuccess({url,container:'mp4'});
+ assert.deepEqual(marks,[['request',2000],['ready',2600]]);
+ leave();
+});
+
+test('after a timeout only the retried subscription reports its request and ready stamps',()=>{
+ const {A,url,requests,page,window,timers,clock}=setup();
+ page.entry={name:'player'};
+ const marks=startupRecord(window);
+ clock.now=2000;
+ const leave=A.openVodRelay('movie','mp4',()=>{},true,100);
+ clock.now=8000;
+ const timer=Array.from(timers).at(-1);timers.delete(timer);timer();
+ assert.equal(requests.length,2);
+ clock.now=8100;requests[0].onSuccess({url,container:'mp4'});
+ assert.deepEqual(marks,[]);
+ clock.now=9200;requests[1].onSuccess({url,container:'mp4'});
+ assert.deepEqual(marks,[['request',8000],['ready',9200]]);
  leave();
 });

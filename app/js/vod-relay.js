@@ -17,6 +17,12 @@
     return out;
   }
 
+  var MILESTONES = ['indexDemand', 'indexFillStart', 'indexFilled', 'resumeDemand', 'resumeAccepted', 'preparedEnd', 'preparedStall'];
+
+  function startupStamp() {
+    return A.startupNow ? A.startupNow() : null;
+  }
+
   function currentStartup() {
     var entry = A.router && A.router.top && A.router.top();
     var records = window.__velvoStartup;
@@ -24,12 +30,14 @@
     return null;
   }
 
-  function open(url, container, onReady, fastStart, warmSeconds, onInvalidResume) {
+  function open(url, container, onReady, fastStart, warmSeconds, onInvalidResume, onMilestone) {
     if (!window.webOS || !window.webOS.service || (container !== 'mkv' && container !== 'mp4')) {
       onReady(null);
       return;
     }
-    var request, canceled = false, ready = false;
+    // Stamp this subscription's request now. It is reported only with its
+    // own ready result, so a timed-out or replaced attempt never contributes.
+    var request, canceled = false, ready = false, requested = startupStamp();
     var deadline = setTimeout(function () { fail(null, true); }, 6000);
     function close() {
       canceled = true;
@@ -52,6 +60,11 @@
         if (canceled) return;
         if (result.event === 'buffered') {
           A.log('VOD prepared buffer used');
+          if (ready && onMilestone) onMilestone('preparedHit', startupStamp());
+          return;
+        }
+        if (result.event === 'startup') {
+          if (ready && onMilestone && MILESTONES.indexOf(result.milestone) >= 0) onMilestone(result.milestone, startupStamp());
           return;
         }
         if (result.event === 'resumed') {
@@ -68,6 +81,10 @@
         if (ready) return;
         ready = true;
         clearTimeout(deadline);
+        if (onMilestone) {
+          onMilestone('request', requested);
+          onMilestone('ready', startupStamp());
+        }
         onReady(result.url, !!result.cacheHit, result.container, result.frontIndexed, indexDiagnostics(result));
       },
       onFailure: fail
@@ -82,6 +99,9 @@
   A.warmVod = function (url, seconds, callback) {
     if (warm) warm.stop();
     var job = warm = {}, timer, cancelScan, closeRelay, consumer, invalidResume, local, hit, kind, frontIndexed, diagnostics, failure, handedOff;
+    // Browsing milestones keep their original stamps until a matching
+    // playback claim. The list is bounded, and only that claim receives them.
+    var milestones = [], milestoneSink;
     function close() {
       if (warm === job) warm = null;
       clearTimeout(timer);
@@ -103,11 +123,14 @@
     job.url = url;
     job.resumeAt = resumeTarget(seconds);
     job.stop = close;
-    job.claim = function (cb, invalid) {
+    job.claim = function (cb, invalid, sink) {
       warm = null;
       clearTimeout(timer);
       consumer = cb;
       invalidResume = invalid;
+      milestoneSink = sink;
+      if (sink) milestones.forEach(function (entry) { sink(entry[0], entry[1]); });
+      milestones = [];
       // The native client can follow the metadata transfer already in flight.
       // A regular MP4 relay has no shared index buffer, so let the player
       // start its own metadata scan once playback has acquired the file.
@@ -138,6 +161,10 @@
       });
     }, true, seconds, function (time) {
       if (!job.closed && invalidResume) invalidResume(time);
+    }, function (name, stamp) {
+      if (job.closed) return;
+      if (consumer) { if (milestoneSink) milestoneSink(name, stamp); }
+      else if (milestones.length < 12) milestones.push([name, stamp]);
     });
     return function () { if (warm === job) close(); };
   };
@@ -145,6 +172,9 @@
   A.openVodRelay = function (url, container, onReady, fastStart, resumeAt, onInvalidResume) {
     var record = currentStartup(), claimed = !!(warm && warm.url === url && warm.resumeAt === resumeTarget(resumeAt));
     var close, canceled = false, retried = false;
+    function milestone(name, stamp) {
+      if (!canceled && record && currentStartup() === record && typeof record.mark === 'function') record.mark(name, stamp);
+    }
     function ready(source, hit, kind, front, diagnostics, failure) {
       if (canceled) return;
       // After a service wake-up timeout, give a saved MP4 resume one fresh
@@ -154,7 +184,7 @@
         claimed = false;
         if (close) close();
         A.log('VOD relay opening timed out; retrying');
-        close = open(url, container, ready, fastStart, resumeAt, onInvalidResume);
+        close = open(url, container, ready, fastStart, resumeAt, onInvalidResume, milestone);
         return;
       }
       // The browsing warm-up has no playback record until claimed. Attach
@@ -169,10 +199,10 @@
       if (!source) onReady(source);
       else onReady(source, hit, kind, front);
     }
-    if (claimed) close = warm.claim(ready, onInvalidResume);
+    if (claimed) close = warm.claim(ready, onInvalidResume, milestone);
     else {
       if (warm) warm.stop();
-      close = open(url, container, ready, fastStart, resumeAt || undefined, onInvalidResume);
+      close = open(url, container, ready, fastStart, resumeAt || undefined, onInvalidResume, milestone);
     }
     return function () { canceled = true; if (close) close(); };
   };

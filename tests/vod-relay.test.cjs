@@ -97,6 +97,10 @@ async function fixture(t,content,options={}) {
    } else if(options.slow && reads.length===1){
      res.write(content.subarray(0,72000));
      setTimeout(()=>res.end(content.subarray(72000)),90);
+   } else if(options.dropPrepared && reads.length===2){
+     // The prepared range sends headers, then disconnects before any bytes.
+     res.flushHeaders();
+     setTimeout(()=>res.destroy(),options.dropPrepared);
    } else if(options.drop && reads.length===1){
      res.write(content.subarray(0,74000));
      setTimeout(()=>res.destroy(),50);
@@ -108,7 +112,7 @@ async function fixture(t,content,options={}) {
  await new Promise(r=>origin.listen(0,'127.0.0.1',r));
  t.after(()=>origin.close());
  return {reads,originRequests,async open(){
-   const relay=await openRelay('http://127.0.0.1:'+origin.address().port+'/movie','video/mp4',null,'Velvo',{fastStart:true,warmSeconds:options.warmSeconds,onHit:options.onHit});
+   const relay=await openRelay('http://127.0.0.1:'+origin.address().port+'/movie','video/mp4',null,'Velvo',{fastStart:true,warmSeconds:options.warmSeconds,onHit:options.onHit,onStartup:options.onStartup});
    t.after(relay.close);
    return relay;
  }};
@@ -239,4 +243,173 @@ test('a mislabeled MKV reuses its first response for both the track probe and pl
  assert.equal(r.headers.get('content-type'),'video/x-matroska');
  assert.deepEqual(Buffer.from(await r.arrayBuffer()),data);
  assert.deepEqual(f.reads,[[0,139999]]);
+});
+
+// The initial response arrives as the 64 KiB prefix plus one further chunk
+// and is then held open, so the fixture controls exactly what was received.
+async function splitOrigin(t,data,extra) {
+ const reads=[];let upstreamBytes=0;
+ const origin=http.createServer((req,res)=>{
+   if(req.url==='/movie'){res.writeHead(302,{Location:'/signed'}).end();return;}
+   const [,a,b]=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range);
+   const start=+a,end=b?+b:data.length-1;
+   reads.push([start,end]);
+   res.writeHead(206,{'Content-Range':'bytes '+start+'-'+end+'/'+data.length,'Content-Length':end-start+1});
+   const send=(s,e)=>{upstreamBytes+=e-s;res.write(data.subarray(s,e));};
+   if(reads.length===1){send(0,65536);setTimeout(()=>send(65536,65536+extra),40);}
+   else {send(start,end+1);res.end();}
+ });
+ await new Promise(r=>origin.listen(0,'127.0.0.1',r));
+ t.after(()=>{origin.closeAllConnections();origin.close();});
+ return {reads,get upstreamBytes(){return upstreamBytes;},async open(probe={}){
+   const milestones=[];
+   const relay=await openRelay('http://127.0.0.1:'+origin.address().port+'/movie','video/mp4',null,'Velvo',
+     {fastStart:true,onStartup:name=>milestones.push(name),...probe});
+   t.after(relay.close);
+   relay.milestones=milestones;
+   // Let the held second chunk reach the relay before native demand starts.
+   await new Promise(r=>setTimeout(r,80));
+   return relay;
+ }};
+}
+async function exact(relay,range,expected) {
+ const r=await fetch(relay.url,{headers:{Range:'bytes='+range}});
+ assert.equal(r.status,206);
+ assert.equal(+r.headers.get('content-length'),expected.length);
+ assert.ok(Buffer.from(await r.arrayBuffer()).equals(expected));
+}
+
+test('a short native range keeps the rest of an already received index chunk instead of downloading it again',async t=>{
+ const indexSize=300000,indexEnd=indexSize+24,data=movieFile(indexSize);
+ for(let i=32;i<indexEnd;i++)data[i]=i%251;
+ const o=await splitOrigin(t,data,30000), relay=await o.open();
+ assert.equal(relay.indexInitialBytes,65536);
+ await exact(relay,'0-75535',data.subarray(0,75536));
+ await exact(relay,'75536-',data.subarray(75536));
+ // Before this change the second native range restarted at 75536 and the
+ // provider sent 20000 already received bytes twice (400000 in total).
+ assert.deepEqual(o.reads,[[0,data.length-1],[95536,data.length-1]]);
+ assert.equal(o.upstreamBytes,data.length);
+ assert.deepEqual(relay.milestones,['indexDemand','indexFillStart','indexFilled']);
+});
+
+test('a short range whose chunk completes the index stays bounded at the index end and keeps the prepare trigger',async t=>{
+ const indexSize=80000,indexEnd=indexSize+24,data=movieFile(indexSize);
+ const o=await splitOrigin(t,data,30000), relay=await o.open({warmSeconds:0});
+ await exact(relay,'0-70000',data.subarray(0,70001));
+ assert.deepEqual(o.reads,[[0,data.length-1]]);
+ // The exact remaining index read is served locally, then primes once.
+ await exact(relay,'70001-'+(indexEnd-1),data.subarray(70001,indexEnd));
+ for(let n=0;n<50&&o.reads.length<2;n++) await new Promise(r=>setTimeout(r,5));
+ assert.deepEqual(o.reads,[[0,data.length-1],[indexEnd,data.length-1]]);
+ await new Promise(r=>setTimeout(r,20));
+ await exact(relay,indexEnd+'-'+(data.length-1),data.subarray(indexEnd));
+ assert.equal(o.reads.length,2);
+ assert.deepEqual(relay.milestones,['indexDemand','indexFillStart','indexFilled']);
+});
+
+function largeMovie(indexSize,mediaSize) {
+ const content=Buffer.alloc(indexSize+24+mediaSize);
+ for(let i=0;i<content.length;i++)content[i]=i%253;
+ content.writeUInt32BE(24,0);content.write('ftyp',4);
+ content.writeUInt32BE(indexSize,24);content.write('moov',28);
+ content.writeUInt32BE(mediaSize,indexSize+24);content.write('mdat',indexSize+28);
+ return content;
+}
+
+test('reports when native demand runs past the end of the prepared range, once',async t=>{
+ const prepared=4*1024*1024,data=largeMovie(120000,prepared+300000),indexEnd=120024;
+ const milestones=[],hits=[];
+ const f=await fixture(t,data,{warmSeconds:0,onHit:()=>hits.push(1),onStartup:name=>milestones.push(name)});
+ const relay=await f.open();
+ assert.deepEqual(await read(relay,'24-'+(indexEnd-1)),data.subarray(24,indexEnd));
+ for(let n=0;n<200&&f.reads.length<2;n++) await new Promise(r=>setTimeout(r,5));
+ await new Promise(r=>setTimeout(r,100));
+ const end=indexEnd+prepared+1000;
+ assert.deepEqual(await read(relay,'100000-'+end),data.subarray(100000,end+1));
+ assert.deepEqual(f.reads,[[0,data.length-1],[indexEnd,indexEnd+prepared-1],[indexEnd+prepared,end]]);
+ assert.equal(hits.length,1);
+ assert.deepEqual(milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
+ assert.deepEqual(await read(relay,indexEnd+'-'+(indexEnd+10)),data.subarray(indexEnd,indexEnd+11));
+ assert.deepEqual(milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
+});
+
+async function preparedRelay(t,data,options={}) {
+ const indexEnd=120024,milestones=[],hits=[];
+ const f=await fixture(t,data,{warmSeconds:0,onHit:()=>hits.push(1),onStartup:name=>milestones.push(name),...options});
+ const relay=await f.open();
+ assert.deepEqual(await read(relay,'24-'+(indexEnd-1)),data.subarray(24,indexEnd));
+ for(let n=0;n<200&&f.reads.length<2;n++) await new Promise(r=>setTimeout(r,5));
+ await new Promise(r=>setTimeout(r,100));
+ return {f,relay,milestones,hits,indexEnd};
+}
+async function browserRead(relay,range) {
+ const r=await fetch(relay.url,{headers:{Range:'bytes='+range,Origin:'null'}});
+ assert.equal(r.status,206);
+ return Buffer.from(await r.arrayBuffer());
+}
+
+test('a native response ending exactly on the last prepared byte reports the prepared end; browser reads do not count',async t=>{
+ const prepared=4*1024*1024,data=largeMovie(120000,prepared+300000);
+ const p=await preparedRelay(t,data),last=p.indexEnd+prepared-1;
+ // A browser XHR inside and through the end of the prepared range takes
+ // neither the first hit nor the end.
+ assert.deepEqual(await browserRead(p.relay,(last-999)+'-'+last),data.subarray(last-999,last+1));
+ assert.deepEqual(p.hits,[]);
+ assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled']);
+ // A shorter native read is a hit without an end.
+ assert.deepEqual(await read(p.relay,p.indexEnd+'-'+(p.indexEnd+99999)),data.subarray(p.indexEnd,p.indexEnd+100000));
+ assert.equal(p.hits.length,1);
+ assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled']);
+ assert.deepEqual(await read(p.relay,(p.indexEnd+100000)+'-'+last),data.subarray(p.indexEnd+100000,last+1));
+ assert.equal(p.hits.length,1);
+ assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
+ // The next native range starts after the prepared range and only uses the origin.
+ assert.deepEqual(await read(p.relay,(last+1)+'-'+(last+1000)),data.subarray(last+1,last+1001));
+ assert.deepEqual(p.f.reads.slice(2),[[last+1,last+1000]]);
+ assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
+});
+
+test('native demand on a prepared range that disconnects before any bytes reports a stall without a hit',async t=>{
+ const prepared=4*1024*1024,data=largeMovie(120000,prepared+300000);
+ const p=await preparedRelay(t,data,{dropPrepared:300});
+ // Native demand waits on the matching prepared range, which then breaks.
+ assert.deepEqual(await read(p.relay,p.indexEnd+'-'+(p.indexEnd+999)),data.subarray(p.indexEnd,p.indexEnd+1000));
+ assert.deepEqual(p.f.reads.slice(1),[[p.indexEnd,p.indexEnd+prepared-1],[p.indexEnd,p.indexEnd+999]]);
+ assert.deepEqual(p.hits,[]);
+ assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled','preparedStall']);
+});
+
+test('a browser read before native playback cannot take the first prepared hit',async t=>{
+ const prepared=4*1024*1024,data=largeMovie(120000,prepared+300000);
+ const p=await preparedRelay(t,data);
+ assert.deepEqual(await browserRead(p.relay,p.indexEnd+'-'+(p.indexEnd+999)),data.subarray(p.indexEnd,p.indexEnd+1000));
+ assert.deepEqual(p.hits,[]);
+ assert.deepEqual(await read(p.relay,p.indexEnd+'-'+(p.indexEnd+999)),data.subarray(p.indexEnd,p.indexEnd+1000));
+ assert.equal(p.hits.length,1);
+ assert.equal(p.f.reads.length,2);
+});
+
+test('a prepared range that ends the file reports no prepared end',async t=>{
+ const data=largeMovie(120000,200000);
+ const p=await preparedRelay(t,data);
+ assert.deepEqual(p.f.reads[1],[p.indexEnd,data.length-1]);
+ assert.deepEqual(await read(p.relay,p.indexEnd+'-'),data.subarray(p.indexEnd));
+ assert.equal(p.hits.length,1);
+ assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled']);
+});
+
+test('a full index hit reports no index demand or fill',async t=>{
+ // Large enough to replace an index cached by an earlier test.
+ const indexSize=1100000,end=indexSize+23,data=movieFile(indexSize),milestones=[];
+ const f=await fixture(t,data,{onStartup:name=>milestones.push(name)});
+ const cold=await f.open();
+ assert.deepEqual(await read(cold,'0-'+end),data.subarray(0,end+1));
+ assert.deepEqual(milestones,['indexDemand','indexFillStart','indexFilled']);
+ cold.close();
+ milestones.length=0;
+ const hit=await f.open();
+ assert.equal(hit.cacheHit,true);
+ assert.deepEqual(await read(hit,'0-'+end),data.subarray(0,end+1));
+ assert.deepEqual(milestones,[]);
 });
