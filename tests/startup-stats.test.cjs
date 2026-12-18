@@ -28,6 +28,7 @@ function setup(monotonic = true, frameCallbacks = false) {
   return {
     video, listeners, frames, canceled, track: activation => App.trackStartup(video,activation),
     get records() { return JSON.parse(JSON.stringify(window.__velvoStartup)); },
+    get raw() { return window.__velvoStartup; },
     fire(name, elapsed, position = video.currentTime) {
       now = 100 + elapsed;
       video.currentTime = position;
@@ -81,9 +82,15 @@ test('preserves original milestone values and separately tracks sustained clock 
   assert.equal(s.records[0].activationToMovingFrames,null);
   for (let i = 1; i <= 8; i++) s.fire('timeupdate',950+i*250,0.25+i*0.25);
   assert.equal(s.records[0].activationToSmoothClock,3000);
+  // A short follow-up keeps watching the clock after the smooth milestone.
+  assert.ok(s.listeners.has('timeupdate'));
+  s.advance(17949);
+  assert.ok(s.listeners.has('timeupdate'));
+  s.advance(17950);
   assert.equal(s.listeners.size,0);
-  s.fire('seeked', 3150, 300);
-  s.fire('playing', 3300, 300);
+  assert.equal(s.records[0].activationToFirstClockStall,null);
+  s.fire('seeked', 18150, 300);
+  s.fire('playing', 18300, 300);
   assert.equal(s.records[0].seeked, null);
   assert.equal(s.records[0].playing, 710);
   detach();
@@ -170,6 +177,7 @@ test('counts an immediate presentation stall and waits for a continuous two seco
   assert.equal(s.records[0].activationToSmoothClock,3500);
   assert.equal(s.records[0].activationToMovingFrames,150);
   assert.equal(s.frames.size,0);
+  s.advance(18500);
   assert.equal(s.listeners.size,0);
 });
 
@@ -186,9 +194,13 @@ test('native frame callbacks that never fire or only deliver one frame keep the 
     assert.equal(s.records[0].activationToMovingFrames,null);
     assert.equal(s.records[0].activationToSmoothFrames,null);
     s.advance(4000);
+    assert.ok(s.listeners.has('timeupdate'));
+    s.advance(17200);
     assert.equal(s.frames.size,1);
     assert.ok(!s.listeners.has('timeupdate'));
     s.advance(45000);
+    assert.equal(s.records[0].timedOut,0);
+    s.advance(90000);
     assert.equal(s.listeners.size,0);
     assert.equal(s.frames.size,0);
     assert.equal(s.canceled.length,1);
@@ -215,16 +227,20 @@ test('a delayed first presented frame beyond the resume target remains valid aft
   assert.equal(s.records[0].activationToMovingFrames,5040);
   for (let i = 1; i <= 8; i++) s.frame(5040+i*250,124.64+i*0.25,2+i);
   assert.equal(s.records[0].activationToSmoothFrames,7040);
+  s.advance(17200);
   assert.equal(s.listeners.size,0);
   assert.equal(s.frames.size,0);
   assert.equal(s.records[0].timedOut,0);
 });
 
-test('a bounded deadline cancels a silent frame callback and removes listeners', () => {
+test('a bounded 90-second deadline cancels a silent frame callback and removes listeners', () => {
   const s = setup(true,true);
   s.track();
   assert.equal(s.frames.size,1);
-  s.advance(45000);
+  s.advance(89999);
+  assert.equal(s.records[0].timedOut,0);
+  assert.equal(s.frames.size,1);
+  s.advance(90000);
   assert.equal(s.records[0].timedOut,1);
   assert.equal(s.frames.size,0);
   assert.equal(s.listeners.size,0);
@@ -270,4 +286,296 @@ test('Play and Resume capture activation before opening the player or loading se
   details(null,{episodes:{1:[{id:3,episode_num:1,container_extension:'mp4'}]}});
   assert.equal(routed[1].params.activation,35);
   assert.equal(routed[1].params.item.id,3);
+});
+
+test('a resume records metadata, seek, post-seek refill, first clock movement and the first clock stall from activation', () => {
+  const s = setup();
+  const stop = s.track(40);
+  stop.setResumeTarget(300);
+  const fresh = s.records[0];
+  for (const key of ['activationToMetadata','activationToSeekStart','activationToSeekEnd','activationToPostSeekReady',
+    'activationToPostSeekPlaying','activationToMovingClock','activationToFirstClockStall','activationToFirstClockStallEnd',
+    'relayIndexFillStart','relayIndexFilled','relayResumeDemand','relayResumeAccepted','relayPreparedHit',
+    'relayPreparedEnd','relayPreparedStall']) assert.equal(fresh[key], null, key);
+  s.fire('loadstart', 10);
+  s.fire('loadedmetadata', 4000);
+  s.fire('playing', 4010);
+  s.fire('canplay', 4020);
+  s.fire('seeking', 4100);
+  s.video.readyState = 1;
+  s.fire('seeked', 6000, 300);
+  s.video.readyState = 4;
+  s.fire('seeking', 6050);
+  s.fire('seeked', 6060, 300);
+  s.fire('canplay', 8000);
+  s.fire('playing', 8100, 300);
+  s.fire('timeupdate', 8200, 300);
+  s.fire('timeupdate', 8450, 300.25);
+  s.fire('timeupdate', 8700, 300.5);
+  s.fire('waiting', 8800);
+  s.fire('playing', 11000, 300.5);
+  s.fire('timeupdate', 11100, 300.6);
+  s.fire('timeupdate', 11350, 300.85);
+  const r = s.records[0];
+  assert.equal(r.activationToMetadata, 4060);
+  assert.equal(r.activationToSeekStart, 4160);
+  assert.equal(r.activationToSeekEnd, 6060);
+  assert.equal(r.activationToPostSeekReady, 8060);
+  assert.equal(r.activationToPostSeekPlaying, 8160);
+  assert.equal(r.activationToMovingClock, 8510);
+  assert.equal(r.activationToFirstClockStall, 8860);
+  assert.equal(r.activationToFirstClockStallEnd, 11410);
+  assert.equal(r.startupClockStalls, 1);
+  assert.equal(r.loadedmetadata, 4000);
+  assert.equal(r.seeked, 6000);
+  stop();
+});
+
+test('a seek that completes with buffered data counts as ready at the seek end', () => {
+  const s = setup();
+  s.track(100);
+  s.fire('loadedmetadata', 900);
+  s.fire('seeking', 1000);
+  s.fire('seeked', 1200, 60);
+  s.fire('canplay', 1300);
+  assert.equal(s.records[0].activationToSeekEnd, 1200);
+  assert.equal(s.records[0].activationToPostSeekReady, 1200);
+  assert.equal(s.records[0].activationToPostSeekPlaying, null);
+});
+
+test('relay marks are allowlisted, kept once, may precede Play for a claimed warm-up and stop after 90 seconds', () => {
+  const s = setup();
+  s.fire('loadstart', 1000);
+  s.track(900);
+  const live = s.raw.at(-1);
+  live.mark('indexFillStart', 120);
+  live.mark('indexFilled', 950);
+  live.mark('indexFilled', 990);
+  live.mark('private', 1000);
+  live.mark('hasOwnProperty', 1000);
+  live.mark('resumeDemand', NaN);
+  live.mark('resumeDemand', '1000');
+  live.mark('resumeDemand', 100 + 900 + 90001);
+  live.mark('preparedHit', 1000 + 2500);
+  assert.deepEqual(Object.keys(live).filter(key => key === 'mark'), []);
+  const r = s.records[0];
+  assert.equal(r.relayIndexFillStart, -780);
+  assert.equal(r.relayIndexFilled, 50);
+  assert.equal(r.relayResumeDemand, null);
+  assert.equal(r.relayPreparedHit, 2600);
+  assert.equal(r.mark, undefined);
+  s.advance(91000);
+  assert.equal(s.records[0].timedOut, 1);
+  live.mark('preparedEnd', 1000 + 89000);
+  assert.equal(s.records[0].relayPreparedEnd, null);
+});
+
+function moving(s, from, to, position) {
+  for (let t = from; t <= to; t += 250, position += 0.25) s.fire('timeupdate', t, position);
+  return position - 0.25;
+}
+
+test('a follow-up after the smooth clock captures a C3-like stall about 2.3 s after first motion', () => {
+  const s = setup();
+  s.track(100);
+  s.fire('loadedmetadata', 1000);
+  s.fire('playing', 4900, 0);
+  let position = moving(s, 4950, 7200, 0);
+  const r0 = s.records[0];
+  assert.equal(r0.activationToMovingClock, 5200);
+  assert.equal(r0.activationToSmoothClock, 6950);
+  assert.ok(s.listeners.has('timeupdate'));
+  s.fire('waiting', 7500);
+  s.fire('timeupdate', 7750, position);
+  s.fire('playing', 12600, position);
+  position = moving(s, 12700, 13200, position);
+  // A second stall in the follow-up never pairs with the first.
+  s.fire('waiting', 13500);
+  s.fire('playing', 14000, position);
+  moving(s, 14100, 14600, position);
+  const r = s.records[0];
+  assert.equal(r.activationToFirstClockStall, 7500);
+  assert.equal(r.activationToFirstClockStallEnd, 12950);
+  assert.equal(r.activationToSmoothClock, 6950);
+  assert.equal(r.activationToAdvancing, 5200);
+  assert.equal(r.startupClockStalls, 0);
+  assert.equal(r.startupClockStallMs, 0);
+  assert.equal(r.timedOut, 0);
+  s.advance(21949);
+  assert.ok(s.listeners.has('timeupdate'));
+  s.advance(21950);
+  assert.equal(s.listeners.size, 0);
+  assert.equal(s.records[0].timedOut, 0);
+});
+
+test('a delayed callback whose media advance kept pace is not the first clock stall, but a real shortfall is', () => {
+  const s = setup();
+  s.track(100);
+  s.fire('loadedmetadata', 1000);
+  s.fire('playing', 4900, 0);
+  let position = moving(s, 4950, 5450, 0);
+  // Before smooth: a 1 s late callback with 1 s of media keeps the legacy
+  // gap count and smooth-run reset, but is not the first clock stall.
+  s.fire('timeupdate', 6450, position + 1);
+  position = moving(s, 6700, 8700, position + 1.25);
+  let r = s.records[0];
+  assert.equal(r.activationToSmoothClock, 8450);
+  assert.equal(r.startupClockStalls, 1);
+  assert.equal(r.startupClockStallMs, 1000);
+  assert.equal(r.activationToFirstClockStall, null);
+  // After smooth: the same delay, and 2 s of media in 1 s at double rate.
+  s.fire('timeupdate', 9700, position += 1);
+  s.video.playbackRate = 2;
+  s.fire('timeupdate', 10700, position += 2);
+  s.video.playbackRate = 1;
+  assert.equal(s.records[0].activationToFirstClockStall, null);
+  // A genuine stall: 2 s of wall time but only 0.5 s of media.
+  s.fire('timeupdate', 12700, position += 0.5);
+  moving(s, 12950, 13450, position + 0.25);
+  r = s.records[0];
+  assert.equal(r.activationToFirstClockStall, 10700);
+  assert.equal(r.activationToFirstClockStallEnd, 12700);
+  assert.equal(r.activationToSmoothClock, 8450);
+  assert.equal(r.startupClockStalls, 1);
+  assert.equal(r.startupClockStallMs, 1000);
+});
+
+test('the first clock stall end stays null after a pause, a detach or the follow-up limit', () => {
+  // Paused while stalled: a later stall's recovery is not paired with it.
+  const paused = setup();
+  paused.track(100);
+  paused.fire('loadedmetadata', 100);
+  paused.fire('playing', 200, 0);
+  let position = moving(paused, 250, 750, 0);
+  paused.fire('waiting', 800);
+  paused.fire('pause', 1500);
+  paused.fire('playing', 3000, position);
+  position = moving(paused, 3100, 3600, position);
+  paused.fire('waiting', 3700);
+  paused.fire('playing', 4500, position);
+  moving(paused, 4600, 5100, position);
+  let r = paused.records[0];
+  assert.equal(r.activationToFirstClockStall, 800);
+  assert.equal(r.activationToFirstClockStallEnd, null);
+  assert.equal(r.startupClockStalls, 2);
+  assert.equal(r.startupClockStallMs, 700 + 1150);
+
+  // Detached while stalled.
+  const left = setup();
+  const stop = left.track(100);
+  left.fire('loadedmetadata', 100);
+  left.fire('playing', 200, 0);
+  moving(left, 250, 750, 0);
+  left.fire('waiting', 800);
+  left.advance(2000);
+  stop();
+  r = left.records[0];
+  assert.equal(r.activationToFirstClockStall, 800);
+  assert.equal(r.activationToFirstClockStallEnd, null);
+  assert.equal(r.startupClockStallMs, 1200);
+  assert.equal(left.listeners.size, 0);
+
+  // Still stalled when the follow-up ends.
+  const late = setup();
+  late.track(100);
+  late.fire('loadedmetadata', 100);
+  late.fire('playing', 200, 0);
+  position = moving(late, 250, 2500, 0);
+  assert.equal(late.records[0].activationToSmoothClock, 2250);
+  late.fire('waiting', 10000);
+  late.advance(17250);
+  assert.equal(late.listeners.size, 0);
+  late.fire('playing', 17400, position);
+  r = late.records[0];
+  assert.equal(r.activationToFirstClockStall, 10000);
+  assert.equal(r.activationToFirstClockStallEnd, null);
+  assert.equal(r.startupClockStalls, 0);
+  assert.equal(r.timedOut, 0);
+});
+
+test('the 90 s limit runs from activation and a late timer cannot admit later observations', () => {
+  const s = setup();
+  // Activated 5 s before the tracker attached.
+  s.track(-4900);
+  assert.equal(s.records[0].activationToAttach, 5000);
+  s.fire('loadedmetadata', 85000);
+  assert.equal(s.records[0].activationToMetadata, 90000);
+  // The timer is due at 85000 but has not fired yet.
+  s.fire('playing', 85001, 10);
+  assert.equal(s.records[0].timedOut, 1);
+  assert.equal(s.records[0].playing, null);
+  assert.equal(s.listeners.size, 0);
+  s.raw.at(-1).mark('ready', 100 + 85001);
+  assert.equal(s.records[0].relayReady, null);
+});
+
+test('a reload closes the first stall unobserved, starts none and never pairs it with movement from the next load', () => {
+  const s = setup();
+  s.track(100);
+  s.fire('loadedmetadata', 100);
+  s.fire('playing', 200, 0);
+  let position = moving(s, 250, 750, 0);
+  s.fire('waiting', 800);
+  s.fire('loadstart', 1500);
+  s.fire('loadedmetadata', 1600);
+  s.fire('playing', 1700, position);
+  moving(s, 1800, 2300, position);
+  let r = s.records[0];
+  assert.equal(r.activationToFirstClockStall, 800);
+  assert.equal(r.activationToFirstClockStallEnd, null);
+  assert.equal(r.startupClockStalls, 1);
+  assert.equal(r.startupClockStallMs, 700);
+
+  // A reload while the clock moves is not itself a stall.
+  const m = setup();
+  m.track(100);
+  m.fire('loadedmetadata', 100);
+  m.fire('playing', 200, 0);
+  position = moving(m, 250, 750, 0);
+  m.fire('loadstart', 800);
+  m.fire('loadedmetadata', 900);
+  m.fire('playing', 1000, position);
+  moving(m, 1100, 1600, position);
+  r = m.records[0];
+  assert.equal(r.activationToFirstClockStall, null);
+  assert.equal(r.startupClockStalls, 0);
+  assert.equal(r.startupClockStallMs, 0);
+});
+
+test('callbacks after the follow-up window cannot mark a stall before its delayed timer fires', () => {
+  const s = setup();
+  s.track(100);
+  s.fire('loadedmetadata', 100);
+  s.fire('playing', 200, 0);
+  const position = moving(s, 250, 2500, 0);
+  assert.equal(s.records[0].activationToSmoothClock, 2250);
+  // The follow-up ends at 17250; its timer has not fired yet.
+  s.fire('waiting', 18000);
+  assert.equal(s.listeners.size, 0);
+  s.fire('playing', 19000, position);
+  s.fire('timeupdate', 19250, position + 0.25);
+  const r = s.records[0];
+  assert.equal(r.activationToFirstClockStall, null);
+  assert.equal(r.startupClockStalls, 0);
+  assert.equal(r.timedOut, 0);
+});
+
+test('stall time on a late timeout or detach stops at the 90 s limit for frames and clock', () => {
+  for (const late of ['timer', 'detach']) {
+    const s = setup(true, true);
+    const stop = s.track(100);
+    s.fire('loadedmetadata', 100);
+    s.fire('playing', 200, 0);
+    for (let t = 250, p = 0; t <= 750; t += 250, p += 0.25) { s.fire('timeupdate', t, p); s.frame(t, p, t); }
+    s.fire('waiting', 1000);
+    // Without the clamp a timer delayed to 96200 counted 95200 ms of stall.
+    if (late === 'timer') s.advance(96200);
+    else { s.fire('none', 96200); stop(); }
+    const r = s.records[0];
+    assert.equal(r.startupClockStallMs, 89000, late);
+    assert.equal(r.startupFrameStallMs, 89000, late);
+    assert.equal(r.startupClockStalls, 1, late);
+    assert.equal(r.startupFrameStalls, 1, late);
+    assert.equal(s.listeners.size, 0, late);
+  }
 });

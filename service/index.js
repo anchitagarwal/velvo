@@ -8,6 +8,7 @@ const service = new Service(pkg.name);
 // Keep the bounded in-memory index available for a short retry on the TV.
 if (service.activityManager) service.activityManager.idleTimeout = 90;
 const types = {mkv: 'video/x-matroska', mp4: 'video/mp4'};
+const MILESTONES = ['indexDemand', 'indexFillStart', 'indexFilled', 'resumeDemand', 'resumeAccepted', 'preparedEnd', 'preparedStall'];
 let current;
 
 function mp4Diagnostics(relay, response) {
@@ -42,6 +43,10 @@ service.register('open', async message => {
         resumeAt <= 30 || resumeAt !== session.probe.warmSeconds) return;
     invalidReported = true;
     try { message.respond({returnValue:true, event:'invalidResume', resumeAt}); } catch (_) { /* subscriber closed */ }
+  };
+  session.probe.onStartup = milestone => {
+    if (session !== current || session.probe.closed || !MILESTONES.includes(milestone)) return;
+    try { message.respond({returnValue:true, event:'startup', milestone}); } catch (_) { /* subscriber closed */ }
   };
   session.probe.onHit = () => {
     if (current === session) message.respond({returnValue:true, event:'buffered'});

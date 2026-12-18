@@ -9,6 +9,19 @@
 
   A.startupNow = now;
 
+  // A cold C3 resume outlasted the former 45 s window: its clock was sampled
+  // advancing 61-68 s after Play, with the onset unknown. Video and relay
+  // evidence share one 90 s limit from activation. Every field below is a
+  // bounded number; null means that milestone was not observed within it.
+  var LIMIT = 90000;
+  // After the smooth-clock milestone, keep watching the clock this long for
+  // the first stall and its recovery. Legacy stall totals exclude it.
+  var FOLLOW = 15000;
+  var RELAY = { request: 'relayRequest', ready: 'relayReady', indexDemand: 'relayIndexDemand',
+    indexFillStart: 'relayIndexFillStart', indexFilled: 'relayIndexFilled',
+    resumeDemand: 'relayResumeDemand', resumeAccepted: 'relayResumeAccepted', preparedHit: 'relayPreparedHit',
+    preparedEnd: 'relayPreparedEnd', preparedStall: 'relayPreparedStall' };
+
   A.trackStartup = function (video, activation) {
     var records = window.__velvoStartup = window.__velvoStartup || [];
     var started = now();
@@ -20,16 +33,43 @@
       activationToAdvancing: null, activationToFirstFrame: null, activationToMovingFrames: null,
       activationToSmoothFrames: null, activationToSmoothClock: null,
       startupFrameStalls: 0, startupFrameStallMs: 0, startupClockStalls: 0, startupClockStallMs: 0,
-      frameCallbacks: frameCallbacks ? 1 : 0, timedOut: 0
+      frameCallbacks: frameCallbacks ? 1 : 0, timedOut: 0,
+      activationToMetadata: null, activationToSeekStart: null, activationToSeekEnd: null,
+      activationToPostSeekReady: null, activationToPostSeekPlaying: null, activationToMovingClock: null,
+      activationToFirstClockStall: null, activationToFirstClockStallEnd: null,
+      relayRequest: null, relayReady: null, relayIndexDemand: null, relayIndexFillStart: null, relayIndexFilled: null,
+      relayResumeDemand: null, relayResumeAccepted: null, relayPreparedHit: null, relayPreparedEnd: null, relayPreparedStall: null
     };
     var baseline = null, legacyDone = false, playing = false, seeking = false, metadata = false, detached = false;
-    var frameHandle = null, target = 0, timeout;
+    var frameHandle = null, target = 0, timeout, seekStarted = false, seekEnded = false;
     var frames = state('Frame', 'activationToSmoothFrames'), clock = state('Clock', 'activationToSmoothClock');
+    // The follow-up clock observation starts at the smooth-clock milestone.
+    // firstStallOpen pairs the first clock stall with its own recovery only.
+    var follow = null, followTimer = null, firstStallOpen = false;
     records.push(record);
     if (records.length > 8) records.splice(0, records.length - 8);
 
+    // Relay milestones are stamped on receipt with the same clock. A claimed
+    // browsing relay may report negative times from before Play.
+    Object.defineProperty(record, 'mark', { enumerable: false, value: function (name, stamp) {
+      var field = RELAY.hasOwnProperty(name) ? RELAY[name] : null;
+      if (!field || record[field] !== null || typeof stamp !== 'number' || !isFinite(stamp)) return;
+      var elapsed = Math.round(stamp - activation);
+      if (elapsed > LIMIT || elapsed < -LIMIT || now() - activation > LIMIT) return;
+      record[field] = elapsed;
+    } });
+
+    function expired() {
+      if (detached) return true;
+      if (now() - activation <= LIMIT) return false;
+      // A late timer must not let observations past the limit through.
+      record.timedOut = 1;
+      detach();
+      return true;
+    }
+
     function state(kind, milestone) {
-      return { stallCount: 'startup' + kind + 'Stalls', stallMs: 'startup' + kind + 'StallMs',
+      return { stallCount: kind && 'startup' + kind + 'Stalls', stallMs: kind && 'startup' + kind + 'StallMs',
         milestone: milestone, targetReached: false, moving: false, stallStart: null,
         previous: null, runStart: null, complete: false };
     }
@@ -47,26 +87,67 @@
       observation.runStart = null;
     }
 
-    function beginStall(observation, stamp) {
+    // An inferred gap stall without a media-time shortfall (callback delay)
+    // still counts toward the legacy totals but not as the first clock stall.
+    function beginStall(observation, stamp, shortfall) {
       if (!observation.complete && observation.moving && observation.stallStart === null) {
         observation.stallStart = stamp;
-        record[observation.stallCount]++;
+        if (observation.stallCount) record[observation.stallCount]++;
+        if (observation !== frames && shortfall !== false && record.activationToFirstClockStall === null) {
+          markActivation('activationToFirstClockStall', stamp);
+          firstStallOpen = true;
+        }
       }
     }
 
-    function endStall(observation, stamp) {
+    // Only resumed clock advancement ends the first stall. A pause, reload,
+    // detach or the follow-up limit closes it unobserved.
+    function endStall(observation, stamp, resumed) {
       if (observation.stallStart === null) return;
-      record[observation.stallMs] += Math.max(0, Math.round(stamp - observation.stallStart));
+      if (observation.stallMs) record[observation.stallMs] += Math.max(0, Math.round(stamp - observation.stallStart));
+      if (observation !== frames && firstStallOpen) {
+        firstStallOpen = false;
+        if (resumed) markActivation('activationToFirstClockStallEnd', stamp);
+      }
       observation.stallStart = null;
+    }
+
+    function observations() {
+      return follow ? [frames, clock, follow] : [frames, clock];
+    }
+
+    function startFollow(sample) {
+      follow = state(null, null);
+      follow.targetReached = true;
+      follow.moving = true;
+      follow.previous = sample;
+      follow.until = sample.stamp + FOLLOW;
+      followTimer = setTimeout(endFollow, FOLLOW);
+    }
+
+    // A late follow-up timer must not admit any callback past its window.
+    function late() {
+      if (expired()) return true;
+      if (follow && !follow.complete && now() >= follow.until) endFollow();
+      return detached;
+    }
+
+    function endFollow() {
+      if (followTimer !== null) clearTimeout(followTimer);
+      followTimer = null;
+      if (detached || !follow || follow.complete) return;
+      endStall(follow, now(), false);
+      follow.complete = true;
+      maybeFinish();
     }
 
     function stopPlaying(stalled) {
       playing = false;
       baseline = null;
       var stamp = now();
-      [frames, clock].forEach(function (observation) {
+      observations().forEach(function (observation) {
         if (stalled) beginStall(observation, stamp);
-        else endStall(observation, stamp);
+        else endStall(observation, stamp, false);
         resetRun(observation);
       });
     }
@@ -99,28 +180,33 @@
       if (advance <= 0.000001 || presented != null && previous.presented != null && presented <= previous.presented) return;
 
       // Detect stalls in frame delivery or clock advancement even without a
-      // corresponding waiting event.
+      // corresponding waiting event. For the first clock stall only, a late
+      // callback whose media advance kept pace with wall time is not a stall.
       if (elapsed > 850) {
-        beginStall(observation, previous.stamp);
+        var rate = video.playbackRate > 0 ? video.playbackRate : 1;
+        beginStall(observation, previous.stamp, elapsed - advance * 1000 / rate > 850);
         observation.runStart = null;
       }
-      endStall(observation, stamp);
+      endStall(observation, stamp, true);
       observation.moving = true;
-      if (observation === frames) markActivation('activationToMovingFrames', stamp);
+      markActivation(observation === frames ? 'activationToMovingFrames' : 'activationToMovingClock', stamp);
       if (!observation.runStart) observation.runStart = elapsed > 850 ? sample : previous;
       observation.previous = sample;
-      if (stamp - observation.runStart.stamp >= 2000 && position - observation.runStart.position >= 1.75) {
+      if (observation.milestone && stamp - observation.runStart.stamp >= 2000 &&
+          position - observation.runStart.position >= 1.75) {
         observation.complete = true;
         markActivation(observation.milestone, stamp);
+        if (observation === clock) startFollow(sample);
       }
     }
 
     function maybeFinish() {
-      if (detached || !legacyDone) return;
-      if (clock.complete && (frames.complete || !frameCallbacks)) { detach(); return; }
+      var clockDone = clock.complete && follow && follow.complete;
+      if (detached || !legacyDone || !clockDone) return;
+      if (frames.complete || !frameCallbacks) { detach(); return; }
       // Leave a single pending callback until the overall deadline if the
       // clock is healthy but the native decoder hasn't reported moving frames.
-      if (clock.complete) video.removeEventListener('timeupdate', listeners.timeupdate, false);
+      video.removeEventListener('timeupdate', listeners.timeupdate, false);
     }
 
     function nextFrame() {
@@ -128,7 +214,7 @@
       try {
         frameHandle = video.requestVideoFrameCallback(function (timestamp, info) {
           frameHandle = null;
-          if (detached) return;
+          if (late()) return;
           if (info && typeof info.mediaTime === 'number') {
             observe(frames, info.mediaTime, typeof info.presentedFrames === 'number' ? info.presentedFrames : null, now());
           }
@@ -146,29 +232,43 @@
     var listeners = {
       loadstart: function () {
         markLegacy('loadstart');
-        stopPlaying(true);
+        // A reload closes any stall unobserved, like a pause, and starts none.
+        stopPlaying(false);
         seeking = false;
         metadata = false;
       },
       loadedmetadata: function () {
         markLegacy('loadedmetadata');
+        markActivation('activationToMetadata', now());
         metadata = true;
+      },
+      canplay: function () {
+        if (seekEnded) markActivation('activationToPostSeekReady', now());
       },
       playing: function () {
         markLegacy('playing');
+        if (seekEnded) markActivation('activationToPostSeekPlaying', now());
         playing = true;
         baseline = seeking || video.seeking ? null : video.currentTime;
       },
       seeking: function () {
+        if (!seekStarted) markActivation('activationToSeekStart', now());
+        seekStarted = true;
         seeking = true;
         baseline = null;
-        [frames, clock].forEach(resetRun);
+        observations().forEach(resetRun);
       },
       seeked: function () {
         markLegacy('seeked');
+        if (seekStarted && !seekEnded) {
+          seekEnded = true;
+          markActivation('activationToSeekEnd', now());
+          // Native playback may already be ready when the seek completes.
+          if (video.readyState >= 3) markActivation('activationToPostSeekReady', now());
+        }
         seeking = false;
         baseline = playing ? video.currentTime : null;
-        [frames, clock].forEach(resetRun);
+        observations().forEach(resetRun);
       },
       waiting: function () { stopPlaying(true); },
       pause: function () { stopPlaying(false); },
@@ -186,6 +286,7 @@
           } else baseline = null;
         }
         observe(clock, position, null, stamp);
+        if (follow && !follow.complete) observe(follow, position, null, stamp);
         maybeFinish();
       }
     };
@@ -194,9 +295,11 @@
       if (detached) return;
       detached = true;
       clearTimeout(timeout);
-      var stamp = now();
-      endStall(frames, stamp);
-      endStall(clock, stamp);
+      if (followTimer !== null) clearTimeout(followTimer);
+      followTimer = null;
+      // A late timer or detach never counts stall time past the limit.
+      var stamp = Math.min(now(), activation + LIMIT);
+      observations().forEach(function (observation) { endStall(observation, stamp, false); });
       if (frameHandle !== null) {
         try { video.cancelVideoFrameCallback(frameHandle); } catch (err) { /* Already canceled. */ }
         frameHandle = null;
@@ -219,9 +322,11 @@
     };
 
     Object.keys(listeners).forEach(function (name) {
+      var handler = listeners[name];
+      listeners[name] = function () { if (!late()) handler(); };
       video.addEventListener(name, listeners[name], false);
     });
-    timeout = setTimeout(function () { record.timedOut = 1; detach(); }, 45000);
+    timeout = setTimeout(function () { record.timedOut = 1; detach(); }, Math.max(0, activation + LIMIT - started));
     nextFrame();
     return detach;
   };

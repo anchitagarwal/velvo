@@ -82,3 +82,33 @@ test('confirmed invalidResume reaches only the active subscription with its vali
   active.onInvalidResume(45);
   assert.equal(replies2.length,2);
 });
+
+test('service forwards only allowlisted startup milestones from the active, open relay',async()=>{
+  let open, cancel, nextProbe;
+  class Service { register(name,handler,onCancel){if(name==='open'){open=handler;cancel=onCancel;}} }
+  vm.runInNewContext(fs.readFileSync('service/index.js','utf8'),{
+    require(name){
+      if(name==='webos-service')return Service;
+      if(name==='./package.json')return {name:'fixture'};
+      if(name==='./vod-relay')return {openRelay:async(_url,_type,_resume,_ua,probe)=>{nextProbe=probe;return {...base,close(){}};}};
+      throw Error('Unexpected dependency');
+    }
+  });
+  const replies1=[],replies2=[];
+  function message(token,replies){return {sender:'io.github.ftanborn.velvo',isSubscription:true,uniqueToken:token,
+    payload:{url:'fixture',container:'mp4',warmSeconds:45},respond(value){replies.push(JSON.parse(JSON.stringify(value)));}};}
+  await open(message('one',replies1));
+  const old=nextProbe;
+  await open(message('two',replies2));
+  const active=nextProbe;
+  old.onStartup('indexFilled');
+  for(const name of ['indexDemand','indexFillStart','indexFilled','resumeDemand','resumeAccepted','preparedEnd','preparedStall','request','ready','private','__proto__',{}])
+    active.onStartup(name);
+  assert.equal(replies1.length,1);
+  assert.deepEqual(replies2.slice(1).map(reply=>reply.milestone),
+    ['indexDemand','indexFillStart','indexFilled','resumeDemand','resumeAccepted','preparedEnd','preparedStall']);
+  assert.ok(replies2.slice(1).every(reply=>Object.keys(reply).join()==='returnValue,event,milestone'&&reply.event==='startup'));
+  cancel(message('two',replies2));
+  active.onStartup('resumeDemand');
+  assert.equal(replies2.length,8);
+});

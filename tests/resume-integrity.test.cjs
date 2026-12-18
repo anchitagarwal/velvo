@@ -38,7 +38,7 @@ function movie(codec='avc1') {
 }
 
 async function fixture(t,options={}) {
-  const {data,indexEnd,seek}=movie(options.codec), requests=[], originRanges=[], events=[];
+  const {data,indexEnd,seek}=movie(options.codec), requests=[], originRanges=[], events=[], milestones=[], hits=[];
   let redirects=0, seekRequests=0;
   const origin=http.createServer((req,res)=>{
     const range=req.headers.range;
@@ -57,6 +57,9 @@ async function fixture(t,options={}) {
       res.writeHead(206,headers);
       if(attempt){
       if(options.stall){res.write(Buffer.alloc(1024));return;}
+      if(options.aheadBreak&&attempt===1){res.write(data.subarray(start,start+30000));setTimeout(()=>res.destroy(),60);return;}
+      // A short all-zero prefix, below the 16 KiB check, then the prepared transfer breaks or holds.
+      if(options.aheadZero&&attempt===1){res.write(Buffer.alloc(8192));if(options.aheadZero==='break')setTimeout(()=>res.destroy(),60);return;}
       if(attempt<=(options.corrupt||0)){res.end(Buffer.alloc(end-start+1));return;}
       }
       res.end(data.subarray(start,end+1));
@@ -66,7 +69,8 @@ async function fixture(t,options={}) {
   await new Promise(r=>origin.listen(0,'127.0.0.1',r));
   t.after(()=>{origin.closeAllConnections();origin.close();});
   const relay=await openRelay('http://127.0.0.1:'+origin.address().port+'/movie','video/mp4',null,'Velvo',{
-    fastStart:true,warmSeconds:options.resumeAt==null?45:options.resumeAt,onInvalidResume:seconds=>events.push(seconds)
+    fastStart:true,warmSeconds:options.resumeAt==null?45:options.resumeAt,onInvalidResume:seconds=>events.push(seconds),
+    onStartup:name=>milestones.push(name),onHit:()=>hits.push(1)
   });
   t.after(relay.close);
   async function read(range,cors=false){
@@ -79,7 +83,7 @@ async function fixture(t,options={}) {
   const initial=await read(options.ahead?'0-'+(indexEnd-1):null,!!options.ahead);
   assert.deepEqual(Buffer.from(await initial.arrayBuffer()),options.ahead?data.subarray(0,indexEnd):data);
   if(options.ahead){for(let i=0;i<100&&seekRequests===0;i++)await new Promise(r=>setTimeout(r,5));assert.equal(seekRequests,1);}
-  return {data,seek,requests,originRanges,events,read,relay};
+  return {data,seek,requests,originRanges,events,milestones,hits,read,relay};
 }
 
 test('a corrupted native resume range is retried once through the fresh origin and only correct bytes are delivered',async t=>{
@@ -114,6 +118,38 @@ test('a corrupt prefetched resume window is discarded and retried at the native 
   assert.equal(attempts.length,2);
   assert.equal(attempts[1].range,'bytes='+range);
   assert.equal(f.originRanges.filter(value=>value==='bytes='+range).length,1);
+  // The discarded zero-filled prepared bytes never reached the decoder.
+  assert.deepEqual(f.hits,[]);
+});
+
+test('a prepared hit counts only once prepared native bytes are forwarded, including a held zero prefix accepted by origin bytes',async t=>{
+  const healthy=await fixture(t,{ahead:true});
+  assert.deepEqual(healthy.hits,[]);
+  const good=await healthy.read(healthy.seek+'-'+(healthy.seek+39999));
+  assert.ok(Buffer.from(await good.arrayBuffer()).equals(healthy.data.subarray(healthy.seek,healthy.seek+40000)));
+  await (await healthy.read(healthy.seek+'-'+(healthy.seek+39999))).arrayBuffer();
+  assert.deepEqual(healthy.hits,[1]);
+  healthy.relay.close();
+  // 8 KiB of prepared zeros are held, then the prepared transfer breaks and
+  // healthy origin bytes accept the sample: the held prepared bytes count.
+  const edge=await fixture(t,{ahead:true,aheadZero:'break'});
+  const flushed=await edge.read(edge.seek+'-'+(edge.seek+39999));
+  const body=Buffer.from(await flushed.arrayBuffer());
+  assert.ok(body.subarray(0,8192).equals(Buffer.alloc(8192)));
+  assert.ok(body.subarray(8192).equals(edge.data.subarray(edge.seek+8192,edge.seek+40000)));
+  assert.deepEqual(edge.hits,[1]);
+  assert.ok(edge.milestones.includes('preparedStall'));
+  edge.relay.close();
+  // Native demand canceled while prepared zeros are still held never counts.
+  const canceled=await fixture(t,{ahead:true,aheadZero:'hold'});
+  const request=http.get(canceled.relay.url,{headers:{Range:'bytes='+canceled.seek+'-'+(canceled.seek+39999)}});
+  request.on('error',()=>{});
+  for(let i=0;i<100&&!canceled.milestones.includes('resumeDemand');i++)await new Promise(r=>setTimeout(r,5));
+  await new Promise(r=>setTimeout(r,100));
+  request.destroy();
+  await new Promise(r=>setTimeout(r,1500));
+  assert.deepEqual(canceled.hits,[]);
+  assert.equal(canceled.requests.filter(r=>r.start>canceled.seek).length,0);
 });
 
 test('healthy native resume data, unrelated positions, browser ranges and encrypted video do not cause a corruption retry',async t=>{
@@ -156,4 +192,36 @@ test('closing a native request while the leading sample bytes are still pending 
   await new Promise(r=>setTimeout(r,30));
   assert.equal(f.requests.filter(r=>r.start===f.seek).length,1);
   assert.deepEqual(f.events,[]);
+});
+
+test('startup milestones mark the native resume demand and its first accepted bytes once, including after a retry',async t=>{
+  const healthy=await fixture(t);
+  assert.deepEqual(healthy.milestones,['indexDemand','indexFillStart','indexFilled']);
+  await (await healthy.read(healthy.seek+'-'+(healthy.seek+39999))).arrayBuffer();
+  await (await healthy.read(healthy.seek+'-'+(healthy.seek+39999))).arrayBuffer();
+  assert.deepEqual(healthy.milestones,['indexDemand','indexFillStart','indexFilled','resumeDemand','resumeAccepted']);
+  healthy.relay.close();
+  const retried=await fixture(t,{corrupt:1});
+  await (await retried.read(retried.seek+'-'+(retried.seek+39999))).arrayBuffer();
+  assert.deepEqual(retried.milestones.slice(3),['resumeDemand','resumeAccepted']);
+  retried.relay.close();
+  const invalid=await fixture(t,{corrupt:2});
+  await assert.rejects(async()=>{await (await invalid.read(invalid.seek+'-'+(invalid.seek+39999))).arrayBuffer();});
+  assert.deepEqual(invalid.milestones.slice(3),['resumeDemand']);
+  invalid.relay.close();
+  // Browser reads and other offsets are not native resume demand.
+  const other=await fixture(t);
+  await (await other.read(other.seek+'-'+(other.seek+39999),true)).arrayBuffer();
+  await (await other.read((other.seek+20000)+'-'+(other.seek+39999))).arrayBuffer();
+  assert.deepEqual(other.milestones,['indexDemand','indexFillStart','indexFilled']);
+});
+
+test('a prepared resume range that breaks mid-transfer reports a prepared stall and continues at the exact byte',async t=>{
+  const f=await fixture(t,{ahead:true,aheadBreak:true});
+  const response=await f.read(f.seek+'-'+(f.seek+59999));
+  assert.ok(Buffer.from(await response.arrayBuffer()).equals(f.data.subarray(f.seek,f.seek+60000)));
+  const tail=f.requests.filter(request=>request.start>f.seek);
+  assert.equal(tail.length,1);
+  assert.ok(tail[0].start<=f.seek+30000);
+  assert.deepEqual(f.milestones,['indexDemand','indexFillStart','indexFilled','resumeDemand','resumeAccepted','preparedStall']);
 });
