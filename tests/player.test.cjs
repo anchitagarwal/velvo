@@ -354,13 +354,16 @@ test('changing media cancels a pending relay fallback and ignores its stale read
  assert.equal(P.readTracks,null);
 });
 
-function resumeSetup() {
- const writes=[],calls=[],toasts=[],relays=[],events={},callbacks=new Map(),choices={},store={};
- let saved={t:120,dur:600};
+const testAccount={type:'xtream',base:'fixture-provider',user:'fixture-user',pass:'fixture-password'};
+function resumeSetup({storage={},profileId='p1',creds={...testAccount},progress={t:120,dur:600},storageUnavailable=false}={}) {
+ const writes=[],calls=[],toasts=[],relays=[],events={},callbacks=new Map(),choices={},store=storage;
+ if(!Object.hasOwn(store,'iptv_creds')) store.iptv_creds={...creds};
+ let saved=progress;
  let clock=0;
- const App={screens:{},log(){},toast(message){toasts.push(message);},esc(x){return x;},
+ const App={screens:{},creds,profileId,log(){},toast(message){toasts.push(message);},esc(x){return x;},
   streamUrl(kind,id){return 'stream-'+id;},prefs:{},progress:{get(){return saved;},put(key,value){writes.push([key,value.t]);saved={...saved,...value};}},
-  store:{get(key,fallback){return store[key]??fallback;},set(key,value){store[key]=value;}},
+  store:{get(key,fallback){return storageUnavailable?fallback:Object.hasOwn(store,key)?JSON.parse(JSON.stringify(store[key])):fallback;},set(key,value){if(!storageUnavailable)store[key]=JSON.parse(JSON.stringify(value));}},
+  isM3U(){return this.creds?.type==='m3u';},
   h(tag,cls,html){const node={tag,cls,html,children:[],appendChild(child){child.parentNode=this;this.children.push(child);return child;},removeChild(child){this.children.splice(this.children.indexOf(child),1);child.parentNode=null;}};return node;},
   fc(node,key,fn){choices[key]=fn;return node;},focus:{cur:null,set(){},modal:null},
   openVodRelay(url,container,ready,fastStart,resumeAt,invalid){
@@ -538,4 +541,101 @@ test('a selected alternate whose real duration cannot preserve the saved positio
    assert.equal(s.v.currentTime,120);
    assert.equal(s.P.sourceItem.id,3);
  }
+});
+
+function chooseAlternate(s) {
+ s.App.findResumeCopies=(_item,_excluded,cb)=>cb(null,[{id:2,ext:'mp4',title:'Fixture - altered provider text',year:'2020',badges:['HD']}]);
+ s.start();s.ready();s.fire('loadedmetadata');s.relays[0].invalid(120);
+ s.choices['resume-copy-0']();s.ready();s.fire('loadedmetadata');
+}
+function advanceAlternate(s) {
+ s.fire('timeupdate');s.v.currentTime=124;s.fire('timeupdate');
+}
+
+test('a verified alternate is persisted separately from progress and restored as the source after a restart',()=>{
+ const s=resumeSetup();chooseAlternate(s);
+ assert.equal(s.store.velvo_resume_sources_p1,undefined);
+ advanceAlternate(s);
+ const mapping=s.store.velvo_resume_sources_p1;
+ assert.equal(mapping.scope,s.store.velvo_resume_account_scope);
+ assert.deepEqual(mapping.entries,{m1:{id:2,ext:'mp4',year:2020}});
+ assert.deepEqual(s.writes,[]);
+ const restored=resumeSetup({storage:s.store});restored.start();
+ assert.equal(restored.relays[0].url,'stream-2');
+ assert.equal(restored.relays[0].resumeAt,120);
+ assert.equal(restored.P.item.id,1);
+ assert.equal(restored.P.sourceItem.title,'Fixture');
+ restored.ready();restored.fire('loadedmetadata');advanceAlternate(restored);restored.save(false);
+ assert.deepEqual(restored.writes,[['m1',124]]);
+});
+
+test('persisted sources are scoped to the saved account and profile and survive a temporary failed login',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const mapping=s.store.velvo_resume_sources_p1, original={id:1,year:'2020'};
+ const other=resumeSetup({storage:s.store,profileId:'p2'});
+ assert.equal(other.App.resumeMovieSource(original).id,1);
+ const restarted=resumeSetup({storage:s.store});
+ const old=restarted.App.creds, newAccount={...old,user:'another-user'};
+ restarted.App.creds=newAccount;
+ assert.equal(restarted.App.resumeMovieSource(original).id,1);
+ restarted.App.creds=old;
+ assert.equal(restarted.App.resumeMovieSource(original).id,2);
+ assert.deepEqual(restarted.store.velvo_resume_sources_p1,mapping);
+ restarted.App.resumeAccountChanged(old,{...old});
+ assert.equal(restarted.App.resumeMovieSource(original).id,2);
+ restarted.App.resumeAccountChanged(old,newAccount);
+ restarted.store.iptv_creds=newAccount;
+ const switched=resumeSetup({storage:s.store,creds:{...newAccount}});
+ assert.equal(switched.App.resumeMovieSource(original).id,1);
+});
+
+test('a persisted alternate with a definitive native source failure is forgotten and the user can choose another copy',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const restarted=resumeSetup({storage:s.store});
+ let lookup;
+ restarted.App.findResumeCopies=(_item,excluded,cb)=>{lookup=Array.from(excluded);cb(null,[]);};
+ restarted.start();restarted.ready();restarted.P.usingRelay=false;
+ restarted.v.error={code:4};restarted.fire('error');
+ assert.deepEqual(lookup,[1,2]);
+ assert.equal(restarted.P.suspended,true);
+ assert.equal(restarted.App.resumeMovieSource({id:1,year:2020}).id,1);
+ assert.equal(restarted.store.velvo_resume_sources_p1.entries.m1,undefined);
+ assert.deepEqual(restarted.writes,[]);
+});
+
+test('M3U selections and unavailable storage retain session-only alternatives',()=>{
+ for(const options of [{creds:{type:'m3u',url:'fixture-playlist'}},{storageUnavailable:true}]){
+  const s=resumeSetup(options);chooseAlternate(s);advanceAlternate(s);
+  assert.equal(s.App.resumeMovieSource({id:1,year:2020}).id,2);
+  assert.equal(s.store.velvo_resume_sources_p1,undefined);
+  const restarted=resumeSetup({...options,storage:s.store});
+  assert.equal(restarted.App.resumeMovieSource({id:1,year:2020}).id,1);
+ }
+});
+
+test('a source remembered in the session is ignored when the original ID has acquired a conflicting movie identity',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ assert.equal(s.App.resumeMovieSource({id:1,year:2020}).id,2);
+ assert.equal(s.App.resumeMovieSource({id:1,year:2021}).id,1);
+});
+
+test('invalid persisted source descriptors are ignored even when coercion would resemble an allowed value',()=>{
+ for(const malformed of [{ext:['mp4']},{imdbId:['tt1234567']},{id:'2'},{year:'2020'}]){
+  const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+  Object.assign(s.store.velvo_resume_sources_p1.entries.m1,malformed);
+  const restarted=resumeSetup({storage:s.store});
+  assert.equal(restarted.App.resumeMovieSource({id:1,year:2020}).id,1);
+ }
+});
+
+test('starting from the beginning and deleting a profile remove the persisted alternate',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const restarted=resumeSetup({storage:s.store});
+ restarted.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:false});
+ assert.equal(restarted.relays[0].url,'stream-1');
+ assert.equal(restarted.store.velvo_resume_sources_p1.entries.m1,undefined);
+ const second=resumeSetup({storage:s.store});chooseAlternate(second);advanceAlternate(second);
+ second.App.clearResumeProfile('p1');
+ assert.equal(second.App.resumeMovieSource({id:1,year:2020}).id,1);
+ assert.equal(resumeSetup({storage:s.store}).App.resumeMovieSource({id:1,year:2020}).id,1);
 });

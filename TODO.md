@@ -6,6 +6,7 @@
 
 ## Continue Watching
 
+- [x] Remember a working alternate movie across app restarts for the current IPTV account and profile. After a full close and relaunch on the C3, Continue Watching opened only the verified MP4, with no lookup or copy picker. The clock advanced near the saved position after about 10 seconds. Watch history was unchanged during the muted test.
 - [ ] Add a heart beside Remove to add or remove the movie or series from My List without opening Details. Keep OK on the tile as direct resume.
 
 ## Genre search

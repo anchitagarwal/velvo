@@ -752,7 +752,7 @@
         // details. The badge renderer attaches to it once metadata agrees.
         if (p.id != null && (base.id == null || String(base.id) === String(p.id))) {
           var earlyResume = movieResumeAt(A.progress.get('m' + p.id));
-          var earlySource = movieResumeSource({id:p.id, ext:base.ext}, earlyResume);
+          var earlySource = movieResumeSource({id:p.id, ext:base.ext, year:base.year, imdbId:base.imdbId}, earlyResume);
           if (canWarmPlayback(earlySource.ext)) {
             var earlyUrl = A.streamUrl('movie', earlySource.id, earlySource.ext);
             if (earlyUrl) moviePreparation = preparePlayback(earlyUrl, earlySource.ext, earlyResume);
@@ -1737,7 +1737,10 @@
           acts.appendChild(btn('', 'Hesap bilgilerini düzenle', 'set-edit', function () { R.go('login', { edit: true }); }));
           acts.appendChild(btn('', 'Hesaptan çık', 'set-logout', function () {
             sheet('IPTV hesabından çıkılsın mı?', [
-              ['Evet, çık', function () { A.store.set('iptv_creds', null); A.creds = null; A.clearCache(); R.root('login'); }],
+              ['Evet, çık', function () {
+                if (A.resumeAccountChanged) A.resumeAccountChanged(A.creds, null);
+                A.store.set('iptv_creds', null); A.creds = null; A.clearCache(); R.root('login');
+              }],
               ['Vazgeç', null]
             ]);
           }));
@@ -1831,6 +1834,7 @@
             msg.textContent = err ? 'Bağlanamadı: ' + err : mode === 'm3u' ? 'Listede oynatılabilir bir kayıt bulunamadı.' : 'Kullanıcı adı veya şifre hatalı.';
             return;
           }
+          if (A.resumeAccountChanged) A.resumeAccountChanged(old, cr);
           A.store.set('iptv_creds', cr);
           if (edit) { A.toast('Hesap bilgileri kaydedildi'); R.back(); }
           else R.root(A.profiles.list().length > 1 ? 'profiles' : 'home');

@@ -574,9 +574,40 @@
   }
 
   // ---- ilerleme kaydı
-  // An accepted alternate is remembered for this account/profile session.
-  // The original catalog item remains the only watch-history record.
-  var sourceAccount, sourceProfile, movieSources = {};
+  // Keep alternate source IDs apart from the original watch-history record.
+  // The opaque scope changes only on a successful account change or logout.
+  var sourceAccount, sourceProfile, movieSources = {}, scopeUnavailable = false;
+  var RESUME_SCOPE = 'velvo_resume_account_scope', RESUME_SOURCES = 'velvo_resume_sources_';
+
+  function sameResumeAccount(a, b) {
+    if (!a || !b) return false;
+    if (a.type === 'm3u' || b.type === 'm3u') return a.type === b.type && a.url === b.url;
+    return !!a.base && a.base === b.base && a.user === b.user && a.pass === b.pass;
+  }
+
+  function newResumeScope() {
+    var scope = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
+    A.store.set(RESUME_SCOPE, scope);
+    scopeUnavailable = A.store.get(RESUME_SCOPE, null) !== scope;
+    return scopeUnavailable ? null : scope;
+  }
+
+  A.resumeAccountChanged = function (old, next) {
+    if (sameResumeAccount(old, next)) return;
+    movieSources = {};
+    if (!A.store || newResumeScope()) return;
+    // If updating the scope fails, discard the old preferences wherever
+    // storage still permits writes. Playback retains its session fallback.
+    if (A.profiles) A.profiles.list().forEach(function (profile) {
+      A.store.set(RESUME_SOURCES + profile.id, null);
+    });
+  };
+
+  A.clearResumeProfile = function (id) {
+    if (sourceProfile === id) movieSources = {};
+    if (A.store) A.store.set(RESUME_SOURCES + id, null);
+  };
+
   function scopedMovieSources() {
     if (sourceAccount !== A.creds || sourceProfile !== A.profileId) {
       sourceAccount = A.creds;
@@ -585,7 +616,75 @@
     }
     return movieSources;
   }
-  A.resumeMovieSource = function (item) { return scopedMovieSources()['m' + item.id] || item; };
+
+  function storedMovieSources(create) {
+    if (!A.store || !A.profileId || !A.creds || A.creds.type === 'm3u' ||
+        !sameResumeAccount(A.creds, A.store.get('iptv_creds', null))) return null;
+    var scope = scopeUnavailable ? null : A.store.get(RESUME_SCOPE, null);
+    if (typeof scope !== 'string' || !/^[a-z0-9-]{10,80}$/.test(scope)) scope = create ? newResumeScope() : null;
+    if (!scope) return null;
+    var record = A.store.get(RESUME_SOURCES + A.profileId, null);
+    if (!record || record.scope !== scope || !record.entries || typeof record.entries !== 'object' || Array.isArray(record.entries)) {
+      return create ? {scope: scope, entries: {}} : null;
+    }
+    return record;
+  }
+
+  function sourceId(id) {
+    return /^(?:0|[1-9]\d{0,15})$/.test(String(id)) && +id <= 9007199254740991 ? +id : null;
+  }
+
+  function sourceExt(ext) { return typeof ext === 'string' && /^(?:mp4|mkv|m4v|mov|avi|wmv|webm|mpg|mpeg|ts|m3u8)$/.test(ext); }
+  function sourceYear(item) { return /^(?:18|19|20|21)\d\d$/.test(item.year) ? +item.year : 0; }
+  function sourceImdb(item) { return typeof item.imdbId === 'string' && /^tt\d{7,12}$/i.test(item.imdbId) ? item.imdbId.toLowerCase() : ''; }
+
+  function sourceIdentityMatches(item, saved) {
+    var year = sourceYear(item), imdbId = sourceImdb(item);
+    return (!saved.year || !year || saved.year === year) && (!saved.imdbId || !imdbId || saved.imdbId === imdbId);
+  }
+
+  A.resumeMovieSource = function (item) {
+    var key = 'm' + item.id, session = scopedMovieSources();
+    if (Object.prototype.hasOwnProperty.call(session, key)) {
+      var selected = session[key];
+      if (selected && !sourceIdentityMatches(item, selected)) { forgetMovieSource(item); return item; }
+      return selected ? selected.source : item;
+    }
+    var record = storedMovieSources(false), saved = record && record.entries[key];
+    if (!saved || sourceId(item.id) === null || typeof saved.id !== 'number' || sourceId(saved.id) === null ||
+        saved.id === +item.id || !sourceExt(saved.ext) ||
+        (saved.year != null && (typeof saved.year !== 'number' || sourceYear(saved) !== saved.year)) ||
+        (saved.imdbId != null && (typeof saved.imdbId !== 'string' || !sourceImdb(saved)))) return item;
+    if (!sourceIdentityMatches(item, saved)) { forgetMovieSource(item); return item; }
+    return {kind:'movie', id:saved.id, ext:saved.ext, title:item.title, year:item.year, imdbId:item.imdbId, badges:[]};
+  };
+
+  function rememberMovieSource(item, source) {
+    var key = 'm' + item.id, year = sourceYear(item), imdbId = sourceImdb(item);
+    scopedMovieSources()[key] = {source:source, year:year, imdbId:imdbId};
+    var id = sourceId(source.id);
+    if (sourceId(item.id) === null || id === null || id === +item.id || !sourceExt(source.ext)) return;
+    var record = storedMovieSources(true);
+    if (!record) return;
+    var entry = {id:id, ext:source.ext};
+    if (year) entry.year = year;
+    if (imdbId) entry.imdbId = imdbId;
+    delete record.entries[key];
+    record.entries[key] = entry;
+    var keys = Object.keys(record.entries);
+    keys.slice(0, Math.max(0, keys.length - 100)).forEach(function (old) { delete record.entries[old]; });
+    A.store.set(RESUME_SOURCES + A.profileId, record);
+  }
+
+  function forgetMovieSource(item) {
+    var key = 'm' + item.id;
+    // A failed storage write must not resurrect this source in the session.
+    scopedMovieSources()[key] = null;
+    var record = storedMovieSources(false);
+    if (!record || !Object.prototype.hasOwnProperty.call(record.entries, key)) return;
+    delete record.entries[key];
+    A.store.set(RESUME_SOURCES + A.profileId, record);
+  }
 
   function saveProgress(final) {
     var it = P.item, v = P.v;
@@ -982,7 +1081,7 @@
   function offerResumeCopies(reason) {
     var original = P.item, source = P.sourceItem || original;
     var account = A.creds, profile = A.profileId;
-    delete scopedMovieSources()['m' + original.id];
+    forgetMovieSource(original);
     if (!P.failedCopies) P.failedCopies = [original.id];
     if (P.failedCopies.map(String).indexOf(String(source.id)) < 0) P.failedCopies.push(source.id);
     P.suspended = true;
@@ -998,7 +1097,8 @@
       var overlay = A.h('div', 'sheet-ov'), box = A.h('div', 'sheet resume-copy-sheet');
       box.appendChild(A.h('div', 'ph2 nt', 'Resume another copy'));
       box.appendChild(A.h('p', 'resume-copy-message nt', reason === 'runtime' ?
-        'This copy has a different runtime. Your place is saved.' : 'This copy has missing video here. Your place is saved.'));
+        'This copy has a different runtime. Your place is saved.' : reason === 'unavailable' ?
+          'This copy could not be opened. Your place is saved.' : 'This copy has missing video here. Your place is saved.'));
       box.appendChild(A.h('p', 'resume-copy-message nt', loading ? 'Checking for matching movies…' :
         candidates.length ? 'Other copies may have different cuts, audio or subtitles.' : 'No matching copy was found.'));
       var first;
@@ -1044,6 +1144,10 @@
     if (P.scrub) P.scrub.reset();
     P.retryHealthySince = null;
     if (P.retryCount >= 2) {
+      if (P.resumeAttempt && P.item.kind === 'movie' && P.sourceItem !== P.item && A.findResumeCopies) {
+        offerResumeCopies('unavailable');
+        return;
+      }
       endRecoveryFeedback();
       P.pauseIcon.classList.remove('hidden');
       showControls('p-play');
@@ -1127,9 +1231,9 @@
     var saved = item.kind !== 'live' && item.resume && A.progress && A.progress.get((item.kind === 'movie' ? 'm' : 'e') + item.id);
     var resumeAt = saved && isFinite(saved.t) && isFinite(saved.dur) && saved.t > 30 && saved.t < saved.dur * 0.95 ? Number(saved.t) : 0;
     P.resumeAttempt = resumeAt ? { target: resumeAt, original: resumeAt, savedDuration: Number(saved.dur) } : null;
-    if (item.kind === 'movie' && !resumeAt) delete scopedMovieSources()['m' + item.id];
+    if (item.kind === 'movie' && !resumeAt) forgetMovieSource(item);
     var source = item.kind === 'movie' && resumeAt ? alternate || A.resumeMovieSource(item) : item;
-    P.sourceItem = source === item ? item : {kind:'movie', id:source.id, ext:source.ext, title:source.title, year:source.year, imdbId:source.imdbId, badges:source.badges};
+    P.sourceItem = source === item ? item : {kind:'movie', id:source.id, ext:source.ext, title:item.title, year:source.year || item.year, imdbId:source.imdbId || item.imdbId, badges:source.badges};
     P.title.textContent = item.title;
     P.sub.innerHTML = A.esc(item.sub || '') + (item.kind === 'live' ? '<span class="plive">CANLI</span>' : '');
     P.spin.classList.remove('hidden');
@@ -1314,7 +1418,7 @@
         else if (time - attempt.observed >= 0.25) {
           P.resumeAttempt = null;
           if (P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item) {
-            scopedMovieSources()['m' + P.item.id] = P.sourceItem;
+            rememberMovieSource(P.item, P.sourceItem);
           }
         }
       }
@@ -1330,6 +1434,11 @@
       if (P.item.kind === 'live' && !A.isM3U() && /\.m3u8$/.test(P.url)) {
         P.url = A.streamUrl('live', P.item.id, 'ts');
         v.src = P.url; v.load(); v.play();
+        return;
+      }
+      if (P.resumeAttempt && P.item.kind === 'movie' && P.sourceItem !== P.item && !P.usingRelay &&
+          (code === 3 || code === 4) && A.findResumeCopies) {
+        offerResumeCopies('unavailable');
         return;
       }
       if (P.item.kind !== 'live' && (code === 2 || P.usingRelay && (code === 3 || code === 4))) { recoverVideo(v); return; }

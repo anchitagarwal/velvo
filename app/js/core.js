@@ -169,6 +169,7 @@ var App = (function () {
     current: function () { return this.get(A.profileId) || this.list()[0]; },
     add: function (name, color) {
       var l = this.list(), id = 'p' + Date.now().toString(36);
+      if (A.clearResumeProfile) A.clearResumeProfile(id);
       l.push({ id: id, name: name, color: color });
       this.save(l);
       return id;
@@ -180,6 +181,7 @@ var App = (function () {
     },
     remove: function (id) {
       this.save(this.list().filter(function (p) { return p.id !== id; }));
+      if (A.clearResumeProfile) A.clearResumeProfile(id);
       ['sahne_prefs_', 'sahne_progress_', 'sahne_fav_', 'sahne_trackmem_'].forEach(function (k) { try { localStorage.removeItem(k + id); } catch (e) { /* yoksay */ } });
     }
   };
