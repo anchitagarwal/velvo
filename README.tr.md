@@ -51,37 +51,40 @@ Demo listedeki *Sintel* filminde 1 ses ve 10 gömülü altyazı dili var. Altyaz
 
 Velvo ayrıca M3U listelerinde isteğe bağlı iki alanı okur: `tvg-backdrop` (ana sayfa ve detay için yatay görsel) ve `tvg-plot` (kısa özet). Nasıl kullanıldıklarını demo listede görebilirsin.
 
-## TV'ye kurulum (Geliştirici Modu)
+## TV kurulumu ve sürüm dağıtımı
 
-Velvo henüz LG Content Store'da değil. O zamana kadar LG'nin ücretsiz geliştirici araçlarıyla kurabilirsin:
+Velvo'nun TV sürümleri LG'nin ücretsiz geliştirici araçlarıyla kurulur.
 
 1. [webostv.developer.lge.com](https://webostv.developer.lge.com) adresinde ücretsiz bir hesap aç.
 2. TV'de LG Content Store'dan **Developer Mode** uygulamasını kur. Bu hesapla giriş yap, *Dev Mode Status*'u aç ve TV'yi yeniden başlat.
 3. Developer Mode uygulamasını tekrar aç ve *Key Server*'ı aç.
-4. Bilgisayarında şu komutları çalıştır:
+4. Dağıtım için kullanılan Mac'e Node.js 24 LTS, GitHub CLI (`gh`) ve webOS CLI kur.
 
 ```bash
-npm install -g @webos-tools/cli
+npm install -g @webos-tools/cli@3.2.6
 ```
 
 ```bash
 ares-setup-device
 ```
 
-TV'yi IP adresi, `9922` portu ve `prisoner` kullanıcısıyla ekle.
+TV'yi `lg-tv` adıyla, IP adresi, `9922` portu ve `prisoner` kullanıcısıyla ekle.
 
 ```bash
-ares-novacom --device tv --getkey
+ares-novacom --device lg-tv --getkey
 ```
 
 Developer Mode uygulamasında görünen parolayı gir.
 
-```bash
-ares-package app service -o dist
-```
+Dağıtım betiğini Mac'te, deponun kök dizininden çalıştır. `fork` adlı Git uzak deposu, Velvo sürümlerini yayımlayan GitHub fork'unu göstermeli. `gh` bu depodaki Actions çalıştırmalarını okuyabilmeli.
+
+- `node scripts/tv-release.cjs` komutu `fork/main` dalının güncel sürümünü geçici bir dizine çıkarır, kontrolleri çalıştırır, uygulama ve servisi birlikte paketler ve CI durumunu bildirir. CI beklemedeyken veya durumuna erişilemediğinde yerel kontroller başarılı olabilir. Komut geçici paketi siler ve TV'ye bağlanmaz.
+- `node scripts/tv-release.cjs --deploy --playback-cleared` komutu Velvo'yu `lg-tv` cihazına kurar. Bu Mac'ten dağıtım için açık izin aldıktan ve TV'de kimsenin izlemediğini doğruladıktan veya izlemeyi kesmek için o anda izin aldıktan sonra çalıştır. Betik, `fork/main` dalının güncel commit'i için başarılı bir **Velvo CI** push çalıştırması gerektirir. Paketi o commit'ten oluşturur ve uygulamayı yerinde güncellemeden önce CI durumuyla dalın ucunu tekrar kontrol eder. Ardından Velvo'yu açıp çalıştığını doğrular.
+
+Geliştirme sırasında yerel bir paket oluşturmak için şu komutu çalıştır. Test kurulumları dahil TV'ye yapılan tüm kurulumlarda Mac'teki dağıtım betiğini kullan.
 
 ```bash
-ares-install --device tv dist/*.ipk
+ares-package app service -o dist
 ```
 
 Geliştirici Modu oturumu yaklaşık 50 saat sonra biter. Uygulamanın silinmemesi için Developer Mode uygulamasından *Extend* ile süreyi uzat.
@@ -104,7 +107,7 @@ Geliştirici Modu oturumu yaklaşık 50 saat sonra biter. Uygulamanın silinmeme
 - TV'de hata ayıklamak için şunu çalıştır:
 
 ```bash
-ares-inspect --device tv --app io.github.ftanborn.velvo --open
+ares-inspect --device lg-tv --app io.github.ftanborn.velvo --open
 ```
 
 ## Çeviriler

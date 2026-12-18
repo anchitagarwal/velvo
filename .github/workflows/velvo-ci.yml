@@ -1,0 +1,51 @@
+name: Velvo CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Test
+        run: node --test tests/*.test.cjs
+
+      - name: Check whitespace in changes
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="$DIFF_BASE"
+          if [[ "$base" == 0000000000000000000000000000000000000000 ]]; then
+            base=$(git hash-object -t tree /dev/null)
+          elif ! git cat-file -e "$base^{commit}"; then
+            git fetch --no-tags origin "$base"
+          fi
+          git diff --check "$base" HEAD
+
+      - name: Install build tools
+        run: npm install --global @webos-tools/cli@3.2.6 acorn@8.18.0
+
+      - name: Check ES5 syntax per app script
+        run: |
+          find app/js -type f -name '*.js' -exec sh -ec '
+            for file do
+              acorn --ecma5 --silent "$file"
+            done
+          ' sh {} +
+
+      - name: Package the app and service
+        run: ares-package app service -o dist
