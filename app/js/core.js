@@ -117,14 +117,22 @@ var App = (function () {
     var title = parts[0] || '';
     for (var i = 1; i < parts.length; i++) {
       var p = parts[i];
-      if (/^(19|20)\d\d$/.test(p)) out.year = p;
+      if (/^(19|20)\d\d$/.test(p)) {
+        if (out.year && out.year !== p) out.yearConflict = true;
+        out.year = p;
+      }
       else if (/^\d+(\.\d+)?$/.test(p)) out.rating = p;
       else if (PLATFORMS[p]) out.badges.push(PLATFORMS[p]);
       else if (/^extended version$/i.test(p)) out.badges.push('Uzun versiyon');
       else out.badges.push(p);
     }
     m = /\s*\((\d{4})\)\s*$/.exec(title);
-    if (m) { out.year = out.year || m[1]; title = title.slice(0, m.index); }
+    if (m) {
+      // Keep the first year, but note a contradiction for version grouping.
+      if (out.year && out.year !== m[1]) out.yearConflict = true;
+      out.year = out.year || m[1];
+      title = title.slice(0, m.index);
+    }
     out.title = title.trim();
     return out;
   };
@@ -489,12 +497,73 @@ var App = (function () {
   };
 
   // Ham listeleri ortak öğe biçimine çevir
-  function itemYear(cleaned, raw) {
+  // Every valid year a record states, in the order itemYear trusts them:
+  // the title, the year field, release dates and a formatted title suffix.
+  function yearSources(cleaned, raw) {
     var suffix = /\s+[-–—]\s*((?:18|19|20|21)\d\d)$/.exec(cleaned.title);
     return [cleaned.year, raw.year, raw.release_date, raw.releasedate, raw.releaseDate, suffix && suffix[1]].map(function (value) {
       var match = /^(?:18|19|20|21)\d\d(?=$|[-/])/.exec(String(value || '').trim());
       return match ? match[0] : '';
-    }).filter(Boolean)[0] || '';
+    }).filter(Boolean);
+  }
+
+  function itemYear(cleaned, raw) {
+    return yearSources(cleaned, raw)[0] || '';
+  }
+
+  // True when a record names two different years anywhere itemYear looks,
+  // or twice in its title. Only matching of copies reads this; the displayed
+  // year and ranking keep using itemYear.
+  function itemYearConflict(cleaned, raw) {
+    if (cleaned.yearConflict) return true;
+    var years = yearSources(cleaned, raw);
+    return years.some(function (value) { return value !== years[0]; });
+  }
+  A.itemYearConflict = itemYearConflict;
+  A.itemYears = yearSources;
+
+  // True when a series listing has an explicit season or episode field, so
+  // it names one part of a show rather than the show. Runtime fields such
+  // as episode_run_time and the list position num are not such fields.
+  function seriesPartFields(raw) {
+    return ['season', 'season_number', 'season_num', 'season_no', 'season_id', 'seasonNumber', 'seasonNum', 'seasonNo', 'seasonId',
+      'episode', 'episode_num', 'episode_number', 'episode_no', 'episode_id', 'episodeNum', 'episodeNumber', 'episodeNo',
+      'episodeId', 'ep_num', 'epNum'].some(function (key) {
+      var value = raw[key];
+      return typeof value === 'number' ? isFinite(value) :
+        typeof value === 'string' && /^\s*(?:(?:s|season|e|ep|episode)[\s._-]?)?\d+\s*$/i.test(value);
+    });
+  }
+
+  // A valid IMDb title ID, normalized from an ID or a title URL. Zero,
+  // placeholder IDs such as tt0000000 and malformed values give ''.
+  function imdbKey(value) {
+    var match = /^(?:https?:\/\/(?:www\.|m\.)?imdb\.com\/title\/)?(tt\d{7,12})\/?(?:[?#][^\s]*)?$/i.exec(String(value == null ? '' : value).trim());
+    return match && !/^tt0+$/i.test(match[1]) ? match[1].toLowerCase() : '';
+  }
+  A.imdbKey = imdbKey;
+
+  // Version evidence from every IMDb field of one record, read with
+  // imdbKey: the first valid ID in field order, and whether another field
+  // states a different valid one. Placeholders and malformed values are
+  // ignored. Only version grouping and chosen-copy recovery read this; the
+  // item's imdbId keeps its usual source.
+  function itemImdbEvidence(raw) {
+    var first = '', conflict = false;
+    [raw.imdb_id, raw.imdb, raw.imdbId, raw.imdbID].forEach(function (value) {
+      var id = imdbKey(value);
+      if (id && first && id !== first) conflict = true;
+      first = first || id;
+    });
+    return {id:first, conflict:conflict};
+  }
+
+  // Grouping-only fields: the first valid IMDb ID as versionImdb, and
+  // imdbConflict when the record names two.
+  function addImdbEvidence(item, raw) {
+    var evidence = itemImdbEvidence(raw);
+    if (evidence.id) item.versionImdb = evidence.id;
+    if (evidence.conflict) item.imdbConflict = true;
   }
 
   function itemReleaseDate(raw) {
@@ -537,9 +606,11 @@ var App = (function () {
     var more = raw.category_ids;
     if (typeof more === 'string') more = more.split(',');
     if (Array.isArray(more)) ids = ids.concat(more);
+    // String IDs are trimmed, so '1, 2' names category '2'; numeric IDs
+    // stay as they are.
     var seen = Object.create(null);
-    return ids.filter(function (id) {
-      if (id == null || (typeof id !== 'string' && typeof id !== 'number') || !String(id).trim() || seen[String(id)]) return false;
+    return ids.map(function (id) { return typeof id === 'string' ? id.trim() : id; }).filter(function (id) {
+      if (id == null || (typeof id !== 'string' && typeof id !== 'number') || id === '' || seen[String(id)]) return false;
       seen[String(id)] = true;
       return true;
     });
@@ -560,16 +631,27 @@ var App = (function () {
   A.toItem = {
     movie: function (m) {
       var c = A.clean(m.name), scores = itemRating(c, m), cats = categoryIds(m);
-      return { type: 'movie', id: m.stream_id, title: c.title, year: itemYear(c, m), releaseDate: itemReleaseDate(m),
+      var item = { type: 'movie', id: m.stream_id, title: c.title, year: itemYear(c, m), releaseDate: itemReleaseDate(m),
         imdbId: m.imdb_id || m.imdb, rating: scores.rating, playlistRating: scores.playlistRating,
         badges: c.badges, rank: c.rank, poster: m.stream_icon || m.cover, backdrop: firstBackdrop(m), plot: m.plot || m.description || '',
         genre: genreText(m), ext: m.container_extension, added: +m.added || 0, cat: cats[0], categoryIds: cats };
+      // The displayed year keeps its usual source. Version grouping alone
+      // reads this flag and keeps a record with contradictory years apart.
+      if (itemYearConflict(c, m)) item.yearConflict = true;
+      addImdbEvidence(item, m);
+      return item;
     },
     series: function (s) {
       var c = A.clean(s.name), scores = itemRating(c, s), cats = categoryIds(s);
-      return { type: 'series', id: s.series_id, title: c.title, year: itemYear(c, s), releaseDate: itemReleaseDate(s),
+      var item = { type: 'series', id: s.series_id, title: c.title, year: itemYear(c, s), releaseDate: itemReleaseDate(s),
         imdbId: s.imdb_id || s.imdb, rating: scores.rating, playlistRating: scores.playlistRating, badges: c.badges, poster: s.cover,
         backdrop: firstBackdrop(s), plot: s.plot || s.description || '', genre: genreText(s), added: +s.last_modified || +s.added || 0, cat: cats[0], categoryIds: cats };
+      // Version grouping alone reads these flags: contradictory years, and a
+      // listing that states its own season or episode number.
+      if (itemYearConflict(c, s)) item.yearConflict = true;
+      addImdbEvidence(item, s);
+      if (seriesPartFields(s)) item.seriesPart = true;
+      return item;
     },
     live: function (ch) {
       return { type: 'live', id: ch.stream_id, title: String(ch.name || '').replace(/^[A-Z]{2}:\s*/, ''), poster: ch.stream_icon, cat: ch.category_id };

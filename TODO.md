@@ -15,6 +15,18 @@
 
 ## Genre search
 
+- [ ] Show one poster per movie in Movies → genre results, with a dropdown to choose a version.
+  - Group matching copies before pagination. Keep the first card's position in the existing year and rating order. Match by trusted movie ID or, when unambiguous, cleaned title and year. Keep remakes and conflicting matches separate.
+  - Show a small “4 versions ▾” on posters with multiple copies. Click or OK opens a dropdown anchored to the poster. Up and Down move through versions, OK opens Details for that copy, and Back returns focus to the poster. Single copies open Details directly.
+  - Lead with short labels such as “4K · HDR”, “1080p · Hindi”, “720p” and “CAM Rip”. Strip repeated titles and release tags. Show language, cut or source when it helps distinguish copies. Use “Quality unknown” for missing data and keep same-quality copies individually selectable.
+  - Highlight the last working version when known. Otherwise list higher resolutions first and camera recordings last. Verify on the C3 with the remote and pointer, including returning from Details without losing the selected version or scroll position.
+  - Done locally: one card per film across all loaded genres, a version dropdown with short labels and “Last worked”/“Verified” marks, and chosen-copy playback and recovery. Remakes, conflicting IDs or years and extras stay separate; ranking and ordinary resume are unchanged.
+  - Offline evidence: unit tests and `node tools/browser-fixture/run-genre-versions.cjs`.
+  - TV check pending on the C3: remote and pointer, return from Details, and grouping against the real catalog.
+- [ ] Show one poster per show in Series → genre results, with the same version dropdown.
+  - Done locally: the Movies dropdown for shows, with its own index. Reboots, conflicting IDs or years, and season or episode listings stay separate.
+  - Offline evidence: unit tests and `node tools/browser-fixture/run-series-versions.cjs`.
+  - TV check pending on the C3: remote and pointer, and grouping against the real series catalog.
 - [ ] Press Right on the last genre tile in a Movies or Series row to reach the first tile of the next row. Stay on the final tile if no row follows.
   - Done locally: Right goes to the next row's first tile even when another tile in that row was selected before. It stays on the last tile of a short final row. Up, Down, the sidebar, Back, Trending and the compact genre search are unchanged. Unit tests cover Movies and Series.
   - TV check pending: Movies and Series on the C3.

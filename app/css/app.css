@@ -177,6 +177,33 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .genre-results .discovery-more-row { height: 136px; padding-top: 14px; }
 .genre-status { font-size: 29px; color: #aeb3bd; padding: 18px 0; }
 
+/* Movie versions in genre results: a small count on the poster and a menu
+   anchored to it. The poster keeps its focused size while the menu is open. */
+.pc .versions-chip { position: absolute; left: 8px; bottom: 8px; padding: 4px 9px; border-radius: 6px; background: rgba(10,10,12,.88);
+  border: 1px solid rgba(255,255,255,.28); color: #fff; font-size: 17px; font-weight: 700; line-height: 1.2; white-space: nowrap; }
+.pc.has-versions .track-availability { bottom: 44px; }
+.pc.versions-open .im { transform: scale(1.07); box-shadow: 0 0 0 5px #fff, 0 18px 50px rgba(0,0,0,.6); }
+.version-ov { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; z-index: 30; background: rgba(6,7,10,.5); }
+.version-menu { position: absolute; width: 470px; padding: 14px; border-radius: 20px; background: rgba(22,24,30,.98);
+  border: 2px solid rgba(255,255,255,.14); box-shadow: 0 24px 64px rgba(0,0,0,.65); }
+.version-head { height: 84px; padding: 6px 16px 0; }
+.version-title { font-size: 28px; font-weight: 800; line-height: 38px; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.version-count { font-size: 20px; font-weight: 700; line-height: 28px; color: #8f95a0; letter-spacing: 1px; text-transform: uppercase; }
+.version-list { position: relative; overflow: hidden; }
+.version-list.more-above { box-shadow: inset 0 14px 12px -12px rgba(255,255,255,.35); }
+.version-list.more-below { box-shadow: inset 0 -14px 12px -12px rgba(255,255,255,.35); }
+.version-list.more-above.more-below { box-shadow: inset 0 14px 12px -12px rgba(255,255,255,.35), inset 0 -14px 12px -12px rgba(255,255,255,.35); }
+.version-opt { position: relative; height: 64px; line-height: 64px; padding: 0 16px; border-radius: 12px; font-size: 27px; font-weight: 650;
+  color: #e3e6eb; white-space: nowrap; overflow: hidden; }
+.version-label { display: block; overflow: hidden; text-overflow: ellipsis; }
+.version-opt.last .version-label { margin-right: 150px; }
+.version-opt.camera .version-label { color: #f1b07c; }
+.version-tag { position: absolute; right: 14px; top: 15px; height: 34px; line-height: 34px; padding: 0 11px; border-radius: 8px;
+  background: rgba(31,199,166,.2); color: #7ae8cf; font-size: 19px; font-weight: 700; }
+.version-opt.focus { background: #fff; color: #0a0b0f; }
+.version-opt.focus .version-label { color: #0a0b0f; }
+.version-opt.focus .version-tag { background: #0d7a66; color: #fff; }
+
 /* ---------- detay ---------- */
 .seg { display: inline-block; background: rgba(255,255,255,.08); border-radius: 14px; padding: 6px; white-space: nowrap; }
 .seg span { display: inline-block; padding: 12px 26px; border-radius: 10px; font-size: 26px; font-weight: 600; color: #c4c8d0; }

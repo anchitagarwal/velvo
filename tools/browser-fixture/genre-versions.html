@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo fixture: movie versions</title>
+<link rel="stylesheet" href="../../app/css/app.css">
+</head>
+<body>
+<div id="screens"></div>
+<nav id="rail" class="rail-zone hidden"></nav>
+<div id="toast" class="toast"></div>
+<script>
+// Synthetic catalog only: invented titles, a placeholder account on a
+// reserved domain and the repository's demo posters.
+(function () {
+  var posters = ['../../docs/demo/poster-sintel.jpg', '../../docs/demo/poster-tos.jpg', '../../docs/demo/poster-blender.jpg'];
+  var streams = [], next = 1;
+  function add(name, fields) {
+    var id = fields && fields.stream_id || next++;
+    var record = {stream_id: id, name: name, container_extension: 'mp4', category_id: '1', rating: '6.0', added: 1700000000 + id,
+      stream_icon: posters[id % posters.length]};
+    Object.keys(fields || {}).forEach(function (key) { record[key] = fields[key]; });
+    streams.push(record);
+  }
+  for (var i = 0; i < 60; i++) add('Synthetic Film ' + (i + 1) + ' (' + (2025 - Math.floor(i / 6)) + ')', {rating: (8.9 - (i % 6) * 0.3).toFixed(1)});
+  add('Fixture Summit (2025) | 1080p | Hindi', {stream_id: 901, rating: '8.0'});
+  add('Fixture Summit (2025) | 4K | HDR', {stream_id: 902, rating: '7.2'});
+  add('Fixture Summit (2025) | CAM', {stream_id: 903, rating: '5.1'});
+  add('Fixture Summit (2025) | 720p', {stream_id: 904, rating: '6.5'});
+  add('Fixture Summit (1999)', {stream_id: 905, rating: '7.0'});
+  add('Fixture Harbor', {stream_id: 911, imdb_id: 'tt1000001', year: '2023', rating: '7.7', container_extension: 'mkv'});
+  add('Fixture Harbor 4K HDR', {stream_id: 912, imdb_id: 'tt1000001', year: '2023', rating: '7.0'});
+  add('Fixture Harbor (2023) | Extended Version', {stream_id: 913, rating: '6.9'});
+  // Filed only under Drama: it still joins the Harbor card in Action.
+  add('Fixture Harbor (2023) [1080p]', {stream_id: 914, rating: '6.8', category_id: '2'});
+  // Release tags in brackets on every copy, with no ID. The provider year
+  // places them in the ranking, which does not read a year before a tag.
+  add('Fixture Coast (2022) [4K]', {stream_id: 941, rating: '6.3', year: '2022'});
+  add('Fixture Coast (2022) [1080p]', {stream_id: 942, rating: '6.2', year: '2022'});
+  add('Twin Fixture (2020)', {stream_id: 921, imdb_id: 'tt2000001', rating: '7.3'});
+  add('Twin Fixture (2020)', {stream_id: 922, imdb_id: 'tt2000002', rating: '7.1'});
+  add('Twin Fixture (2020) | 1080p', {stream_id: 923, rating: '7.0'});
+  [['1080p'], ['1080p'], ['720p'], ['SD'], ['CAM'], [], ['4K'], ['1080p', 'Hindi'], ['HDTS']].forEach(function (tags, j) {
+    add(['Fixture Lowland (2017)'].concat(tags).join(' | '), {stream_id: 931 + j, rating: (6.4 - j * 0.1).toFixed(1),
+      container_extension: j === 1 ? 'mkv' : 'mp4'});
+  });
+
+  function byId(id) { return streams.filter(function (s) { return String(s.stream_id) === String(id); })[0]; }
+  window.FIXTURE = {
+    seed: {
+      iptv_creds: {type: 'xtream', base: 'http://fixture.invalid', user: 'fixture', pass: 'fixture'},
+      sahne_profiles: [{id: 'p1', name: 'Fixture', color: 0}],
+      sahne_active: 'p1',
+      // Progress on the first Summit copy, and the 720p copy verified as its
+      // alternate for this account and profile.
+      sahne_progress_p1: {m901: {type: 'movie', hidden: false, id: 901, title: 'Fixture Summit', year: '2025', ext: 'mp4',
+        t: 600, dur: 5400, updated: 1700000000000}},
+      velvo_resume_account_scope: 'fixture-scope-0001',
+      velvo_resume_sources_p1: {scope: 'fixture-scope-0001', entries: {m901: {id: 904, ext: 'mp4', year: 2025}}}
+    },
+    api: function (params) {
+      switch (params.action) {
+        case 'get_vod_categories': return [{category_id: '1', category_name: 'Action Movies'}, {category_id: '2', category_name: 'Drama Movies'}];
+        case 'get_vod_streams': return params.category_id ? streams.filter(function (s) { return s.category_id === params.category_id; }) : streams;
+        case 'get_vod_info':
+          var s = byId(params.vod_id);
+          return s ? {info: {name: s.name, plot: 'Synthetic plot for an offline fixture.', genre: 'Action', duration_secs: 5400,
+            cover_big: s.stream_icon, video: {width: 1920}}, movie_data: {stream_id: s.stream_id, name: s.name,
+            container_extension: s.container_extension, category_id: '1'}} : null;
+        default: return [];
+      }
+    }
+  };
+}());
+</script>
+<script src="offline-env.js"></script>
+<script src="../../app/js/core.js"></script>
+<script src="../../app/js/i18n.js"></script>
+<script src="../../app/js/mp4.js"></script>
+<script src="../../app/js/mkv-subtitles.js"></script>
+<script src="../../app/js/subtitle-overlay.js"></script>
+<script src="../../app/js/external-subtitles.js"></script>
+<script src="../../app/js/vod-relay.js"></script>
+<script src="../../app/js/scrub.js"></script>
+<script src="../../app/js/startup-stats.js"></script>
+<script src="../../app/js/player.js"></script>
+<script src="../../app/js/movie-ratings.js"></script>
+<script src="../../app/js/discovery.js"></script>
+<script src="../../app/js/screens.js"></script>
+</body>
+</html>

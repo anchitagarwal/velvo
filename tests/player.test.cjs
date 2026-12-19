@@ -639,3 +639,239 @@ test('starting from the beginning and deleting a profile remove the persisted al
  assert.equal(second.App.resumeMovieSource({id:1,year:2020}).id,1);
  assert.equal(resumeSetup({storage:s.store}).App.resumeMovieSource({id:1,year:2020}).id,1);
 });
+
+test('a copy chosen from a version menu resumes itself and keeps the alternate verified for it',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const mapping=JSON.parse(JSON.stringify(s.store.velvo_resume_sources_p1));
+ const picked=resumeSetup({storage:s.store});
+ assert.equal(picked.App.verifiedMovieSourceId({id:1,year:'2020'}),2);
+ assert.equal(picked.App.verifiedMovieSourceId({id:2,year:'2020'}),null);
+ picked.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true,pickedCopy:true});
+ assert.equal(picked.relays[0].url,'stream-1');
+ assert.equal(picked.relays[0].resumeAt,120);
+ assert.equal(picked.P.sourceItem,picked.P.item);
+ picked.ready();picked.fire('loadedmetadata');advanceAlternate(picked);picked.save(false);
+ assert.deepEqual(picked.writes,[['m1',124]]);
+ assert.deepEqual(picked.store.velvo_resume_sources_p1,mapping);
+ // Without the menu intent, the verified alternate still resumes.
+ const later=resumeSetup({storage:s.store});later.start();
+ assert.equal(later.relays[0].url,'stream-2');
+});
+
+test('a chosen copy that fails at the saved position offers other copies without forgetting its verified alternate',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const mapping=JSON.parse(JSON.stringify(s.store.velvo_resume_sources_p1));
+ const picked=resumeSetup({storage:s.store});
+ let lookup;
+ picked.App.findResumeCopies=(_item,excluded,cb)=>{lookup=Array.from(excluded);cb(null,[]);};
+ picked.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true,pickedCopy:true});
+ picked.ready();picked.fire('loadedmetadata');picked.relays[0].invalid(120);
+ assert.deepEqual(lookup,[1]);
+ assert.equal(picked.P.suspended,true);
+ assert.deepEqual(picked.store.velvo_resume_sources_p1,mapping);
+ assert.deepEqual(picked.writes,[]);
+});
+
+test('reading the verified alternate for a version menu never changes stored or session records',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const restarted=resumeSetup({storage:s.store}), mapping=JSON.parse(JSON.stringify(s.store.velvo_resume_sources_p1));
+ assert.equal(restarted.App.verifiedMovieSourceId({id:1,year:'2021'}),null);
+ assert.deepEqual(restarted.store.velvo_resume_sources_p1,mapping);
+ assert.equal(restarted.App.verifiedMovieSourceId({id:1,year:'2020'}),2);
+ restarted.App.creds={...restarted.App.creds,user:'another-user'};
+ assert.equal(restarted.App.verifiedMovieSourceId({id:1,year:'2020'}),null);
+ assert.equal(s.App.verifiedMovieSourceId({id:1,year:'2020'}),2);
+ assert.equal(s.App.verifiedMovieSourceId({id:1,year:'2021'}),null);
+ assert.equal(s.App.resumeMovieSource({id:1,year:2020}).id,2);
+});
+
+test('starting a chosen copy from the beginning keeps the alternate verified for it',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const mapping=JSON.parse(JSON.stringify(s.store.velvo_resume_sources_p1));
+ const picked=resumeSetup({storage:s.store,progress:null});
+ picked.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:false,pickedCopy:true});
+ assert.equal(picked.relays[0].url,'stream-1');
+ assert.deepEqual(picked.store.velvo_resume_sources_p1,mapping);
+ assert.equal(picked.App.verifiedMovieSourceId({id:1,year:'2020'}),2);
+ // A plain start still forgets it, as before.
+ picked.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:false});
+ assert.equal(picked.App.verifiedMovieSourceId({id:1,year:'2020'}),null);
+});
+
+function pickedResume(s,candidates=[]){
+ const picked=resumeSetup({storage:s.store}),lookups=[];
+ picked.App.findResumeCopies=(_item,excluded,cb)=>{lookups.push(Array.from(excluded));cb(null,candidates);};
+ picked.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true,pickedCopy:true});
+ picked.ready();picked.fire('loadedmetadata');
+ return {picked,lookups};
+}
+
+test('a chosen copy with a native decode or source error at the saved position offers the recovery picker',()=>{
+ for(const code of [3,4]){
+  const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+  const mapping=JSON.parse(JSON.stringify(s.store.velvo_resume_sources_p1));
+  const {picked,lookups}=pickedResume(s);
+  picked.P.usingRelay=false;picked.v.error={code};picked.fire('error');
+  assert.deepEqual(lookups,[[1]]);
+  assert.equal(picked.P.suspended,true);
+  assert.equal(picked.P.resumeAttempt.target,120);
+  assert.deepEqual(picked.store.velvo_resume_sources_p1,mapping);
+  assert.deepEqual(picked.writes,[]);
+ }
+ // A plain resume of a movie without an alternate keeps its usual error.
+ const plain=resumeSetup();plain.App.findResumeCopies=()=>assert.fail('no picker');
+ plain.start();plain.ready();plain.fire('loadedmetadata');plain.P.usingRelay=false;plain.v.error={code:4};plain.fire('error');
+ assert.equal(plain.P.suspended,false);
+ assert.ok(plain.toasts.some(message=>/hata 4/.test(message)));
+});
+
+test('a chosen copy with contradictory Details still plays itself, and its flag reaches only the recovery lookup',()=>{
+ const s=resumeSetup(),items=[];
+ s.App.findResumeCopies=(item,excluded,cb)=>{items.push(item);cb(null,[]);};
+ s.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true,pickedCopy:true,detailsConflict:true});
+ assert.equal(s.relays[0].url,'stream-1');
+ assert.equal(s.relays[0].resumeAt,120);
+ s.ready();s.fire('loadedmetadata');advanceAlternate(s);s.save(false);
+ assert.deepEqual(s.writes,[['m1',124]]);
+ assert.equal('detailsConflict' in s.saved,false);
+ assert.equal('pickedCopy' in s.saved,false);
+ const failed=resumeSetup(),seen=[];
+ failed.App.findResumeCopies=(item,excluded,cb)=>{seen.push(item.detailsConflict);cb(null,[]);};
+ failed.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true,pickedCopy:true,detailsConflict:true});
+ failed.ready();failed.fire('loadedmetadata');failed.relays[0].invalid(120);
+ assert.deepEqual(seen,[true]);
+ assert.equal(failed.P.suspended,true);
+ assert.equal(failed.saved.t,120);
+ assert.equal(Object.keys(failed.choices).filter(key=>/^resume-copy-\d/.test(key)).length,0);
+});
+
+test('a chosen copy whose retries run out offers the recovery picker and keeps its saved place',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const mapping=JSON.parse(JSON.stringify(s.store.velvo_resume_sources_p1));
+ const {picked,lookups}=pickedResume(s);
+ for(let i=0;i<3;i++){picked.v.error={code:2};picked.fire('error');picked.run();}
+ assert.deepEqual(lookups,[[1]]);
+ assert.equal(picked.P.suspended,true);
+ assert.deepEqual(picked.store.velvo_resume_sources_p1,mapping);
+ assert.deepEqual(picked.writes,[]);
+ assert.equal(picked.saved.t,120);
+});
+
+test('a failed picker copy forgets the chosen copy\'s alternate only when that alternate is what failed',()=>{
+ const s=resumeSetup();chooseAlternate(s);advanceAlternate(s);
+ const mapping=JSON.parse(JSON.stringify(s.store.velvo_resume_sources_p1));
+ // An unrelated candidate fails: the verified alternate 2 stays.
+ const other=pickedResume(s,[{id:3,ext:'mp4',title:'Fixture',year:'2020',badges:[]}]);
+ other.picked.relays[0].invalid(120);
+ other.picked.choices['resume-copy-0']();other.picked.ready();other.picked.fire('loadedmetadata');
+ assert.equal(other.picked.relays.at(-1).url,'stream-3');
+ other.picked.relays.at(-1).invalid(120);
+ assert.deepEqual(other.lookups,[[1],[1,3]]);
+ assert.deepEqual(other.picked.store.velvo_resume_sources_p1,mapping);
+ // The verified alternate itself fails: it is forgotten.
+ const same=pickedResume(s,[{id:2,ext:'mp4',title:'Fixture',year:'2020',badges:[]}]);
+ same.picked.relays[0].invalid(120);
+ same.picked.choices['resume-copy-0']();same.picked.ready();same.picked.fire('loadedmetadata');
+ same.picked.relays.at(-1).invalid(120);
+ assert.equal(same.picked.App.verifiedMovieSourceId({id:1,year:'2020'}),null);
+});
+
+test('session evidence follows confirmed clock movement and keeps the verified fallback separate',()=>{
+ const s=resumeSetup();
+ assert.equal(s.App.movieWorkedOrder({id:2}),0);
+ chooseAlternate(s);
+ assert.equal(s.App.movieWorkedOrder({id:2}),0);
+ advanceAlternate(s);
+ assert.ok(s.App.movieWorkedOrder({id:2})>0);
+ assert.equal(s.App.movieWorkedOrder({id:1}),0);
+ // The chosen copy 1 then advances at its own saved position.
+ s.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true,pickedCopy:true});
+ assert.equal(s.relays.at(-1).url,'stream-1');
+ assert.equal(s.relays.at(-1).resumeAt,120);
+ s.ready();s.fire('loadedmetadata');
+ s.fire('playing');s.fire('seeked');
+ assert.equal(s.App.movieWorkedOrder({id:1}),0);
+ s.v.currentTime=120;advanceAlternate(s);
+ assert.ok(s.App.movieWorkedOrder({id:1})>s.App.movieWorkedOrder({id:2}));
+ assert.equal(s.App.verifiedMovieSourceId({id:1,year:'2020'}),2);
+ // From the beginning, the clock must move, not just report playing.
+ s.App.__test.load({kind:'movie',id:3,title:'Other',year:'2021',ext:'mp4',resume:false});
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('playing');s.fire('timeupdate');
+ assert.equal(s.App.movieWorkedOrder({id:3}),0);
+ s.v.currentTime=0.5;s.fire('timeupdate');
+ assert.ok(s.App.movieWorkedOrder({id:3})>s.App.movieWorkedOrder({id:1}));
+ // Nothing is stored, and the evidence belongs to this account and profile.
+ assert.equal(JSON.stringify(s.store).includes('worked'),false);
+ s.App.profileId='p2';
+ assert.equal(s.App.movieWorkedOrder({id:3}),0);
+ s.App.profileId='p1';
+ assert.equal(s.App.movieWorkedOrder({id:3}),0);
+});
+
+test('a seek from the beginning never counts as advancement until two samples after it',()=>{
+ const s=resumeSetup();
+ s.App.__test.load({kind:'movie',id:3,title:'Other',year:'2021',ext:'mp4',resume:false});
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('playing');
+ s.v.currentTime=10;s.fire('timeupdate');
+ // The native element may not report seeking on its next timeupdate.
+ s.fire('seeking');s.v.currentTime=60;s.fire('timeupdate');
+ assert.equal(s.App.movieWorkedOrder({id:3}),0);
+ s.fire('seeked');s.v.currentTime=60.1;s.fire('timeupdate');
+ assert.equal(s.App.movieWorkedOrder({id:3}),0);
+ s.v.currentTime=60.4;s.fire('timeupdate');
+ assert.ok(s.App.movieWorkedOrder({id:3})>0);
+});
+
+const episode=(seriesId,id,resume=true)=>({kind:'series',id,ext:'mp4',title:'Saga',seriesId,season:1,epNum:2,epTitle:'Two',resume});
+
+test('an episode whose clock advances marks its series listing for this session only, apart from movies',()=>{
+ const s=resumeSetup();
+ // A resumed episode: playing and seeked alone are not evidence.
+ s.App.__test.load(episode(200,9001));
+ assert.equal(s.relays.at(-1).url,'stream-9001');
+ s.ready();s.fire('loadedmetadata');s.fire('playing');s.fire('seeked');
+ assert.equal(s.App.seriesWorkedOrder({id:200}),0);
+ s.v.currentTime=120;advanceAlternate(s);
+ assert.ok(s.App.seriesWorkedOrder({id:200})>0);
+ // Episode and movie IDs never stand in for the listing or each other.
+ assert.equal(s.App.seriesWorkedOrder({id:9001}),0);
+ assert.equal(s.App.movieWorkedOrder({id:200}),0);
+ assert.equal(s.App.movieWorkedOrder({id:9001}),0);
+ // An episode from the beginning of another listing needs forward clock movement.
+ s.App.__test.load(episode(201,9101,false));
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('playing');s.fire('timeupdate');
+ assert.equal(s.App.seriesWorkedOrder({id:201}),0);
+ s.v.currentTime=0.5;s.fire('timeupdate');
+ assert.ok(s.App.seriesWorkedOrder({id:201})>s.App.seriesWorkedOrder({id:200}));
+ // A movie advancing with the same number marks only the movie.
+ s.App.__test.load({kind:'movie',id:200,title:'Film',year:'2021',ext:'mp4',resume:false});
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('timeupdate');s.v.currentTime=0.5;s.fire('timeupdate');
+ assert.ok(s.App.movieWorkedOrder({id:200})>0);
+ assert.ok(s.App.seriesWorkedOrder({id:201})>s.App.seriesWorkedOrder({id:200}));
+ // Nothing is stored, and the evidence belongs to this account and profile.
+ assert.equal(JSON.stringify(s.store).includes('worked'),false);
+ assert.deepEqual(s.writes.filter(([key])=>key.charAt(0)==='s'),[]);
+ s.App.profileId='p2';
+ assert.equal(s.App.seriesWorkedOrder({id:201}),0);
+ s.App.profileId='p1';
+ assert.equal(s.App.seriesWorkedOrder({id:201}),0);
+});
+
+test('a series listing is not marked when its episode never advances, is only seeked, or fails',()=>{
+ const s=resumeSetup({progress:null});
+ s.App.__test.load(episode(300,9201,false));
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('playing');s.fire('timeupdate');
+ s.fire('seeking');s.v.currentTime=60;s.fire('timeupdate');
+ s.fire('seeked');s.v.currentTime=60.1;s.fire('timeupdate');
+ assert.equal(s.App.seriesWorkedOrder({id:300}),0);
+ s.v.paused=true;s.v.currentTime=61;s.fire('timeupdate');
+ assert.equal(s.App.seriesWorkedOrder({id:300}),0);
+ s.App.__test.load(episode(301,9301,false));
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.v.error={code:4};s.fire('timeupdate');s.v.currentTime=1;s.fire('timeupdate');
+ assert.equal(s.App.seriesWorkedOrder({id:301}),0);
+ // An episode item without its listing ID marks nothing.
+ s.v.error=null;
+ s.App.__test.load({...episode(null,9401,false),seriesId:undefined});
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('timeupdate');s.v.currentTime=1;s.fire('timeupdate');
+ assert.equal(s.App.seriesWorkedOrder({id:9401}),0);
+});
