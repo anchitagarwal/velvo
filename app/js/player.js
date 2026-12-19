@@ -576,7 +576,7 @@
   // ---- ilerleme kaydı
   // Keep alternate source IDs apart from the original watch-history record.
   // The opaque scope changes only on a successful account change or logout.
-  var sourceAccount, sourceProfile, movieSources = {}, scopeUnavailable = false;
+  var sourceAccount, sourceProfile, movieSources = {}, workedCopies = {}, workedSeries = {}, workedOrder = 0, scopeUnavailable = false;
   var RESUME_SCOPE = 'velvo_resume_account_scope', RESUME_SOURCES = 'velvo_resume_sources_';
 
   function sameResumeAccount(a, b) {
@@ -595,6 +595,8 @@
   A.resumeAccountChanged = function (old, next) {
     if (sameResumeAccount(old, next)) return;
     movieSources = {};
+    workedCopies = {};
+    workedSeries = {};
     if (!A.store || newResumeScope()) return;
     // If updating the scope fails, discard the old preferences wherever
     // storage still permits writes. Playback retains its session fallback.
@@ -604,7 +606,7 @@
   };
 
   A.clearResumeProfile = function (id) {
-    if (sourceProfile === id) movieSources = {};
+    if (sourceProfile === id) { movieSources = {}; workedCopies = {}; workedSeries = {}; }
     if (A.store) A.store.set(RESUME_SOURCES + id, null);
   };
 
@@ -613,6 +615,8 @@
       sourceAccount = A.creds;
       sourceProfile = A.profileId;
       movieSources = {};
+      workedCopies = {};
+      workedSeries = {};
     }
     return movieSources;
   }
@@ -643,20 +647,67 @@
     return (!saved.year || !year || saved.year === year) && (!saved.imdbId || !imdbId || saved.imdbId === imdbId);
   }
 
-  A.resumeMovieSource = function (item) {
+  // The remembered alternate for a movie without changing it: null when
+  // nothing valid is recorded, otherwise its source and whether it still
+  // agrees with the movie's year and IMDb ID.
+  function lookupMovieSource(item) {
     var key = 'm' + item.id, session = scopedMovieSources();
     if (Object.prototype.hasOwnProperty.call(session, key)) {
       var selected = session[key];
-      if (selected && !sourceIdentityMatches(item, selected)) { forgetMovieSource(item); return item; }
-      return selected ? selected.source : item;
+      return selected ? {source:selected.source, matches:sourceIdentityMatches(item, selected)} : null;
     }
     var record = storedMovieSources(false), saved = record && record.entries[key];
     if (!saved || sourceId(item.id) === null || typeof saved.id !== 'number' || sourceId(saved.id) === null ||
         saved.id === +item.id || !sourceExt(saved.ext) ||
         (saved.year != null && (typeof saved.year !== 'number' || sourceYear(saved) !== saved.year)) ||
-        (saved.imdbId != null && (typeof saved.imdbId !== 'string' || !sourceImdb(saved)))) return item;
-    if (!sourceIdentityMatches(item, saved)) { forgetMovieSource(item); return item; }
-    return {kind:'movie', id:saved.id, ext:saved.ext, title:item.title, year:item.year, imdbId:item.imdbId, badges:[]};
+        (saved.imdbId != null && (typeof saved.imdbId !== 'string' || !sourceImdb(saved)))) return null;
+    return {source:{kind:'movie', id:saved.id, ext:saved.ext, title:item.title, year:item.year, imdbId:item.imdbId, badges:[]},
+      matches:sourceIdentityMatches(item, saved)};
+  }
+
+  A.resumeMovieSource = function (item) {
+    var found = lookupMovieSource(item);
+    if (found && !found.matches) { forgetMovieSource(item); return item; }
+    return found && found.source || item;
+  };
+
+  // Read-only: the alternate this account and profile verified for a movie,
+  // or null. Version menus mark it when no newer evidence exists.
+  A.verifiedMovieSourceId = function (item) {
+    if (!item || item.id == null) return null;
+    var found = lookupMovieSource(item);
+    return found && found.matches && found.source && String(found.source.id) !== String(item.id) ? found.source.id : null;
+  };
+
+  // Session-only evidence: the order in which copies advanced at the
+  // requested position for this account and profile. Nothing is stored.
+  function noteMovieWorked(source) {
+    if (!source || source.id == null) return;
+    scopedMovieSources();
+    workedCopies['m' + source.id] = ++workedOrder;
+  }
+
+  A.movieWorkedOrder = function (item) {
+    if (!item || item.id == null) return 0;
+    scopedMovieSources();
+    return workedCopies['m' + item.id] || 0;
+  };
+
+  // The same session-only evidence for series listings, kept apart from
+  // movies: an episode whose clock advanced marks the series listing it was
+  // played from. Nothing is inferred from clicks or other episodes.
+  function noteWorked(item, source) {
+    if (item.kind === 'movie') noteMovieWorked(source || item);
+    else if (item.kind === 'series' && item.seriesId != null) {
+      scopedMovieSources();
+      workedSeries['s' + item.seriesId] = ++workedOrder;
+    }
+  }
+
+  A.seriesWorkedOrder = function (item) {
+    if (!item || item.id == null) return 0;
+    scopedMovieSources();
+    return workedSeries['s' + item.id] || 0;
   };
 
   function rememberMovieSource(item, source) {
@@ -774,6 +825,7 @@
       attempt.observed = null;
       attempt.startedAt = Date.now();
     }
+    if (P.advanceCheck) P.advanceCheck.observed = null;
     if (attempt && attempt.invalid) {
       P.scrub.reset();
       abandonInvalidResume();
@@ -1081,7 +1133,14 @@
   function offerResumeCopies(reason) {
     var original = P.item, source = P.sourceItem || original;
     var account = A.creds, profile = A.profileId;
-    forgetMovieSource(original);
+    // A copy chosen from a version menu may fail by itself. Forget its
+    // verified alternate only when that alternate is what failed.
+    var remembered = original.pickedCopy ? lookupMovieSource(original) : null;
+    if (!original.pickedCopy || remembered && remembered.source && String(remembered.source.id) === String(source.id)) {
+      forgetMovieSource(original);
+    }
+    scopedMovieSources();
+    delete workedCopies['m' + source.id];
     if (!P.failedCopies) P.failedCopies = [original.id];
     if (P.failedCopies.map(String).indexOf(String(source.id)) < 0) P.failedCopies.push(source.id);
     P.suspended = true;
@@ -1144,7 +1203,7 @@
     if (P.scrub) P.scrub.reset();
     P.retryHealthySince = null;
     if (P.retryCount >= 2) {
-      if (P.resumeAttempt && P.item.kind === 'movie' && P.sourceItem !== P.item && A.findResumeCopies) {
+      if (P.resumeAttempt && P.item.kind === 'movie' && (P.sourceItem !== P.item || P.item.pickedCopy) && A.findResumeCopies) {
         offerResumeCopies('unavailable');
         return;
       }
@@ -1231,8 +1290,12 @@
     var saved = item.kind !== 'live' && item.resume && A.progress && A.progress.get((item.kind === 'movie' ? 'm' : 'e') + item.id);
     var resumeAt = saved && isFinite(saved.t) && isFinite(saved.dur) && saved.t > 30 && saved.t < saved.dur * 0.95 ? Number(saved.t) : 0;
     P.resumeAttempt = resumeAt ? { target: resumeAt, original: resumeAt, savedDuration: Number(saved.dur) } : null;
-    if (item.kind === 'movie' && !resumeAt) forgetMovieSource(item);
-    var source = item.kind === 'movie' && resumeAt ? alternate || A.resumeMovieSource(item) : item;
+    // A copy chosen from a version menu plays as chosen, even from the
+    // start. The intent lasts for this route only and leaves any remembered
+    // alternate in place.
+    if (item.kind === 'movie' && !resumeAt && !item.pickedCopy) forgetMovieSource(item);
+    P.advanceCheck = (item.kind === 'movie' || item.kind === 'series' && item.seriesId != null) && !resumeAt ? {observed:null} : null;
+    var source = item.kind === 'movie' && resumeAt ? alternate || (item.pickedCopy ? item : A.resumeMovieSource(item)) : item;
     P.sourceItem = source === item ? item : {kind:'movie', id:source.id, ext:source.ext, title:item.title, year:source.year || item.year, imdbId:source.imdbId || item.imdbId, badges:source.badges};
     P.title.textContent = item.title;
     P.sub.innerHTML = A.esc(item.sub || '') + (item.kind === 'live' ? '<span class="plive">CANLI</span>' : '');
@@ -1398,7 +1461,9 @@
     }, false);
     v.addEventListener('seeking', function () {
       if (!active()) return;
+      // A seek is not playback. Advancement needs two samples after it.
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
+      if (P.advanceCheck) P.advanceCheck.observed = null;
       P.retryHealthySince = null;
     }, false);
     v.addEventListener('timeupdate', function () {
@@ -1417,9 +1482,23 @@
         } else if (attempt.observed == null || time < attempt.observed) attempt.observed = time;
         else if (time - attempt.observed >= 0.25) {
           P.resumeAttempt = null;
+          noteWorked(P.item, P.sourceItem);
           if (P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item) {
             rememberMovieSource(P.item, P.sourceItem);
           }
+        }
+      }
+      // A movie or episode started from the beginning counts as working once
+      // its clock moves forward, not on play or playing alone.
+      var check = P.advanceCheck;
+      if (check && !P.resumeAttempt) {
+        var now = v.currentTime;
+        if (!isFinite(now) || v.paused || v.seeking || v.error || v.readyState < 3 || P.recovery || (P.scrub && P.scrub.pending())) {
+          check.observed = null;
+        } else if (check.observed == null || now < check.observed) check.observed = now;
+        else if (now - check.observed >= 0.25) {
+          P.advanceCheck = null;
+          noteWorked(P.item, P.sourceItem);
         }
       }
       if (v.paused || v.seeking || v.error || P.recovery || !P.retryCount) return;
@@ -1436,7 +1515,7 @@
         v.src = P.url; v.load(); v.play();
         return;
       }
-      if (P.resumeAttempt && P.item.kind === 'movie' && P.sourceItem !== P.item && !P.usingRelay &&
+      if (P.resumeAttempt && P.item.kind === 'movie' && (P.sourceItem !== P.item || P.item.pickedCopy) && !P.usingRelay &&
           (code === 3 || code === 4) && A.findResumeCopies) {
         offerResumeCopies('unavailable');
         return;

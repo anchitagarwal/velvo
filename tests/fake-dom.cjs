@@ -83,7 +83,8 @@ class Node {
 }
 
 // Load core.js and the screen definitions with an empty rail and screen host.
-function loadApp() {
+// scripts: other app files to run before the screens, such as 'discovery'.
+function loadApp({scripts = []} = {}) {
   const body = new Node('body'), rail = body.appendChild(new Node('div')), host = body.appendChild(new Node('div'));
   rail.setAttribute('id', 'rail');
   rail.className = 'rail-zone';
@@ -105,6 +106,7 @@ function loadApp() {
     node.setAttribute('data-go', key);
     rail.appendChild(node);
   });
+  scripts.forEach(name => vm.runInContext(fs.readFileSync('app/js/' + name + '.js', 'utf8'), context));
   A.movieRatings = {enabled: () => false};
   A.streamUrl = () => '';
   const source = fs.readFileSync('app/js/screens.js', 'utf8').split('  // ---------------------------------------------------------------- başlangıç')[0] + '}(App));';

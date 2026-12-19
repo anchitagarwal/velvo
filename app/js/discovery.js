@@ -221,12 +221,17 @@
     var items = [], byId = Object.create(null), names = Object.create(null), categoryGenres = Object.create(null), trendingIds = Object.create(null);
     var genreLists = Object.create(null), genreMemo = Object.create(null), latestYear = new Date().getFullYear();
     var cachedGenres = A.cachedMediaGenres ? A.cachedMediaGenres(type) : {};
+    // Series categories that name a season or episode, so a listing filed
+    // under any of them, first or secondary, stays out of version groups.
+    var partCats = type === 'series' ? Object.create(null) : null, anyPartCat = false, evidence = Object.create(null);
     definitions.forEach(function (definition) { genreLists[definition[0]] = []; });
     categories.forEach(function (category) {
       names[category.id] = category.name;
       categoryGenres[category.id] = classify(category.name);
       if (/(?:^| )(?:trend|trending)(?: |$)/.test(words(category.name))) trendingIds[category.id] = true;
+      if (partCats && seriesPartLabel(category.name)) partCats[category.id] = anyPartCat = true;
     });
+    function inPartCat(item) { return anyPartCat && itemCats(item).some(function (id) { return partCats[id]; }); }
 
     list.forEach(function (item) {
       var key = item.id == null ? '' : String(item.id), duplicate = key && byId[key];
@@ -237,9 +242,12 @@
         if (item.genre && duplicate.genre !== item.genre) duplicate.genre = [duplicate.genre, item.genre].filter(Boolean).join(' / ');
         if (!duplicate.poster) duplicate.poster = item.poster;
         if (!duplicate.backdrop) duplicate.backdrop = item.backdrop;
+        mergeVersionEvidence(duplicate, item, evidence[key] || (evidence[key] = {imdb:versionImdb(duplicate) || '', year:year(duplicate)}));
+        if (partCats && !duplicate.seriesPart && (inPartCat(item) || seriesPartLabels(item))) duplicate.seriesPart = true;
         return;
       }
       if (key) byId[key] = item;
+      if (inPartCat(item)) item.seriesPart = true;
       item.catName = names[item.cat] || item.catName || '';
       item.searchName = A.norm(item.title);
       if (key && cachedGenres[key] && item.genre !== cachedGenres[key]) item.genre = [item.genre, cachedGenres[key]].filter(Boolean).join(' / ');
@@ -270,10 +278,422 @@
     return catalog;
   }
 
-  function clear() { states = {}; account = A.creds; }
+  // The IMDb ID version grouping trusts: the record's first valid ID from
+  // any IMDb field (versionImdb, set when the listing loads) or else its
+  // displayed imdbId, both read with A.imdbKey so placeholders and
+  // malformed values name no film. null when the two name different films.
+  function versionImdb(item) {
+    var own = A.imdbKey(item.versionImdb), shown = A.imdbKey(item.imdbId);
+    return own && shown && own !== shown ? null : own || shown;
+  }
+
+  // A repeated catalog row for one listing keeps only the first row's
+  // displayed fields. Version grouping still needs what later rows state:
+  // the first valid IMDb ID of any row is kept as versionImdb even when the
+  // first row had none, and another valid ID or year, or a conflict within
+  // a row, marks the kept listing as conflicting. seen holds the first ID
+  // and year stated by any row of the listing. Displayed fields and ranking
+  // are unchanged.
+  function mergeVersionEvidence(kept, row, seen) {
+    var id = versionImdb(row), y = year(row);
+    if (row.imdbConflict || id === null || id && seen.imdb && id !== seen.imdb) kept.imdbConflict = true;
+    if (row.yearConflict || y && seen.year && y !== seen.year) kept.yearConflict = true;
+    if (id && !seen.imdb) seen.imdb = kept.versionImdb = id;
+    seen.year = seen.year || y;
+  }
+
+  // ---- Movie versions in genre results
+  // Copies of one film share a card. A valid IMDb ID is trusted unless its
+  // copies disagree on the release year. Otherwise the exact cleaned title
+  // and year must agree, and must not point at more than one IMDb film.
+  // Remakes, records with contradictory years and extras stay separate.
+
+  // Release tags that may trail a title, by kind: s marks an unambiguous
+  // technical tag, w a word that is a tag only beside one, b a word read as
+  // a tag only inside brackets. Codec names that are also ordinary words,
+  // such as Opus or Atmos, are weak.
+  var releaseTagKinds = (function () {
+    var kinds = Object.create(null);
+    function add(kind, list) { list.split(',').forEach(function (tag) { kinds[tag] = kind; }); }
+    add('s', '2160p,1080p,1080i,720p,576p,480p,4k,uhd,fhd,hdr10,hdr10plus,dolby vision,dovi,web dl,webdl,webrip,web rip,bluray,blu ray,' +
+      'bdrip,brrip,bdremux,remux,hdcam,camrip,cam rip,hqcam,hdts,hd ts,telesync,hdtc,hd tc,telecine,hdtv,dvdrip,' +
+      'x264,x265,h264,h265,x 264,x 265,h 264,h 265,hevc,avc,av1,vp9,xvid,divx,8bit,10bit,12bit,' +
+      'aac,ac3,eac3,e ac3,ddp,dts,dts hd,truehd,flac,lpcm,mp3');
+    add('w', 'hd,sd,full hd,hdr,cam,3d,imax,dvd,dual audio,multi audio,atmos,opus,dd,2 0,5 1,7 1');
+    add('b', 'extended,extended edition,extended version,extended cut,uzun versiyon,directors cut,director cut,directors edition,' +
+      'director edition,theatrical,theatrical cut,theatrical version,theatrical edition,cinema cut,unrated,uncut,unabridged,' +
+      'sansursuz,final cut,ultimate cut,alternate cut,international cut,special edition,collectors edition,collector edition,' +
+      'anniversary edition,roadshow,roadshow edition,remastered,dubbed,dub,multi,dual');
+    resumeLanguages.forEach(function (language) { kinds[words(language[1])] = 'b'; });
+    return kinds;
+  }());
+
+  function tagWords(text) {
+    return A.norm(text || '').replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  }
+
+  // s when the text is release tags with at least one technical tag, w or b
+  // when it holds only weaker tags, '' when any word is not a tag.
+  function tagKind(text) {
+    var list = tagWords(text).split(' '), kind = '';
+    if (!list[0]) return '';
+    for (var i = 0; i < list.length;) {
+      var found = '';
+      for (var n = Math.min(3, list.length - i); n > 0 && !found; n--) {
+        found = releaseTagKinds[list.slice(i, i + n).join(' ')] || '';
+        if (found) i += n;
+      }
+      // Audio with its channels, as in AAC2.0 or DDP5.1.
+      if (!found && /^(?:aac|ddp|dd)[257]$/.test(list[i])) {
+        found = 's';
+        i += /^[01]$/.test(list[i + 1] || '') ? 2 : 1;
+      }
+      if (!found) return '';
+      kind = kind === 's' || found === 's' ? 's' : kind === 'w' || found === 'w' ? 'w' : 'b';
+    }
+    return kind;
+  }
+
+  // Splits conservative trailing release tags from a title, as in
+  // "Title 1080p CAM", "Title 1080p Director's Cut" or "Title (2022) [4K]".
+  // A run counts only when its leftmost tag is technical or bracketed, so a
+  // weaker tag such as a cut or language counts only after such an anchor,
+  // and words such as "Cam", "Part 2" or "The Final Cut" stay in the title.
+  // Some title must remain: Latin letters or digits, or for other scripts
+  // any text before a bracketed anchor, as in "同じ映画 [1080p]".
+  function titleTokens(title) {
+    var tokens = [], pattern = /\[[^\[\]]*\]|\([^()]*\)|[^\s\[\]()]+/g, match;
+    while ((match = pattern.exec(title))) tokens.push({text:match[0], start:match.index, bracket:/^[\[(]/.test(match[0])});
+    return tokens;
+  }
+
+  // The title left before a tag starting at index, or '' when none remains.
+  function titleBefore(title, index, bracket, from) {
+    var rest = title.slice(from || 0, index).replace(/[\s\-–—_.,:;|]+$/, '');
+    return /[a-z0-9]/i.test(A.norm(rest)) || bracket && /[^\s\-–—_.,:;|!?'"’‘“”()\[\]]/.test(rest) ? rest : '';
+  }
+
+  function releaseTags(title) {
+    title = String(title || '');
+    var tokens = titleTokens(title);
+    var units = [], i = tokens.length - 1;
+    while (i >= 0) {
+      var token = tokens[i], bracket = /^[\[(]/.test(token.text);
+      var kind = tagKind(bracket ? token.text.slice(1, -1) : token.text), size = 1;
+      if (!kind && !bracket && i > 0 && !/^[\[(]/.test(tokens[i - 1].text)) {
+        kind = tagKind(tokens[i - 1].text + ' ' + token.text);
+        size = 2;
+      }
+      if (!kind) break;
+      units.push({start:tokens[i - size + 1].start, bracket:bracket, strong:bracket || kind === 's'});
+      i -= size;
+    }
+    for (;;) {
+      while (units.length && !units[units.length - 1].strong) units.pop();
+      if (!units.length) return {title:title, tags:''};
+      var anchor = units[units.length - 1], rest = titleBefore(title, anchor.start, anchor.bracket);
+      if (rest) return {title:rest, tags:title.slice(anchor.start).trim()};
+      units.pop();
+    }
+  }
+
+  // Release metadata a chosen copy must keep, for its recovery only. The
+  // strict releaseTags needs every trailing word to be a known tag, so one
+  // unfamiliar codec or noise word would hide a cut or language after it.
+  // Here everything from the first technical tag or bracket that leaves a
+  // title before it counts, unknown words included. Words after a delimiter
+  // such as " - " before that anchor, and known tags directly before it, as
+  // in "Title Uncut 1080p", count too unless every copy of the film has them
+  // in its title (shared), as in "The Final Cut 1080p". Tag-only brackets
+  // leading the title count as well. Returns one text per bracket or
+  // delimited run, so a subtitle note does not hide an audio language.
+  function releaseEvidence(title, shared) {
+    title = String(title || '');
+    // Titles are short; a runaway name is read only as far as 64 tokens.
+    var tokens = titleTokens(title).slice(0, 64), segments = [], hard = -1, delimiter = -1, k, lead;
+    function delimits(token) { return !token.bracket && /^[|\-–—]+$/.test(token.text); }
+    function technical(i) {
+      var token = tokens[i], next = tokens[i + 1];
+      if (token.bracket || delimits(token)) return false;
+      var kind = tagKind(token.text);
+      return kind === 's' || !kind && !!next && !next.bracket && tagKind(token.text + ' ' + next.text) === 's';
+    }
+    for (lead = 0; lead < tokens.length && tokens[lead].bracket && tagKind(tokens[lead].text.slice(1, -1)); lead++) {
+      segments.push(tokens[lead].text.slice(1, -1));
+    }
+    var from = lead < tokens.length ? tokens[lead].start : title.length;
+    function titled(i, bracket) { return !!titleBefore(title, tokens[i].start, bracket, from); }
+    for (k = lead + 1; k < tokens.length && hard < 0; k++) {
+      if (!titled(k, tokens[k].bracket)) continue;
+      if (tokens[k].bracket || technical(k)) hard = k;
+      else if (delimiter < 0 && delimits(tokens[k])) delimiter = k;
+    }
+    var end = hard < 0 ? tokens.length : hard, start = end;
+    if (delimiter >= 0) start = delimiter;
+    else if (hard > 0) {
+      // Known tags directly before the anchor, one or two tokens at a time.
+      for (k = hard - 1; k > lead && !tokens[k].bracket && !delimits(tokens[k]);) {
+        var size = tagKind(tokens[k].text) ? 1 : !tokens[k - 1].bracket && tagKind(tokens[k - 1].text + ' ' + tokens[k].text) ? 2 : 0;
+        if (!size || !titled(k - size + 1, false)) break;
+        k -= size;
+        start = k + 1;
+      }
+    }
+    function collect(first, last, check) {
+      var run = [];
+      function flush() {
+        var text = run.join(' ');
+        run = [];
+        if (tagWords(text) && !(check && shared && shared(text))) segments.push(text);
+      }
+      for (var i = first; i < last; i++) {
+        if (tokens[i].bracket) { flush(); segments.push(tokens[i].text.slice(1, -1)); }
+        else if (delimits(tokens[i])) flush();
+        else run.push(tokens[i].text);
+      }
+      flush();
+    }
+    collect(start, end, true);
+    if (hard >= 0) collect(hard, tokens.length, false);
+    return segments;
+  }
+
+  // Whether every title in a version group holds the words of text, as in
+  // a title such as "The Final Cut" rather than a release tag.
+  function sharedTitle(copies) {
+    var titles = (copies || []).map(function (copy) { return ' ' + tagWords(releaseTags(copy.title).title) + ' '; });
+    return function (text) {
+      var needle = ' ' + tagWords(text) + ' ';
+      return titles.length > 0 && titles.every(function (title) { return title.indexOf(needle) >= 0; });
+    };
+  }
+
+  // Season and episode markers. A series listing that names one part of a
+  // show, by a structured field, its title, a badge or its category, never
+  // joins another listing, even one with the same show ID. Episode numbers
+  // as in S01E02, 1x02 or E05; season numbers as in S01; and words such as
+  // Season, Episode, Sezon or Bölüm in any form.
+  // Codes may be compact or separated, as in S01, S 01, S.01, S-01,
+  // S01EP02 or S01E01E02, but a possessive such as "Ocean's 8" is no season.
+  // Words may run into their number, as in Season1 or Episode1. Resolutions,
+  // codecs and runtimes such as 4K, 1080p, x265 or 1920x1080 are not parts.
+  var seriesPartCodes = /(?:^|[^a-z0-9'’])(?:s[\s._-]?\d{1,3}(?:[\s._-]*ep?[\s._-]?\d{1,4})*|ep?\d{1,4}(?:[\s._-]*ep?\d{1,4})*|\d{1,2}x\d{1,3})(?![a-z0-9])/i;
+  var seriesPartWords = /\b(?:(?:seasons?|episodes?|temporadas?|saisons?|episodios?|capitulos?)\d*|eps?\s?\d+|series \d+|sezon\w*|bolum\w*|staffel\w*)\b/;
+
+  function seriesPartLabel(label) {
+    label = String(label || '');
+    return seriesPartCodes.test(label) || seriesPartWords.test(A.norm(label).replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' '));
+  }
+
+  // A listing's own flag, title or badges.
+  function seriesPartLabels(item) {
+    return !!item.seriesPart || [item.title || ''].concat(Array.isArray(item.badges) ? item.badges : []).some(seriesPartLabel);
+  }
+
+  function seriesPart(item) {
+    return seriesPartLabels(item) || seriesPartLabel(item.catName);
+  }
+
+  // series: a show listing, which also needs a year to match anything, so a
+  // reboot or an undated listing never joins another show.
+  function versionIdentity(item, series) {
+    if (!item || item.yearConflict || item.imdbConflict || resumeSupplement(item) || series && seriesPart(item)) return null;
+    var id = versionImdb(item);
+    if (id === null) return null;
+    var identity = resumeIdentity({title:releaseTags(item.title).title, year:item.year});
+    if (!identity || series && !identity.year) return null;
+    return {id:id, year:identity.year, title:identity.title && identity.year ? identity.title + '|' + identity.year : ''};
+  }
+
+  // type 'series' groups show listings with the stricter series rules;
+  // anything else groups movies.
+  function groupVersions(items, type) {
+    items = items || [];
+    var series = type === 'series';
+    var identities = items.map(function (item) { return versionIdentity(item, series); }), byId = Object.create(null), titled = Object.create(null);
+    identities.forEach(function (identity) {
+      if (!identity || !identity.id) return;
+      var entry = byId[identity.id] || (byId[identity.id] = {years:Object.create(null), count:0});
+      if (identity.year && !entry.years[identity.year]) { entry.years[identity.year] = true; entry.count++; }
+    });
+    var keys = identities.map(function (identity, index) {
+      if (!identity || !identity.id) return null;
+      var entry = byId[identity.id];
+      if (entry.count > 1 && !identity.year) return 's' + index;
+      var key = 'i' + identity.id + (entry.count > 1 ? '|' + identity.year : '');
+      if (identity.title) {
+        var known = titled[identity.title] || (titled[identity.title] = {keys:Object.create(null), count:0, key:key});
+        if (!known.keys[key]) { known.keys[key] = true; known.count++; }
+      }
+      return key;
+    });
+    var groups = [], byKey = Object.create(null);
+    items.forEach(function (item, index) {
+      var key = keys[index], identity = identities[index];
+      if (key == null) {
+        var known = identity && identity.title ? titled[identity.title] : null;
+        key = !identity || !identity.title ? 's' + index : !known ? 't' + identity.title : known.count === 1 ? known.key : 's' + index;
+      }
+      var group = byKey[key];
+      if (group) group.copies.push(item);
+      else groups.push(byKey[key] = {item:item, copies:[item]});
+    });
+    return groups;
+  }
+
+  // Copies are matched across every eligible listing of one type already
+  // loaded, so a copy filed outside the genre still joins its card and an
+  // outside record can still make a title ambiguous. Each type keeps its own
+  // index, built lazily once per loaded list, so movie and series IDs never
+  // mix and opening one type never rebuilds the other.
+  var versionCache = Object.create(null);
+
+  function versionIndex(catalog, type) {
+    type = type === 'series' ? 'series' : 'movie';
+    var items = catalog && catalog.items || [], cached = versionCache[type];
+    if (cached && cached.items === items) return cached.byId;
+    var latest = new Date().getFullYear(), byId = Object.create(null);
+    groupVersions(items.filter(function (item) {
+      return item && item.id != null && (item.type == null || item.type === type) && year(item) <= latest;
+    }), type).forEach(function (group, n) {
+      if (group.copies.length < 2) return;
+      group.key = n;
+      group.copies.forEach(function (copy) { byId[String(copy.id)] = group; });
+    });
+    versionCache[type] = {items:items, byId:byId};
+    return byId;
+  }
+
+  // One result per film or show in the ranked genre order. Each keeps its
+  // first ranked record as the card, and lists every eligible copy.
+  function genreVersions(catalog, ranked, type) {
+    var byId = versionIndex(catalog, type), seen = Object.create(null), results = [];
+    (ranked || []).forEach(function (item) {
+      var group = item && item.id != null ? byId[String(item.id)] : null;
+      if (!group) { results.push({item:item, copies:[item]}); return; }
+      if (seen[group.key]) return;
+      seen[group.key] = true;
+      results.push({item:item, copies:group.copies.slice()});
+    });
+    return results;
+  }
+
+  var qualities = [
+    ['4K', 5, ['4k', 'uhd', '2160p']], ['1080p', 4, ['1080p', 'fhd', 'full hd']], ['1080i', 4, ['1080i']],
+    ['720p', 3, ['720p']], ['HD', 2, ['hd']], ['SD', 1, ['sd', '576p', '480p', '360p']]
+  ];
+  // Recordings made before a home release, worst last. A bare "TS" may name
+  // a telesync or a transport stream, so only explicit tags count.
+  var prerelease = [
+    ['Telecine', 1, ['telecine', 'hdtc', 'hd tc']], ['Telesync', 2, ['telesync', 'hdts', 'hd ts']],
+    ['CAM Rip', 3, ['cam', 'camrip', 'cam rip', 'hdcam', 'hqcam']]
+  ];
+  var sources = [
+    ['Remux', ['remux', 'bdremux']], ['Blu-ray', ['bluray', 'blu ray', 'bdrip', 'brrip']],
+    ['WEB', ['web dl', 'webdl', 'webrip', 'web rip']], ['HDTV', ['hdtv']], ['DVD', ['dvd', 'dvdrip']]
+  ];
+  var cuts = [
+    [/\b(?:extended(?: edition| version| cut)?|uzun versiyon)\b/, 'Extended'], [/\bdirectors?\s*(?:cut|edition)\b/, 'Director’s Cut'],
+    [/\btheatrical(?: cut| version| edition)?\b/, 'Theatrical'], [/\bcinema cut\b/, 'Cinema Cut'], [/\bunrated\b/, 'Unrated'],
+    [/\buncut\b/, 'Uncut'], [/\bunabridged\b/, 'Unabridged'], [/\bsansursuz\b/, 'Uncensored'], [/\bfinal cut\b/, 'Final Cut'],
+    [/\bultimate cut\b/, 'Ultimate Cut'], [/\balternate cut\b/, 'Alternate Cut'], [/\binternational cut\b/, 'International Cut'],
+    [/\bspecial edition\b/, 'Special Edition'], [/\bcollectors? edition\b/, 'Collector’s Edition'],
+    [/\banniversary edition\b/, 'Anniversary Edition'], [/\broadshow\b/, 'Roadshow'], [/\bremastered\b/, 'Remastered'],
+    [/\bimax\b/, 'IMAX'], [/\b3d\b/, '3D']
+  ];
+
+  // Language hints from badges, language fields and the category, plus
+  // release tags trailing the title, as in "Title 1080p Hindi". tags may be
+  // one text or a list, such as releaseEvidence gives.
+  function taggedLanguageHints(item, tags) {
+    if (tags == null) tags = releaseTags(item.title).tags;
+    var badges = Array.isArray(item.badges) ? item.badges : [];
+    return resumeLanguageHints(tags && tags.length ? {badges:badges.concat(tags), language:item.language, audioLanguage:item.audioLanguage,
+      audio_language:item.audio_language, audioLanguages:item.audioLanguages, languages:item.languages, catName:item.catName} : item);
+  }
+
+  // Labels read explicit tags: provider badges and release tags trailing the
+  // title, never other words of the title. A category names the quality only
+  // when nothing else does and it names a single one.
+  function versionTraits(item) {
+    var badges = Array.isArray(item.badges) ? item.badges : [], tags = releaseTags(item.title).tags;
+    var explicit = badges.concat([tags]).map(function (text) { return ' ' + tagWords(text) + ' '; });
+    var category = ' ' + tagWords(item.catName) + ' ';
+    function has(term) { return explicit.some(function (text) { return text.indexOf(' ' + term + ' ') >= 0; }); }
+    function tier(list, within) { return list.filter(function (entry) { return entry[entry.length - 1].some(within); }); }
+    var quality = tier(qualities, has)[0];
+    var size = /^(\d{3,4})x\d{3,4}$/.exec(typeof item.resolution === 'string' ? item.resolution : '');
+    if (!quality && size && A.resBadge) {
+      var measured = A.resBadge(+size[1]);
+      quality = qualities.filter(function (entry) { return entry[0] === measured; })[0];
+    }
+    if (!quality) {
+      var named = tier(qualities, function (term) { return category.indexOf(' ' + term + ' ') >= 0; });
+      if (named.length === 1) quality = named[0];
+    }
+    var rip = tier(prerelease, has).pop();
+    var hints = taggedLanguageHints(item, tags);
+    var names = resumeLanguages.filter(function (language) { return hints.known[language[0]]; }).map(function (language) { return language[1]; });
+    var cutText = tagWords(badges.concat([tags]).join(' ')), cut = cuts.filter(function (entry) { return entry[0].test(cutText); })[0];
+    var source = sources.filter(function (entry) { return entry[1].some(has); })[0];
+    var ext = resumeContainer(item);
+    return {
+      quality:quality ? quality[0] : '', score:quality ? quality[1] : 0, rip:rip ? rip[0] : '', ripRank:rip ? rip[1] : 0,
+      hdr:has('dolby vision') || has('dovi') ? 'Dolby Vision' : has('hdr') || has('hdr10') ? 'HDR' : '',
+      language:names.length > 1 ? names.slice(0, 2).join(' / ') : hints.multiple ? 'Multi-audio' : names[0] || '',
+      cut:cut ? cut[1] : '', source:source ? source[0] : '', ext:ext ? ext.toUpperCase() : ''
+    };
+  }
+
+  // Short labels for the version menu: quality first, then only the details
+  // that differ between copies. Identical copies stay individually numbered.
+  // mark is {id, recent}: the copy that last advanced this session (recent),
+  // or a stored verified alternate whose time is unknown.
+  function versionOptions(copies, mark) {
+    copies = copies || [];
+    var traits = copies.map(versionTraits);
+    function varies(name) {
+      return traits.some(function (trait) { return trait[name] !== traits[0][name]; });
+    }
+    var show = {language:varies('language'), cut:varies('cut'), source:varies('source')};
+    var parts = traits.map(function (trait) {
+      var list = trait.rip ? [trait.rip] : [trait.quality || 'Quality unknown'];
+      if (!trait.rip && trait.hdr) list.push(trait.hdr);
+      if (show.language && trait.language) list.push(trait.language);
+      if (show.cut && trait.cut) list.push(trait.cut);
+      if (show.source && trait.source && !trait.rip) list.push(trait.source);
+      return list;
+    });
+    // Add the container only where it separates copies with the same label.
+    var exts = Object.create(null);
+    parts.forEach(function (list, i) {
+      var text = list.join(' · '), known = exts[text];
+      exts[text] = known == null || known === traits[i].ext ? traits[i].ext : false;
+    });
+    parts.forEach(function (list, i) { if (exts[list.join(' · ')] === false && traits[i].ext) list.push(traits[i].ext); });
+    var counts = Object.create(null), seen = Object.create(null);
+    parts.forEach(function (list) { var text = list.join(' · '); counts[text] = (counts[text] || 0) + 1; });
+    var markId = mark && mark.id != null ? String(mark.id) : null;
+    var options = copies.map(function (item, index) {
+      var text = parts[index].join(' · '), trait = traits[index], marked = markId != null && String(item.id) === markId;
+      seen[text] = (seen[text] || 0) + 1;
+      return {item:item, label:counts[text] > 1 && seen[text] > 1 ? text + ' · Copy ' + seen[text] : text,
+        tag:marked ? (mark.recent ? 'Last worked' : 'Verified') : '', marked:marked ? 1 : 0,
+        rip:trait.ripRank, score:trait.score, hdr:trait.hdr ? 1 : 0, index:index};
+    });
+    options.sort(function (a, b) {
+      return b.marked - a.marked || a.rip - b.rip || b.score - a.score || b.hdr - a.hdr || a.index - b.index;
+    });
+    return options.map(function (option) { return {item:option.item, label:option.label, tag:option.tag, prerelease:option.rip > 0}; });
+  }
+
+  function clear() { states = {}; account = A.creds; versionCache = Object.create(null); }
 
   A.discovery = {
     clear:clear,
+    groupVersions:groupVersions,
+    genreVersions:genreVersions,
+    versionOptions:versionOptions,
     load:function (type, cb) {
       if (type !== 'movie' && type !== 'series') { cb('Invalid catalog type'); return; }
       if (account !== A.creds) clear();
@@ -315,20 +735,89 @@
     }
   };
 
+  // Copies of a film chosen from a version menu, for recovery only. They
+  // come from that film's confidently matched group, and each must still
+  // match the chosen copy's own identity: group membership alone is never
+  // enough, and nothing outside the group is offered. When newer Details
+  // metadata names another film or year than any record in the group,
+  // nothing is. Returns the chosen catalog record and its matches, or null.
+  function pickedCandidates(catalog, original) {
+    var group = versionIndex(catalog, 'movie')[String(original.id)];
+    if (!group) return null;
+    var record = group.copies.filter(function (copy) { return String(copy.id) === String(original.id); })[0];
+    var mine = versionIdentity(original), recorded = record && versionIdentity(record);
+    if (!mine || !recorded) return null;
+    function conflicts(a, b) { return !!(a.id && b.id && a.id !== b.id || a.year && b.year && a.year !== b.year); }
+    function sameFilm(a, b) { return !conflicts(a, b) && !!(a.id && a.id === b.id || a.title && a.title === b.title); }
+    if (group.copies.some(function (copy) { var other = versionIdentity(copy); return !other || conflicts(mine, other); })) return null;
+    if (!sameFilm(mine, recorded)) return null;
+    return {record:record, shared:sharedTitle(group.copies), matches:group.copies.map(function (item) {
+      var other = versionIdentity(item);
+      return other && sameFilm(mine, other) ? {item:item, year:other.year, sameId:!!mine.id && mine.id === other.id} : null;
+    }).filter(Boolean)};
+  }
+
+  // Every known cut a record names, each kept distinct (Uncut is not
+  // Unrated, Final is not Ultimate), read only from badges, the category
+  // and release evidence in the title (releaseEvidence), never from words
+  // of the shared title.
+  function pickedEdition(item, evidence) {
+    var badges = Array.isArray(item.badges) ? item.badges : [];
+    var text = ' ' + tagWords(badges.concat(evidence, [item.catName || '']).join(' ')) + ' ';
+    return cuts.filter(function (entry) { return entry[0].test(text); }).map(function (entry) { return entry[1]; }).join('|');
+  }
+
+  // The cut and language a chosen copy must keep. The catalog record the
+  // viewer chose holds them even when Details is generic. Details may narrow
+  // them but never widen or contradict them: conflicting cuts or languages
+  // give null, and languages named by both are intersected, never joined.
+  // evidence(item) gives an item's release evidence.
+  function pickedExpectations(original, record, evidence) {
+    var editions = [pickedEdition(record, evidence(record)), pickedEdition(original, evidence(original))].filter(Boolean);
+    if (editions.length > 1 && editions[0] !== editions[1]) return null;
+    var known = taggedLanguageHints(record, evidence(record)).known, details = taggedLanguageHints(original, evidence(original)).known;
+    var ours = Object.keys(known), theirs = Object.keys(details), languages = Object.create(null);
+    if (ours.length && theirs.length) {
+      ours.forEach(function (code) { if (details[code]) languages[code] = true; });
+      if (!Object.keys(languages).length) return null;
+    } else {
+      (ours.length ? ours : theirs).forEach(function (code) { languages[code] = true; });
+    }
+    return {edition:editions[0] || '', languages:languages};
+  }
+
   A.findResumeCopies = function (original, excludedIds, cb) {
     if (!original || original.id == null) { cb(null, []); return; }
-    var identity = resumeIdentity(original);
+    var picked = !!original.pickedCopy;
+    // Details for a chosen copy named contradictory IDs or years: offer none.
+    if (picked && original.detailsConflict) { cb(null, []); return; }
+    // A chosen copy reads its identity with release tags set aside, as its
+    // version group did, so "Title (2022) [4K]" still names 2022.
+    var identity = picked ? versionIdentity(original) : resumeIdentity(original);
     if (!identity || !identity.id && !(identity.title && identity.year) || resumeSupplement(original)) { cb(null, []); return; }
     var excluded = Object.create(null), currentAccount = A.creds, currentProfile = A.profileId;
     excluded[String(original.id)] = true;
     (Array.isArray(excludedIds) ? excludedIds : []).forEach(function (id) { excluded[String(id)] = true; });
-    var expectedLanguages = resumeLanguageHints(original).known;
-    var preference = String(A.prefs && A.prefs.audio || '').toLowerCase();
-    preference.split('-').forEach(function (code) {
-      if (resumeLanguages.some(function (language) { return language[0] === code; })) expectedLanguages[code] = true;
-    });
-    var hasExpectedLanguage = Object.keys(expectedLanguages).length > 0;
-    var edition = resumeEdition(original);
+    // A chosen copy also reads release evidence in its title, set below
+    // once its group is known.
+    var evidence;
+    function hintsFor(item) { return picked ? taggedLanguageHints(item, evidence(item)) : resumeLanguageHints(item); }
+    var expectedLanguages, hasExpectedLanguage, edition;
+    // The audio preference widens an unknown language. Ordinary resume also
+    // adds it to a known one; a chosen copy keeps its explicit language.
+    function expect(languages, widen) {
+      expectedLanguages = languages;
+      if (widen || !Object.keys(languages).length) {
+        String(A.prefs && A.prefs.audio || '').toLowerCase().split('-').forEach(function (code) {
+          if (resumeLanguages.some(function (language) { return language[0] === code; })) expectedLanguages[code] = true;
+        });
+      }
+      hasExpectedLanguage = Object.keys(expectedLanguages).length > 0;
+    }
+    if (!picked) {
+      expect(resumeLanguageHints(original).known, true);
+      edition = resumeEdition(original);
+    }
 
     A.discovery.load('movie', function (err, catalog) {
       if (err || currentAccount !== A.creds || currentProfile !== A.profileId || !catalog) {
@@ -336,24 +825,17 @@
         return;
       }
       var matches = [];
-      (catalog.items || []).forEach(function (item, index) {
-        if (item.id == null || excluded[String(item.id)]) return;
-        if (identity.year && year(item) && +identity.year !== year(item)) return;
-        var external = imdbIdentity(item);
-        if (identity.id && external && identity.id !== external) return;
-        var other = resumeIdentity(item);
-        if (!other || identity.year && other.year && identity.year !== other.year) return;
-        var sameId = !!identity.id && identity.id === other.id;
-        var sameName = !!identity.title && !!identity.year && identity.title === other.title && identity.year === other.year;
-        if (!sameId && !sameName) return;
+      function accept(item, index, matchedYear, sameId) {
         var container = resumeContainer(item);
-        if (!container || resumeSupplement(item) || resumeEdition(item) !== edition) return;
-        var hints = resumeLanguageHints(item);
+        if (!container || resumeSupplement(item) || (picked ? pickedEdition(item, evidence(item)) : resumeEdition(item)) !== edition) return;
+        var hints = hintsFor(item);
         var languageCodes = Object.keys(hints.known);
-        if (hasExpectedLanguage && languageCodes.length && !hints.multiple &&
+        // A chosen copy needs a shared named language even from a dual or
+        // multi-audio copy; ordinary resume still accepts those.
+        if (hasExpectedLanguage && languageCodes.length && (picked || !hints.multiple) &&
             !languageCodes.some(function (code) { return expectedLanguages[code]; })) return;
         excluded[String(item.id)] = true;
-        var copy = {id:item.id, ext:container, title:item.title, year:other.year, imdbId:external,
+        var copy = {id:item.id, ext:container, title:item.title, year:matchedYear, imdbId:imdbIdentity(item),
           badges:Array.isArray(item.badges) ? item.badges.slice() : []};
         var resolution = resumeResolution(item);
         if (resolution) copy.resolution = resolution;
@@ -364,7 +846,34 @@
         if (duration > 0 && isFinite(duration)) copy.durationSec = duration;
         matches.push({copy:copy, priority:container === 'mp4' ? 2 : container === 'mkv' ? 1 : 0,
           sameId:sameId ? 1 : 0, added:+item.added || 0, index:index});
-      });
+      }
+      if (picked) {
+        var chosen = pickedCandidates(catalog, original);
+        evidence = function (item) { return releaseEvidence(item.title, chosen.shared); };
+        var expected = chosen && pickedExpectations(original, chosen.record, evidence);
+        if (!expected) { cb(null, []); return; }
+        edition = expected.edition;
+        expect(expected.languages, false);
+        chosen.matches.forEach(function (match, index) {
+          var item = match.item;
+          if (item.id == null || excluded[String(item.id)]) return;
+          if (identity.year && year(item) && +identity.year !== year(item)) return;
+          accept(item, index, match.year, match.sameId);
+        });
+      } else {
+        (catalog.items || []).forEach(function (item, index) {
+          if (item.id == null || excluded[String(item.id)]) return;
+          if (identity.year && year(item) && +identity.year !== year(item)) return;
+          var external = imdbIdentity(item);
+          if (identity.id && external && identity.id !== external) return;
+          var other = resumeIdentity(item);
+          if (!other || identity.year && other.year && identity.year !== other.year) return;
+          var sameId = !!identity.id && identity.id === other.id;
+          var sameName = !!identity.title && !!identity.year && identity.title === other.title && identity.year === other.year;
+          if (!sameId && !sameName) return;
+          accept(item, index, other.year, sameId);
+        });
+      }
       matches.sort(function (a, b) {
         return b.priority - a.priority || b.sameId - a.sameId || b.added - a.added || a.index - b.index;
       });

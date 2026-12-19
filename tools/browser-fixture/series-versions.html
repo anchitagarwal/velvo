@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo fixture: series versions</title>
+<link rel="stylesheet" href="../../app/css/app.css">
+</head>
+<body>
+<div id="screens"></div>
+<nav id="rail" class="rail-zone hidden"></nav>
+<div id="toast" class="toast"></div>
+<script>
+// Synthetic catalog only: invented titles, a placeholder account on a
+// reserved domain and the repository's demo posters.
+(function () {
+  var posters = ['../../docs/demo/poster-sintel.jpg', '../../docs/demo/poster-tos.jpg', '../../docs/demo/poster-blender.jpg'];
+  var shows = [], next = 1;
+  function add(name, fields) {
+    var id = fields && fields.series_id || next++;
+    var record = {series_id: id, name: name, category_id: '1', rating: '6.0', last_modified: String(1700000000 + id),
+      cover: posters[id % posters.length], episode_run_time: '45'};
+    Object.keys(fields || {}).forEach(function (key) { record[key] = fields[key]; });
+    shows.push(record);
+  }
+  for (var i = 0; i < 60; i++) add('Synthetic Show ' + (i + 1) + ' (' + (2025 - Math.floor(i / 6)) + ')', {rating: (8.9 - (i % 6) * 0.3).toFixed(1)});
+  // Three listings of one show; the 720p one is filed only under Drama.
+  add('Fixture Saga (2019) | 1080p | Hindi', {series_id: 801, rating: '8.0', imdb_id: 'tt5000001'});
+  add('Fixture Saga (2019) | 4K | HDR', {series_id: 802, rating: '7.2'});
+  add('Fixture Saga (2019) | 720p', {series_id: 803, rating: '6.5', category_id: '2'});
+  // Kept apart: a season listing and an episode record with the show's ID,
+  // an episode code, a reboot and an undated listing.
+  add('Fixture Saga S02 (2019)', {series_id: 804, rating: '7.0', imdb_id: 'tt5000001'});
+  add('Fixture Saga (2019)', {series_id: 808, rating: '6.9', imdb_id: 'tt5000001', episode_num: '4'});
+  add('Fixture Saga 1x02 (2019)', {series_id: 807, rating: '6.8'});
+  add('Fixture Saga (2024)', {series_id: 805, rating: '7.5', imdb_id: 'tt5000009'});
+  add('Fixture Saga', {series_id: 806, rating: '7.4', imdb_id: 'tt5000001'});
+  // A grouped show on the second page.
+  add('Fixture Lowland (2016) | 1080p', {series_id: 851, rating: '6.4'});
+  add('Fixture Lowland (2016) | 720p', {series_id: 852, rating: '6.3'});
+  add('Fixture Lowland (2016) | SD', {series_id: 853, rating: '6.2'});
+
+  function byId(id) { return shows.filter(function (s) { return String(s.series_id) === String(id); })[0]; }
+  // Every listing has its own episodes, numbered from its own ID.
+  function info(s) {
+    function episode(n) {
+      return {id: String(s.series_id * 10 + n), episode_num: n, title: 'Fixture Saga S01E0' + n + ' - Part ' + n,
+        container_extension: 'mp4', info: {duration_secs: 2700, plot: 'Synthetic episode.'}};
+    }
+    return {info: {name: s.name, plot: 'Synthetic plot for an offline fixture.', genre: 'Action', cover: s.cover,
+      releaseDate: '2019-03-01', rating: s.rating}, episodes: {'1': [episode(1), episode(2)]}};
+  }
+  window.__seriesInfo = [];
+  window.FIXTURE = {
+    seed: {
+      iptv_creds: {type: 'xtream', base: 'http://fixture.invalid', user: 'fixture', pass: 'fixture'},
+      sahne_profiles: [{id: 'p1', name: 'Fixture', color: 0}],
+      sahne_active: 'p1',
+      // Watching the 720p listing, second episode at 10:00.
+      sahne_progress_p1: {
+        s803: {type: 'series', hidden: false, id: 803, epId: '8032', season: 1, epNum: 2, epTitle: 'Part 2', ext: 'mp4',
+          title: 'Fixture Saga', t: 600, dur: 2700, updated: 1700000000000},
+        e8032: {t: 600, dur: 2700, updated: 1700000000000}
+      },
+      // A movie alternate recorded under a series listing's number. Series
+      // menus must never read it.
+      velvo_resume_account_scope: 'fixture-scope-0001',
+      velvo_resume_sources_p1: {scope: 'fixture-scope-0001', entries: {m801: {id: 802, ext: 'mp4', year: 2019}}}
+    },
+    api: function (params) {
+      switch (params.action) {
+        case 'get_series_categories': return [{category_id: '1', category_name: 'Action Series'}, {category_id: '2', category_name: 'Drama Series'}];
+        case 'get_series': return params.category_id ? shows.filter(function (s) { return s.category_id === params.category_id; }) : shows;
+        case 'get_series_info':
+          window.__seriesInfo.push(+params.series_id);
+          var s = byId(params.series_id);
+          return s ? info(s) : null;
+        default: return [];
+      }
+    }
+  };
+}());
+</script>
+<script src="offline-env.js"></script>
+<script src="../../app/js/core.js"></script>
+<script src="../../app/js/i18n.js"></script>
+<script src="../../app/js/mp4.js"></script>
+<script src="../../app/js/mkv-subtitles.js"></script>
+<script src="../../app/js/subtitle-overlay.js"></script>
+<script src="../../app/js/external-subtitles.js"></script>
+<script src="../../app/js/vod-relay.js"></script>
+<script src="../../app/js/scrub.js"></script>
+<script src="../../app/js/startup-stats.js"></script>
+<script src="../../app/js/player.js"></script>
+<script src="../../app/js/movie-ratings.js"></script>
+<script src="../../app/js/discovery.js"></script>
+<script src="../../app/js/screens.js"></script>
+</body>
+</html>

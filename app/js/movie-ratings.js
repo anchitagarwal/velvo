@@ -299,7 +299,46 @@
     return target;
   }
 
+  // True when Details or the chosen listing name two valid IMDb IDs or two
+  // years anywhere, read before fromDetails keeps only the first of each.
+  // Every name is also scanned for explicit parenthesized years, which
+  // A.clean reads only at the end, so "Film (2019) [1080p]" still names
+  // 2019. IDs are read with A.imdbKey, as version grouping reads them, so
+  // placeholders such as tt0000000 name no film, and the listing's own
+  // grouping ID (versionImdb) counts. Only recovery for
+  // a copy chosen from a version menu reads this. When found is an object,
+  // found.imdb receives the one valid ID all of these name, or '' when they
+  // name none or several, so recovery can keep a Details ID that fromDetails
+  // does not read (imdbID, mobile links) without parsing Details again.
+  function detailsConflict(item, data, found) {
+    var info = data && data.info || {}, movie = data && data.movie_data || {};
+    var ids = Object.create(null), years = Object.create(null), conflict = !!(item.yearConflict || item.imdbConflict);
+    [info.imdb_id, info.imdb, info.imdbId, info.imdbID, movie.imdb_id, movie.imdb, movie.imdbId, movie.imdbID,
+      item.imdbId, item.versionImdb].forEach(function (value) {
+      var id = A.imdbKey(value);
+      if (id) ids[id] = true;
+    });
+    function add(cleaned, raw) {
+      if (cleaned.yearConflict) conflict = true;
+      A.itemYears(cleaned, raw).forEach(function (year) { years[year] = true; });
+    }
+    [info, movie].forEach(function (source) {
+      add({title:'', year:''}, source);
+      [source.original_title, source.original_name, source.o_name, source.name, source.title].forEach(function (name) {
+        if (typeof name !== 'string' || !name.trim()) return;
+        add(A.clean(name), {});
+        var pattern = /\(\s*((?:18|19|20|21)\d\d)\s*\)/g, match;
+        while ((match = pattern.exec(name))) years[match[1]] = true;
+      });
+    });
+    add({title:String(item.title || ''), year:''}, {year:item.year, releaseDate:item.releaseDate});
+    var named = Object.keys(ids);
+    if (found && typeof found === 'object') found.imdb = named.length === 1 ? named[0] : '';
+    return conflict || named.length > 1 || Object.keys(years).length > 1;
+  }
+
   A.movieRatings = {
+    detailsConflict: detailsConflict,
     enabled: function () { return !!apiKey; },
     // A small fingerprint of scores that can affect ranking. Expired hits,
     // key removal and provider IMDb-ID discoveries also change the snapshot.
