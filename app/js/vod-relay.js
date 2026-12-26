@@ -17,7 +17,11 @@
     return out;
   }
 
-  var MILESTONES = ['indexDemand', 'indexFillStart', 'indexFilled', 'resumeDemand', 'resumeAccepted', 'preparedEnd', 'preparedStall'];
+  var MILESTONES = ['indexDemand', 'indexFillStart', 'indexFilled', 'resumeDemand', 'resumeAccepted', 'preparedEnd', 'preparedStall',
+    'indexServeStart', 'indexServed', 'refillDemand', 'refillStart', 'refillFirstByte'];
+  // Subscription attempts are reported whether or not they succeed, unlike
+  // request and ready, which belong to the successful subscription only.
+  var ATTEMPTS = {attempt: true, timeout: true, failure: true, claim: true};
 
   function startupStamp() {
     return A.startupNow ? A.startupNow() : null;
@@ -39,6 +43,7 @@
     // own ready result, so a timed-out or replaced attempt never contributes.
     var request, canceled = false, ready = false, requested = startupStamp();
     var deadline = setTimeout(function () { fail(null, true); }, 6000);
+    if (onMilestone) onMilestone('attempt', requested);
     function close() {
       canceled = true;
       clearTimeout(deadline);
@@ -48,6 +53,7 @@
       if (canceled || ready) return;
       var reason = result && result.reason;
       A.log('VOD relay skipped' + (reason && /^(?:[A-Z_]{3,20}|upstream HTTP \d{3}|invalid range|no redirect|unavailable)$/.test(reason) ? ': ' + reason : ''));
+      if (onMilestone) onMilestone(timedOut === true ? 'timeout' : 'failure', startupStamp());
       close();
       if (timedOut === true) onReady(null, false, undefined, undefined, undefined, 'timeout');
       else onReady(null);
@@ -65,6 +71,10 @@
         }
         if (result.event === 'startup') {
           if (ready && onMilestone && MILESTONES.indexOf(result.milestone) >= 0) onMilestone(result.milestone, startupStamp());
+          return;
+        }
+        if (result.event === 'delivery') {
+          if (ready && onMilestone && (result.phase === 'index' || result.phase === 'refill')) onMilestone('delivery:' + result.phase, startupStamp(), result);
           return;
         }
         if (result.event === 'resumed') {
@@ -129,7 +139,10 @@
       consumer = cb;
       invalidResume = invalid;
       milestoneSink = sink;
-      if (sink) milestones.forEach(function (entry) { sink(entry[0], entry[1]); });
+      if (sink) {
+        milestones.forEach(function (entry) { sink(entry[0], entry[1], entry[2]); });
+        sink('claim', startupStamp());
+      }
       milestones = [];
       // The native client can follow the metadata transfer already in flight.
       // A regular MP4 relay has no shared index buffer, so let the player
@@ -161,10 +174,10 @@
       });
     }, true, seconds, function (time) {
       if (!job.closed && invalidResume) invalidResume(time);
-    }, function (name, stamp) {
+    }, function (name, stamp, values) {
       if (job.closed) return;
-      if (consumer) { if (milestoneSink) milestoneSink(name, stamp); }
-      else if (milestones.length < 12) milestones.push([name, stamp]);
+      if (consumer) { if (milestoneSink) milestoneSink(name, stamp, values); }
+      else if (milestones.length < 16) milestones.push([name, stamp, values]);
     });
     return function () { if (warm === job) close(); };
   };
@@ -172,8 +185,12 @@
   A.openVodRelay = function (url, container, onReady, fastStart, resumeAt, onInvalidResume) {
     var record = currentStartup(), claimed = !!(warm && warm.url === url && warm.resumeAt === resumeTarget(resumeAt));
     var close, canceled = false, retried = false;
-    function milestone(name, stamp) {
-      if (!canceled && record && currentStartup() === record && typeof record.mark === 'function') record.mark(name, stamp);
+    function milestone(name, stamp, values) {
+      if (canceled || !record || currentStartup() !== record) return;
+      var method = ATTEMPTS[name] === true ? 'attempt' : name === 'delivery:index' || name === 'delivery:refill' ? 'delivery' : 'mark';
+      if (typeof record[method] !== 'function') return;
+      if (method === 'delivery') record.delivery(name.slice(9), values);
+      else record[method](name, stamp);
     }
     function ready(source, hit, kind, front, diagnostics, failure) {
       if (canceled) return;

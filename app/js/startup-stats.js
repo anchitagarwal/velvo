@@ -20,7 +20,19 @@
   var RELAY = { request: 'relayRequest', ready: 'relayReady', indexDemand: 'relayIndexDemand',
     indexFillStart: 'relayIndexFillStart', indexFilled: 'relayIndexFilled',
     resumeDemand: 'relayResumeDemand', resumeAccepted: 'relayResumeAccepted', preparedHit: 'relayPreparedHit',
-    preparedEnd: 'relayPreparedEnd', preparedStall: 'relayPreparedStall' };
+    preparedEnd: 'relayPreparedEnd', preparedStall: 'relayPreparedStall', indexServeStart: 'relayIndexServeStart',
+    indexServed: 'relayIndexServed', refillDemand: 'relayRefillDemand', refillStart: 'relayRefillStart',
+    refillFirstByte: 'relayRefillFirstByte' };
+  // Service delivery summaries, one per phase: the record field and the
+  // only values kept, each a safe non-negative integer measured on the
+  // service clock (counts, bytes, milliseconds or 0/1 flags). An omitted
+  // value was not observed. Keep in step with DELIVERY in service/index.js.
+  var DELIVERY = {
+    index: ['relayIndexDelivery', ['reads', 'browserReads', 'fullHit', 'durationMs', 'bytes', 'cacheBytes', 'upstreamBytes',
+      'requests', 'waitMs', 'maxWaitMs', 'responseWaitMs', 'drainMs', 'gapMs', 'maxGapMs']],
+    refill: ['relayRefill', ['crossed', 'gapMs', 'startMs', 'responseMs', 'firstByteMs', 'windowMs', 'bytes', 'requests',
+      'waitMs', 'maxWaitMs', 'responseWaitMs', 'drainMs', 'waiting', 'draining', 'complete', 'failed', 'canceled', 'windowElapsed']]
+  };
 
   A.trackStartup = function (video, activation) {
     var records = window.__velvoStartup = window.__velvoStartup || [];
@@ -38,7 +50,11 @@
       activationToPostSeekReady: null, activationToPostSeekPlaying: null, activationToMovingClock: null,
       activationToFirstClockStall: null, activationToFirstClockStallEnd: null,
       relayRequest: null, relayReady: null, relayIndexDemand: null, relayIndexFillStart: null, relayIndexFilled: null,
-      relayResumeDemand: null, relayResumeAccepted: null, relayPreparedHit: null, relayPreparedEnd: null, relayPreparedStall: null
+      relayResumeDemand: null, relayResumeAccepted: null, relayPreparedHit: null, relayPreparedEnd: null, relayPreparedStall: null,
+      relayFirstRequest: null, relayRetryRequest: null, relayFirstFailure: null, relayAttempts: 0, relayTimeouts: 0,
+      relayClaimed: 0, activationToSourceAttach: null, sourceRelay: null,
+      relayIndexServeStart: null, relayIndexServed: null, relayRefillDemand: null, relayRefillStart: null,
+      relayRefillFirstByte: null, relayIndexDelivery: null, relayRefill: null
     };
     var baseline = null, legacyDone = false, playing = false, seeking = false, metadata = false, detached = false;
     var frameHandle = null, target = 0, timeout, seekStarted = false, seekEnded = false;
@@ -51,12 +67,41 @@
 
     // Relay milestones are stamped on receipt with the same clock. A claimed
     // browsing relay may report negative times from before Play.
+    function relayElapsed(stamp) {
+      if (typeof stamp !== 'number' || !isFinite(stamp)) return null;
+      var elapsed = Math.round(stamp - activation);
+      return elapsed > LIMIT || elapsed < -LIMIT || now() - activation > LIMIT ? null : elapsed;
+    }
     Object.defineProperty(record, 'mark', { enumerable: false, value: function (name, stamp) {
       var field = RELAY.hasOwnProperty(name) ? RELAY[name] : null;
-      if (!field || record[field] !== null || typeof stamp !== 'number' || !isFinite(stamp)) return;
-      var elapsed = Math.round(stamp - activation);
-      if (elapsed > LIMIT || elapsed < -LIMIT || now() - activation > LIMIT) return;
-      record[field] = elapsed;
+      if (!field || record[field] !== null) return;
+      var elapsed = relayElapsed(stamp);
+      if (elapsed !== null) record[field] = elapsed;
+    } });
+    // Every relay subscription opened or claimed for this playback, whether
+    // or not it succeeds: the first and any retried request, the first
+    // timeout or failure, and the counts of attempts and timeouts.
+    Object.defineProperty(record, 'attempt', { enumerable: false, value: function (name, stamp) {
+      var elapsed = relayElapsed(stamp);
+      if (elapsed === null) return;
+      if (name === 'attempt') {
+        record.relayAttempts = Math.min(record.relayAttempts + 1, 9);
+        if (record.relayFirstRequest === null) record.relayFirstRequest = elapsed;
+        else if (record.relayRetryRequest === null) record.relayRetryRequest = elapsed;
+      } else if (name === 'timeout' || name === 'failure') {
+        if (name === 'timeout') record.relayTimeouts = Math.min(record.relayTimeouts + 1, 9);
+        if (record.relayFirstFailure === null) record.relayFirstFailure = elapsed;
+      } else if (name === 'claim') record.relayClaimed = 1;
+    } });
+    Object.defineProperty(record, 'delivery', { enumerable: false, value: function (phase, values) {
+      var entry = DELIVERY.hasOwnProperty(phase) ? DELIVERY[phase] : null;
+      if (!entry || record[entry[0]] !== null || !values || typeof values !== 'object' || now() - activation > LIMIT) return;
+      var kept = {};
+      entry[1].forEach(function (name) {
+        var value = values[name];
+        if (typeof value === 'number' && isFinite(value) && value >= 0 && value <= 9007199254740991 && Math.floor(value) === value) kept[name] = value;
+      });
+      record[entry[0]] = kept;
     } });
 
     function expired() {
@@ -308,6 +353,13 @@
         video.removeEventListener(name, listeners[name], false);
       });
     }
+
+    // The player attached its source: the relay (1) or the direct URL (0).
+    detach.sourceAttached = function (relay) {
+      if (late() || record.activationToSourceAttach !== null) return;
+      markActivation('activationToSourceAttach', now());
+      record.sourceRelay = relay ? 1 : 0;
+    };
 
     detach.setResumeTarget = function (position) {
       if (detached) return;

@@ -75,8 +75,11 @@ async function upstream(origin, start, end, state, expectedTotal, etag, modified
 
 // The provider's redirect is scoped to this session. Reuse it only for
 // startup, and immediately forget it after a rejection or interruption.
-async function startupRange(origin, start, end, state, media, etag) {
+// attempt, when given, is called before each logical range request: the
+// reused redirect and the fresh one after its rejection, not redirect hops.
+async function startupRange(origin, start, end, state, media, etag, attempt) {
   if (media.freshUntil > Date.now()) {
+    if (attempt) attempt();
     try {
       return await upstream(media.location, start, end, state, media.total, etag, media.modified);
     } catch (error) {
@@ -84,6 +87,7 @@ async function startupRange(origin, start, end, state, media, etag) {
       media.freshUntil = 0;
     }
   }
+  if (attempt) attempt();
   return upstream(origin, start, end, state, media.total, etag, media.modified);
 }
 
@@ -152,6 +156,232 @@ function evidence(media, name) {
 // follows it. A transfer that ends early is a stall, not this end.
 function preparedFinal(media, ahead, next) {
   return next >= ahead.start + ahead.bytes.length && next < media.total;
+}
+
+// ---- Delivery to native playback, for diagnostics only
+// Two phases are measured on the service clock: the MP4 index as native
+// playback reads it, and the first contiguous native demand after the
+// prepared range ends (refill). Each reports one summary of counts, byte
+// totals and durations; nothing names a URL, an offset or media content.
+// Unknown durations are omitted from a summary, never reported as zero.
+//
+// Bytes count as delivered once the native response accepted them: after a
+// write without backpressure, after its drain, or for the bytes passed to
+// end() once the response finished. Accepted means handed to the loopback
+// socket and the OS, not consumed by the decoder. Bytes of a response closed
+// first, browser (XHR) reads and bytes a guarded resume still holds are not
+// delivered. The index is served once the union of delivered native byte
+// ranges covers all of it, in any order and with repeats; total bytes are
+// counted separately. Coverage needing more than INDEX_SPANS separate
+// ranges is abandoned without reporting the index as served.
+//
+// Durations are wall-clock time during which at least one native read of
+// the phase was in that state, so overlapping reads never end each other's
+// time. waitMs is time waiting for upstream data: new origin response
+// headers (also reported alone as responseWaitMs), the next chunk, a retry
+// pause or another read filling the index. drainMs is time the TV had not
+// accepted written bytes. gapMs is time between native index reads with none
+// open. requests counts each logical origin range attempt of the phase: a
+// reused signed redirect and the fresh redirect after its rejection are two,
+// redirect hops and the reused opening response are none. Phases that do not
+// apply never read the clock.
+const REFILL_WINDOW = 20000, INDEX_SPANS = 64, NONE = [];
+
+function span() { return {open:0, since:0, ms:0, max:0}; }
+function meter(fields) {
+  return Object.assign({bytes:0, requests:0, wait:span(), response:span(), drain:span()}, fields);
+}
+
+// A read enters a state on every meter in list; returns what to leave with.
+// With state, the interval is the response's own: its settlement leaves it,
+// once, and a continuation leaving it later (a retry pause or a wait whose
+// timer outlives the response) changes nothing. A response has at most one
+// such interval per key at a time.
+function enter(list, key, state) {
+  if (!list.length) return null;
+  const now = Date.now();
+  list.forEach(m => { const s = m[key]; if (!s.open++) s.since = now; });
+  if (state) (state.intervals || (state.intervals = {}))[key] = list;
+  return list;
+}
+function leave(list, key, state) {
+  if (!list) return null;
+  if (state) {
+    if (!state.intervals || state.intervals[key] !== list) return null;
+    state.intervals[key] = null;
+  }
+  const now = Date.now();
+  list.forEach(m => {
+    const s = m[key];
+    if (--s.open) return;
+    s.ms += now - s.since;
+    s.max = Math.max(s.max, now - s.since);
+  });
+  return null;
+}
+// Time in a state so far, including an interval still open at now.
+function total(s, now) { return s.ms + (s.open ? now - s.since : 0); }
+function longest(s, now) { return Math.max(s.max, s.open ? now - s.since : 0); }
+
+// The meters a native read at next contributes to.
+function meters(media, state, next) {
+  const index = media.indexDelivery, refill = state.refill;
+  const indexed = state.indexRead && index && !index.over && next < media.index.bytes.length;
+  const refilling = refill && !refill.reported;
+  if (!indexed) return refilling ? [refill] : NONE;
+  return refilling ? [index, refill] : [index];
+}
+
+function summary(fields) {
+  const out = {};
+  Object.keys(fields).forEach(name => {
+    if (fields[name] === null) return;
+    const value = Math.round(fields[name]);
+    out[name] = Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  });
+  return out;
+}
+
+function reportDelivery(media, phase, values) {
+  const key = 'delivery:' + phase;
+  if (!media.onDelivery || media.reported[key]) return;
+  media.reported[key] = true;
+  try { media.onDelivery(phase, summary(values)); } catch (_) { /* subscriber closed */ }
+}
+
+// A native request starts. Browser reads are only counted.
+function beginDelivery(media, state, range) {
+  const index = media.indexDelivery;
+  if (index && !index.over && range.start < media.index.bytes.length) {
+    if (!state.native) index.browserReads++;
+    else {
+      const now = Date.now();
+      if (!index.reads) {
+        index.firstAt = now;
+        index.fullHit = media.index.next === media.index.bytes.length ? 1 : 0;
+      } else if (!index.open && index.lastEnd !== null) {
+        index.gapMs += now - index.lastEnd;
+        index.maxGapMs = Math.max(index.maxGapMs, now - index.lastEnd);
+      }
+      index.reads++;
+      index.open++;
+      state.indexRead = true;
+    }
+  }
+  state.rangeEnd = range.end;
+  // A new native request at the first byte after the prepared range.
+  if (state.native && media.preparedEnd && !media.refill && range.start === media.preparedEnd.offset) startRefill(media, state, false);
+}
+
+// The native response finished (all bytes handed to the connection) or
+// closed first. Called once per response. A prepared end staged by the
+// final end() is published only for a finished response.
+function settleDelivery(media, state, finished) {
+  const last = state.last, end = state.preparedEnd;
+  state.preparedEnd = null;
+  if (last) {
+    state.last = null;
+    leave(last.draining, 'drain');
+    if (finished) delivered(media, state, last.from, last.to, last.upstream);
+  }
+  if (finished && end) preparedEnded(media, end);
+  // The refill reports what was still pending before this response leaves
+  // the intervals it has open; the index gap starts once it has left them.
+  if (state.refill) finishRefill(media, state, false);
+  const open = state.intervals;
+  if (open) {
+    state.intervals = null;
+    Object.keys(open).forEach(key => leave(open[key], key));
+  }
+  const index = media.indexDelivery;
+  if (state.indexRead && index) {
+    state.indexRead = false;
+    index.open--;
+    index.lastEnd = Date.now();
+  }
+}
+
+// Adds [from, to) to sorted, disjoint covered ranges, merging neighbours.
+// False when the result needs more than INDEX_SPANS ranges.
+function cover(spans, from, to) {
+  let i = 0;
+  while (i < spans.length && spans[i][1] < from) i++;
+  let j = i;
+  for (; j < spans.length && spans[j][0] <= to; j++) {
+    from = Math.min(from, spans[j][0]);
+    to = Math.max(to, spans[j][1]);
+  }
+  spans.splice(i, j - i, [from, to]);
+  return spans.length <= INDEX_SPANS;
+}
+
+// Bytes [from, to) were delivered to a native response.
+function delivered(media, state, from, to, upstream) {
+  const index = media.indexDelivery, end = index ? media.index.bytes.length : 0;
+  if (state.indexRead && index && !index.over && from < end) {
+    const part = Math.min(to, end) - from;
+    if (!index.bytes) evidence(media, 'indexServeStart');
+    index.bytes += part;
+    if (upstream) index.upstreamBytes += part; else index.cacheBytes += part;
+    if (!cover(index.spans, from, from + part)) {
+      index.over = true;
+      index.spans = null;
+    } else if (index.spans[0][0] === 0 && index.spans[0][1] === end) {
+      index.over = true;
+      index.spans = null;
+      const now = Date.now();
+      evidence(media, 'indexServed');
+      reportDelivery(media, 'index', {reads:index.reads, browserReads:index.browserReads, fullHit:index.fullHit,
+        durationMs:now - index.firstAt, bytes:index.bytes, cacheBytes:index.cacheBytes, upstreamBytes:index.upstreamBytes,
+        requests:index.requests, waitMs:total(index.wait, now), maxWaitMs:longest(index.wait, now),
+        responseWaitMs:total(index.response, now), drainMs:total(index.drain, now), gapMs:index.gapMs, maxGapMs:index.maxGapMs});
+    }
+  }
+  const refill = state.refill;
+  if (refill && !refill.reported && to > from) {
+    if (!refill.bytes) {
+      refill.firstByteMs = Date.now() - refill.demandAt;
+      evidence(media, 'refillFirstByte');
+    }
+    refill.bytes += to - from;
+  }
+  if (to > state.rangeEnd) state.complete = true;
+}
+
+function preparedEnded(media, offset) {
+  evidence(media, 'preparedEnd');
+  if (!media.preparedEnd) media.preparedEnd = {offset, at:Date.now()};
+}
+
+// The first contiguous native demand after the prepared range, either the
+// same response continuing past its end (crossed) or a new request there.
+// startMs, responseMs and firstByteMs run from this demand: the first new
+// origin request, the first accepted origin response headers (after any
+// failed attempts and retry pauses) and the first delivered byte.
+function startRefill(media, state, crossed) {
+  const now = Date.now();
+  const refill = media.refill = state.refill = meter({crossed:crossed ? 1 : 0, demandAt:now, gapMs:now - media.preparedEnd.at,
+    startMs:null, responseMs:null, firstByteMs:null, reported:false});
+  refill.timer = setTimeout(() => finishRefill(media, state, true), media.refillWindow);
+  if (refill.timer.unref) refill.timer.unref();
+  evidence(media, 'refillDemand');
+}
+
+// Reported once: when the window elapses with the request still open, or
+// when the response finished (complete), failed in the relay or was closed
+// by the TV (canceled). Exactly one outcome is 1. waiting and draining
+// tell what was still pending at that moment.
+function finishRefill(media, state, elapsed) {
+  const refill = state.refill;
+  if (!refill || refill.reported) return;
+  clearTimeout(refill.timer);
+  refill.reported = true;
+  const now = Date.now(), complete = !elapsed && !!state.complete, failed = !elapsed && !complete && !!state.failed;
+  reportDelivery(media, 'refill', {crossed:refill.crossed, gapMs:refill.gapMs, startMs:refill.startMs, responseMs:refill.responseMs,
+    firstByteMs:refill.firstByteMs, windowMs:now - refill.demandAt, bytes:refill.bytes, requests:refill.requests,
+    waitMs:total(refill.wait, now), maxWaitMs:longest(refill.wait, now), responseWaitMs:total(refill.response, now),
+    drainMs:total(refill.drain, now), waiting:refill.wait.open ? 1 : 0, draining:refill.drain.open ? 1 : 0,
+    complete:complete ? 1 : 0, failed:failed ? 1 : 0, canceled:!elapsed && !complete && !failed ? 1 : 0, windowElapsed:elapsed ? 1 : 0});
 }
 
 function discardInitial(media) {
@@ -267,6 +497,41 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     preparedPending = false;
     if (media.onHit) { media.onHit(); media.onHit = null; }
   }
+  // Delivery diagnostics only; none of these change what is written or when.
+  // held is the first byte a guarded resume writer has not released yet.
+  let held = null;
+  function drain(from) {
+    const draining = enter(meters(media, state, from), 'drain', state);
+    if (!draining) return waitForDrain(res);
+    return waitForDrain(res).then(() => { leave(draining, 'drain', state); });
+  }
+  // [from, to) was written and any backpressure has drained.
+  function sent(from, to, upstream) {
+    if (state.closed) return;
+    if (writer !== res && !writer.accepted) { if (held === null) held = from; return; }
+    if (held !== null) { from = held; held = null; }
+    delivered(media, state, from, to, upstream);
+  }
+  // [from, to) was passed to end(), which also releases held bytes. It
+  // counts once the response finishes (settleDelivery).
+  function ended(from, to, upstream) {
+    const list = meters(media, state, from);
+    if (state.closed || list === NONE) return;
+    state.last = {from:held === null ? from : held, to, upstream, draining:enter(list, 'drain')};
+  }
+  // Ends the response with [from, to). What it delivers is staged first, as
+  // the response may finish during end(), and unstaged if end() throws (a
+  // guarded resume rejecting its zero prefix). preparedEnd, when given, is
+  // staged for settleDelivery too.
+  function finish(bytes, from, to, upstream, preparedEnd) {
+    if (from !== null) ended(from, to, upstream);
+    if (preparedEnd && !state.closed) state.preparedEnd = preparedEnd;
+    try { writer.end(bytes); } catch (error) {
+      if (state.last) { leave(state.last.draining, 'drain'); state.last = null; }
+      state.preparedEnd = null;
+      throw error;
+    }
+  }
   // The cache contains only initialized bytes through the end of moov.
   // It also covers short native header probes such as bytes=0-1.
   const index = media.index;
@@ -275,14 +540,17 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       // A Play press during a browsing scan can reuse the same transfer.
       // If the owner fails or is canceled, continue at the first missing byte.
       if (!media.filling || media.filling === state) break;
+      const waiting = enter(meters(media, state, next), 'wait', state);
       await new Promise(resolve => setTimeout(resolve, 25));
+      leave(waiting, 'wait', state);
       continue;
     }
-    const stop = Math.min(range.end + 1, index.next);
+    const from = next, stop = Math.min(range.end + 1, index.next);
     const bytes = index.bytes.subarray(next, stop);
-    if (stop > range.end) { writer.end(bytes); return; }
+    if (stop > range.end) { finish(bytes, from, stop, false); return; }
     next = stop;
-    if (!writer.write(bytes)) await waitForDrain(res);
+    if (!writer.write(bytes)) await drain(from);
+    sent(from, stop, false);
   }
   if (state.closed) return;
   const tail = media.tail;
@@ -304,28 +572,33 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         state.resumeEtag = state.resumeEtag || media.etag || ahead.etag;
         state.resumeModified = state.resumeModified || media.modified || ahead.modified;
       }
-      const stop = Math.min(range.end + 1, ahead.next);
+      const from = next, stop = Math.min(range.end + 1, ahead.next);
       const bytes = ahead.bytes.subarray(next - ahead.start, stop - ahead.start);
       if (prepared) preparedPending = true;
       if (stop > range.end) {
-        writer.end(bytes);
-        settleHit();
         // A response that ends exactly on the final prepared byte is the
-        // end too: the next native range starts outside the prepared range.
-        if (prepared && preparedFinal(media, ahead, stop)) evidence(media, 'preparedEnd');
+        // end too, once it finishes: the next native range starts outside
+        // the prepared range. A response closed first reports no end.
+        finish(bytes, from, stop, false, prepared && preparedFinal(media, ahead, stop) ? stop : 0);
+        settleHit();
         return;
       }
       next = stop;
       const flushed = writer.write(bytes);
       settleHit();
-      if (!flushed) await waitForDrain(res);
+      if (!flushed) await drain(from);
+      sent(from, stop, false);
       deadline = Date.now() + 1200;
     }
     // Open native demand leaving the prepared range before its end falls
     // back to the origin: a stall, even if the range never delivered a byte.
     if (prepared && !state.closed) {
       if (next < ahead.start + ahead.bytes.length) evidence(media, 'preparedStall');
-      else if (preparedFinal(media, ahead, next)) evidence(media, 'preparedEnd');
+      else if (preparedFinal(media, ahead, next)) {
+        preparedEnded(media, next);
+        // This response continues at the first byte after the range.
+        if (!media.refill && next <= range.end) startRefill(media, state, true);
+      }
     }
     if (!state.closed && !ahead.done && ahead !== tail) cancelAhead(media);
   }
@@ -334,22 +607,38 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     // The first demand for missing index bytes, just before their transfer
     // is reused or requested and before any of them can be appended.
     if (index && next < index.bytes.length && index.next < index.bytes.length) evidence(media, 'indexDemand');
+    // Waiting runs from here through the first chunk; responding only until
+    // the headers of a new origin response are accepted.
+    let waiting = null, responding = null;
     try {
       // Resume interrupted transfers through the authorized origin.
       let part;
-      if (retrying && !writer.accepted) {
-        // The first corrupt copy was never forwarded. Revalidate the same
-        // requested range through a fresh origin redirect, not prepared bytes.
-        part = await upstream(origin, next, range.end, state, media.total, etag, state.resumeModified || media.modified);
-      } else if (media.initial && next === media.initial.offset && !media.response.destroyed) {
+      if (media.initial && next === media.initial.offset && !media.response.destroyed && !(retrying && !writer.accepted)) {
         clearTimeout(media.initial.timer);
         state.request = media.initial.request;
         media.initial = null;
         part = media;
       } else {
-        discardInitial(media);
-        if (attempts) media.freshUntil = 0;
-        part = await startupRange(origin, next, range.end, state, media, etag);
+        const list = meters(media, state, next), refill = state.refill;
+        const attempt = list === NONE ? null : () => { list.forEach(m => { m.requests++; }); };
+        waiting = enter(list, 'wait', state);
+        responding = enter(list, 'response', state);
+        if (refill && !refill.reported && refill.startMs === null) {
+          refill.startMs = Date.now() - refill.demandAt;
+          evidence(media, 'refillStart');
+        }
+        if (retrying && !writer.accepted) {
+          // The first corrupt copy was never forwarded. Revalidate the same
+          // requested range through a fresh origin redirect, not prepared bytes.
+          if (attempt) attempt();
+          part = await upstream(origin, next, range.end, state, media.total, etag, state.resumeModified || media.modified);
+        } else {
+          discardInitial(media);
+          if (attempts) media.freshUntil = 0;
+          part = await startupRange(origin, next, range.end, state, media, etag, attempt);
+        }
+        responding = leave(responding, 'response', state);
+        if (refill && !refill.reported && refill.responseMs === null) refill.responseMs = Date.now() - refill.demandAt;
       }
       etag = etag || part.etag;
       if (writer !== res && !writer.accepted && !retrying) {
@@ -357,7 +646,9 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         state.resumeModified = state.resumeModified || media.modified || part.modified;
       }
       let reportResume = attempts > 0;
+      if (!waiting) waiting = enter(meters(media, state, next), 'wait', state);
       for await (const chunk of part.response) {
+        waiting = leave(waiting, 'wait', state);
         if (state.closed) return;
         const remaining = part.last - next + 1;
         if (chunk.length > remaining) throw new Error('Upstream exceeded its byte range');
@@ -376,12 +667,15 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
           // as it decodes the index. Do not race it with another connection.
           if (index.next === index.bytes.length && range.end + 1 === index.next && media.resumeEarly) media.resumeEarly();
         }
+        const from = next;
         next += bytes.length;
         if (reportResume && onResume) { onResume(); reportResume = false; }
         const flushed = writer.write(bytes);
         settleHit();
-        if (!flushed) await waitForDrain(res);
+        if (!flushed) await drain(from);
+        sent(from, next, true);
         if (next > range.end) break;
+        waiting = enter(meters(media, state, next), 'wait', state);
       }
       if (retrying && !writer.accepted && next <= range.end) throw new Error('Incomplete resume validation');
       if (next === part.last + 1) { attempts = 0; continue; }
@@ -389,15 +683,22 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       if (state.closed) return;
       if (error === CORRUPT_RESUME || error.permanent || retrying && !writer.accepted) throw error;
     } finally {
+      leave(responding, 'response', state);
+      leave(waiting, 'wait', state);
       if (state.request) state.request.destroy();
     }
     if (next > range.end) break;
     const now = Date.now();
     if (next > before && now - lastReset > 20000) { attempts = 0; lastReset = now; }
     if (++attempts > 3) throw new Error('Upstream media transfer interrupted');
-    if (attempts > 1) await new Promise(resolve => setTimeout(resolve, 500 * attempts));
+    if (attempts > 1) {
+      // A retry pause is time spent waiting for origin data too.
+      const pausing = enter(meters(media, state, next), 'wait', state);
+      await new Promise(resolve => setTimeout(resolve, 500 * attempts));
+      leave(pausing, 'wait', state);
+    }
   }
-  if (!state.closed) writer.end();
+  if (!state.closed) finish(undefined, held, next, true);
 }
 
 async function sendRange(res, origin, range, media, state, onResume) {
@@ -450,6 +751,7 @@ async function sendRange(res, origin, range, media, state, onResume) {
 function closeInvalidDemand(res, state) {
   if (state.closed) return;
   state.closed = true;
+  state.failed = true;
   if (state.request) state.request.destroy();
   // Deliver the subscription notification before a premature HTTP close
   // can be interpreted as an ordinary native playback/network failure.
@@ -510,7 +812,14 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   media.resumeAt = type === 'video/mp4' && Number.isFinite(probe.warmSeconds) && probe.warmSeconds > 30 ? probe.warmSeconds : 0;
   media.onInvalidResume = probe.onInvalidResume;
   media.onStartup = probe.onStartup;
+  media.onDelivery = probe.onDelivery;
   media.reported = {};
+  // Tests shorten the refill window; the service never sets it.
+  media.refillWindow = probe.refillWindowMs > 0 ? probe.refillWindowMs : REFILL_WINDOW;
+  if (type === 'video/mp4' && media.index) {
+    media.indexDelivery = meter({reads:0, browserReads:0, open:0, fullHit:0, firstAt:null, lastEnd:null,
+      cacheBytes:0, upstreamBytes:0, gapMs:0, maxGapMs:0, spans:[], over:false});
+  }
   const route = '/' + randomBytes(24).toString('hex');
   const clients = new Map();
   let canPrepare = Number.isFinite(probe.warmSeconds) && probe.warmSeconds >= 0;
@@ -555,17 +864,37 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     if (req.method === 'HEAD') { res.end(); return; }
     const state = {closed: false, userAgent, native:req.headers.origin === undefined};
     clients.set(res, state);
+    beginDelivery(media, state, range);
+    // A response cut off by the TV can still emit finish, with its socket
+    // errored (Node 18 and later): those final bytes were not delivered.
+    // Older sockets have no errored: finish then counts only while the
+    // socket stays writable or was ended normally (Connection: close). A
+    // destroyed one, or one without writableEnded (before Node 12.9), does
+    // not count, so a close there is undercounted, never overcounted.
+    let settled = false;
+    const socket = req.socket;
+    function settle(finished) {
+      if (settled) return;
+      settled = true;
+      settleDelivery(media, state, finished);
+    }
+    res.on('finish', () => settle(socket.errored === undefined ?
+      socket.writable === true || socket.writableEnded === true : !socket.errored));
     res.on('close', () => {
       state.closed = true;
       if (state.request) state.request.destroy();
       clients.delete(res);
+      settle(false);
     });
     const index = media.index;
     if (index && !media.filling && range.start <= index.next && index.next < index.bytes.length &&
         range.end + 1 >= index.bytes.length) media.filling = state;
     sendRange(res, origin, range, media, state, onResume).then(() => {
       if (index && range.end + 1 === index.bytes.length) prime();
-    }).catch(() => res.destroy()).finally(() => {
+    }).catch(() => {
+      state.failed = true;
+      res.destroy();
+    }).finally(() => {
       if (media.filling === state) media.filling = null;
     });
   });

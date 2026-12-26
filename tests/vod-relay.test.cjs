@@ -122,6 +122,12 @@ async function read(relay,range) {
  assert.equal(r.status,range?206:200);
  return Buffer.from(await r.arrayBuffer());
 }
+// Delivery marks follow the relay's response finishing, which can come
+// just after the client has read the last byte.
+async function marks(list,expected) {
+ for(let n=0;n<100&&list.length<expected.length;n++) await new Promise(r=>setTimeout(r,5));
+ assert.deepEqual(list,expected);
+}
 
 test('MP4 first response feeds native playback and local track reads, then validates a replay',async t=>{
  const data=movieFile(),f=await fixture(t,data);
@@ -290,7 +296,7 @@ test('a short native range keeps the rest of an already received index chunk ins
  // provider sent 20000 already received bytes twice (400000 in total).
  assert.deepEqual(o.reads,[[0,data.length-1],[95536,data.length-1]]);
  assert.equal(o.upstreamBytes,data.length);
- assert.deepEqual(relay.milestones,['indexDemand','indexFillStart','indexFilled']);
+ await marks(relay.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled','indexServed']);
 });
 
 test('a short range whose chunk completes the index stays bounded at the index end and keeps the prepare trigger',async t=>{
@@ -305,7 +311,7 @@ test('a short range whose chunk completes the index stays bounded at the index e
  await new Promise(r=>setTimeout(r,20));
  await exact(relay,indexEnd+'-'+(data.length-1),data.subarray(indexEnd));
  assert.equal(o.reads.length,2);
- assert.deepEqual(relay.milestones,['indexDemand','indexFillStart','indexFilled']);
+ await marks(relay.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled','indexServed']);
 });
 
 function largeMovie(indexSize,mediaSize) {
@@ -329,15 +335,20 @@ test('reports when native demand runs past the end of the prepared range, once',
  assert.deepEqual(await read(relay,'100000-'+end),data.subarray(100000,end+1));
  assert.deepEqual(f.reads,[[0,data.length-1],[indexEnd,indexEnd+prepared-1],[indexEnd+prepared,end]]);
  assert.equal(hits.length,1);
- assert.deepEqual(milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
+ // The same response continues past the prepared end into the origin.
+ // Native reads never covered bytes 0-23, so the index is not served.
+ const after=['indexServeStart','indexDemand','indexFillStart','indexFilled','preparedEnd','refillDemand','refillStart','refillFirstByte'];
+ await marks(milestones,after);
  assert.deepEqual(await read(relay,indexEnd+'-'+(indexEnd+10)),data.subarray(indexEnd,indexEnd+11));
- assert.deepEqual(milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
+ assert.deepEqual(milestones,after);
 });
 
 async function preparedRelay(t,data,options={}) {
  const indexEnd=120024,milestones=[],hits=[];
  const f=await fixture(t,data,{warmSeconds:0,onHit:()=>hits.push(1),onStartup:name=>milestones.push(name),...options});
  const relay=await f.open();
+ // Like a browsing scan, this native read skips bytes 0-23: its delivery
+ // starts but never covers the whole index.
  assert.deepEqual(await read(relay,'24-'+(indexEnd-1)),data.subarray(24,indexEnd));
  for(let n=0;n<200&&f.reads.length<2;n++) await new Promise(r=>setTimeout(r,5));
  await new Promise(r=>setTimeout(r,100));
@@ -356,18 +367,21 @@ test('a native response ending exactly on the last prepared byte reports the pre
  // neither the first hit nor the end.
  assert.deepEqual(await browserRead(p.relay,(last-999)+'-'+last),data.subarray(last-999,last+1));
  assert.deepEqual(p.hits,[]);
- assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled']);
+ assert.deepEqual(p.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled']);
  // A shorter native read is a hit without an end.
  assert.deepEqual(await read(p.relay,p.indexEnd+'-'+(p.indexEnd+99999)),data.subarray(p.indexEnd,p.indexEnd+100000));
  assert.equal(p.hits.length,1);
- assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled']);
+ assert.deepEqual(p.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled']);
  assert.deepEqual(await read(p.relay,(p.indexEnd+100000)+'-'+last),data.subarray(p.indexEnd+100000,last+1));
  assert.equal(p.hits.length,1);
- assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
- // The next native range starts after the prepared range and only uses the origin.
+ // The end is reported once that response finished.
+ await marks(p.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled','preparedEnd']);
+ // The next native range starts after the prepared range and only uses the
+ // origin: the refill demand.
  assert.deepEqual(await read(p.relay,(last+1)+'-'+(last+1000)),data.subarray(last+1,last+1001));
  assert.deepEqual(p.f.reads.slice(2),[[last+1,last+1000]]);
- assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled','preparedEnd']);
+ assert.deepEqual(p.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled','preparedEnd',
+   'refillDemand','refillStart','refillFirstByte']);
 });
 
 test('native demand on a prepared range that disconnects before any bytes reports a stall without a hit',async t=>{
@@ -377,7 +391,7 @@ test('native demand on a prepared range that disconnects before any bytes report
  assert.deepEqual(await read(p.relay,p.indexEnd+'-'+(p.indexEnd+999)),data.subarray(p.indexEnd,p.indexEnd+1000));
  assert.deepEqual(p.f.reads.slice(1),[[p.indexEnd,p.indexEnd+prepared-1],[p.indexEnd,p.indexEnd+999]]);
  assert.deepEqual(p.hits,[]);
- assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled','preparedStall']);
+ assert.deepEqual(p.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled','preparedStall']);
 });
 
 test('a browser read before native playback cannot take the first prepared hit',async t=>{
@@ -396,20 +410,20 @@ test('a prepared range that ends the file reports no prepared end',async t=>{
  assert.deepEqual(p.f.reads[1],[p.indexEnd,data.length-1]);
  assert.deepEqual(await read(p.relay,p.indexEnd+'-'),data.subarray(p.indexEnd));
  assert.equal(p.hits.length,1);
- assert.deepEqual(p.milestones,['indexDemand','indexFillStart','indexFilled']);
+ assert.deepEqual(p.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled']);
 });
 
-test('a full index hit reports no index demand or fill',async t=>{
+test('a full index hit reports only its delivery, with no index demand or fill',async t=>{
  // Large enough to replace an index cached by an earlier test.
  const indexSize=1100000,end=indexSize+23,data=movieFile(indexSize),milestones=[];
  const f=await fixture(t,data,{onStartup:name=>milestones.push(name)});
  const cold=await f.open();
  assert.deepEqual(await read(cold,'0-'+end),data.subarray(0,end+1));
- assert.deepEqual(milestones,['indexDemand','indexFillStart','indexFilled']);
+ await marks(milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled','indexServed']);
  cold.close();
  milestones.length=0;
  const hit=await f.open();
  assert.equal(hit.cacheHit,true);
  assert.deepEqual(await read(hit,'0-'+end),data.subarray(0,end+1));
- assert.deepEqual(milestones,[]);
+ await marks(milestones,['indexServeStart','indexServed']);
 });

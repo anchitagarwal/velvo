@@ -1316,6 +1316,7 @@
     function startVideo(relayUrl) {
       if (P.loadRequest !== request) return;
       P.usingRelay = !!relayUrl;
+      if (P.stopStats && P.stopStats.sourceAttached) P.stopStats.sourceAttached(!!relayUrl);
       if (relayUrl) A.log('VOD relay active');
       P.v.src = relayUrl || url;
       P.startingMedia = false;
