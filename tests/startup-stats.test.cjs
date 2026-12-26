@@ -370,6 +370,71 @@ test('relay marks are allowlisted, kept once, may precede Play for a claimed war
   assert.equal(s.records[0].relayPreparedEnd, null);
 });
 
+test('relay attempts, delivery summaries and the attached source are bounded, allowlisted and stop after 90 seconds', () => {
+  const s = setup();
+  s.fire('loadstart', 1000);
+  s.track(1000);
+  const live = s.raw.at(-1);
+  // A first subscription that timed out after 6 s, then a retry.
+  live.attempt('attempt', 1100);
+  live.attempt('timeout', 7100);
+  live.attempt('attempt', 7100);
+  live.attempt('private', 7200);
+  live.attempt('attempt', NaN);
+  live.mark('attempt', 7300);
+  live.mark('request', 7100);
+  live.mark('ready', 8700);
+  live.mark('indexServeStart', 9000);
+  live.mark('refillDemand', 30000);
+  live.delivery('index', {reads:8, browserReads:1, fullHit:0, durationMs:420, bytes:1048600, cacheBytes:65536,
+    upstreamBytes:983064, requests:7, waitMs:30, maxWaitMs:9, drainMs:0, gapMs:280, maxGapMs:41,
+    title:'Fixture', url:'http://example.invalid/', waitingSince:5});
+  live.delivery('index', {reads:1});
+  // firstByte is no longer a field: an omitted firstByteMs means no byte.
+  live.delivery('refill', {crossed:1, bytes:-1, gapMs:1.5, firstByte:1, windowMs:'20000', complete:2 ** 53, startMs:3,
+    failed:0, windowElapsed:1, responseWaitMs:12});
+  live.delivery('__proto__', {reads:1});
+  live.delivery('constructor', {reads:1});
+  const r = s.records[0];
+  assert.equal(r.relayAttempts, 2);
+  assert.equal(r.relayTimeouts, 1);
+  assert.equal(r.relayFirstRequest, 100);
+  assert.equal(r.relayRetryRequest, 6100);
+  assert.equal(r.relayFirstFailure, 6100);
+  // Request and ready stay with the successful subscription.
+  assert.equal(r.relayRequest, 6100);
+  assert.equal(r.relayReady, 7700);
+  assert.equal(r.relayIndexServeStart, 8000);
+  assert.equal(r.relayRefillDemand, 29000);
+  assert.deepEqual(r.relayIndexDelivery, {reads:8, browserReads:1, fullHit:0, durationMs:420, bytes:1048600, cacheBytes:65536,
+    upstreamBytes:983064, requests:7, waitMs:30, maxWaitMs:9, drainMs:0, gapMs:280, maxGapMs:41});
+  assert.deepEqual(r.relayRefill, {crossed:1, startMs:3, responseWaitMs:12, failed:0, windowElapsed:1});
+  assert.equal(r.relayClaimed, 0);
+  assert.equal(r.activationToSourceAttach, null);
+  ['attempt', 'delivery', 'mark'].forEach(name => assert.equal(Object.keys(live).includes(name), false));
+  s.advance(91000);
+  live.attempt('attempt', 1000 + 89000);
+  live.attempt('claim', 1000 + 1000);
+  assert.equal(s.records[0].relayAttempts, 2);
+  assert.equal(s.records[0].relayClaimed, 0);
+});
+
+test('the attached source is recorded once, relay or direct, and not after detach', () => {
+  const s = setup();
+  const stop = s.track(100);
+  s.fire('loadstart', 400);
+  stop.sourceAttached(false);
+  s.fire('loadstart', 700);
+  stop.sourceAttached(true);
+  assert.equal(s.records[0].activationToSourceAttach, 400);
+  assert.equal(s.records[0].sourceRelay, 0);
+  const next = s.track(800);
+  next();
+  next.sourceAttached(true);
+  assert.equal(s.records[1].activationToSourceAttach, null);
+  assert.equal(s.records[1].sourceRelay, null);
+});
+
 function moving(s, from, to, position) {
   for (let t = from; t <= to; t += 250, position += 0.25) s.fire('timeupdate', t, position);
   return position - 0.25;

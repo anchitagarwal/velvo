@@ -176,8 +176,8 @@
     return latest;
   }
 
-  function order(type, items) {
-    return type === 'movie' && A.movieRatings ? A.movieRatings.orderHome(items) : orderSeries(items);
+  function order(type, items, snapshot) {
+    return type === 'movie' && A.movieRatings ? A.movieRatings.orderHome(items, snapshot) : orderSeries(items);
   }
 
   function pickYears(items) {
@@ -189,12 +189,13 @@
     return Object.keys(groups).sort(function (a, b) { return +b - +a; }).map(function (y) { return groups[y]; });
   }
 
-  function distinctPicks(type, groups) {
+  function distinctPicks(type, groups, snapshot) {
     var picks = [];
     // Earlier release years cannot overtake a newer year's titles. Rank
     // only as many complete year groups as needed to fill the row.
     groups.some(function (items) {
-      return order(type, items).some(function (item) {
+      rankCount.entries += items.length;
+      return order(type, items, snapshot).some(function (item) {
         if (!picks.some(function (current) { return sameTitle(current, item); })) picks.push(item);
         return picks.length >= 30;
       });
@@ -202,19 +203,35 @@
     return picks;
   }
 
-  function revision(type) {
-    return type === 'movie' && A.movieRatings && A.movieRatings.rankingRevision ? A.movieRatings.rankingRevision() : '';
+  function revision(type, at) {
+    return type === 'movie' && A.movieRatings && A.movieRatings.rankingRevision ? A.movieRatings.rankingRevision(at) : '';
   }
 
+  function now() {
+    return window.performance && typeof window.performance.now === 'function' ? window.performance.now() : Date.now();
+  }
+
+  // Entries ranked by the latest rankCatalog, for its timing only.
+  var rankCount = {entries:0};
+
+  // Every row of one catalog is ranked from a single score snapshot, so a
+  // listing in several genres has its score read once.
   function rankCatalog(type, state, base) {
-    var sources = state.rankingSources;
-    var ranked = {items:base.items, latest:base.latest, trending:base.trending,
-      picks:distinctPicks(type, sources.picks), genres:definitions.map(function (definition) {
+    var sources = state.rankingSources, started = now();
+    var snapshot = type === 'movie' && A.movieRatings && A.movieRatings.rankingSnapshot ? A.movieRatings.rankingSnapshot() : null;
+    rankCount.entries = 0;
+    var catalog = {items:base.items, latest:base.latest, trending:base.trending,
+      picks:distinctPicks(type, sources.picks, snapshot), genres:definitions.map(function (definition) {
         var name = definition[0], items = sources.genres[name];
-        return items.length ? {name:name, items:order(type, items)} : null;
+        rankCount.entries += items.length;
+        return items.length ? {name:name, items:order(type, items, snapshot)} : null;
       }).filter(Boolean)};
-    state.rankingRevision = revision(type);
-    return ranked;
+    // The revision of the scores as the snapshot read them, not as they are
+    // once ranking ends.
+    state.rankingRevision = revision(type, snapshot ? snapshot.now : undefined);
+    state.rankMs = now() - started;
+    state.rankedEntries = rankCount.entries;
+    return catalog;
   }
 
   function build(type, list, categories, state) {
@@ -566,8 +583,12 @@
 
   // One result per film or show in the ranked genre order. Each keeps its
   // first ranked record as the card, and lists every eligible copy.
-  function genreVersions(catalog, ranked, type) {
+  // timing, when given, receives indexMs (null when the index was reused)
+  // and groupMs, the whole grouping including any index build.
+  function genreVersions(catalog, ranked, type, timing) {
+    var started = now(), built = versionCache[type === 'series' ? 'series' : 'movie'];
     var byId = versionIndex(catalog, type), seen = Object.create(null), results = [];
+    if (timing) timing.indexMs = built === versionCache[type === 'series' ? 'series' : 'movie'] ? null : now() - started;
     (ranked || []).forEach(function (item) {
       var group = item && item.id != null ? byId[String(item.id)] : null;
       if (!group) { results.push({item:item, copies:[item]}); return; }
@@ -575,6 +596,7 @@
       seen[group.key] = true;
       results.push({item:item, copies:group.copies.slice()});
     });
+    if (timing) timing.groupMs = now() - started;
     return results;
   }
 
@@ -689,24 +711,192 @@
 
   function clear() { states = {}; account = A.creds; versionCache = Object.create(null); }
 
+  // ---- Timings of the Movies and Series pages
+  // window.__velvoDiscovery keeps the last eight records, each made only of
+  // bounded numbers: milliseconds from activation, durations, counts and 0/1
+  // flags. null means not observed within LIMIT. Nothing names a title, a
+  // category or an account. Activation is the sidebar OK or click (sidebar
+  // 1), otherwise the page's own render (a genre page or a return).
+  // Paint opportunity is the first task after the next animation frame once
+  // the rows are in the page: the browser had a chance to render them, but
+  // nothing here proves a frame was shown. Input is the first remote key or
+  // click once the rows are in the page. activationToFirstInput includes
+  // the time the viewer took to press it. firstInputDelay is the wait from
+  // the event's own timestamp until the page began handling it, which is
+  // the actual delay caused by busy work; firstInputHandlerMs is how long
+  // the page's handlers took, until the bubbling window listener or, for a
+  // handler that stops propagation (the carousel dots), the first task after
+  // the event. Earlier inputs are only counted, with their longest delay.
+  // Only numbers are kept between events, never an event or an element.
+  var TRACE_LIMIT = 60000, TRACE_KEEP = 8, traceInput = null, activeTrace = null, sidebarActivation = null;
+
+  function rounded(value) {
+    return typeof value === 'number' && isFinite(value) && value >= 0 && value <= TRACE_LIMIT ? Math.round(value) : null;
+  }
+
+  // The delay of an input from its event timestamp, when that timestamp is
+  // on the same clock as now(); otherwise unknown.
+  function inputDelay(event, handled) {
+    var stamp = event ? event.timeStamp : null;
+    return typeof stamp === 'number' && stamp > 0 && stamp <= handled + 1 && handled - stamp < 10000 ? Math.max(0, handled - stamp) : null;
+  }
+
+  function trace(type, fields) {
+    var started = now(), activation = started, sidebar = sidebarActivation;
+    sidebarActivation = null;
+    if (sidebar && sidebar.type === type && started - sidebar.at < 2000) activation = sidebar.at;
+    else sidebar = null;
+    var record = {movie:type === 'movie' ? 1 : 0, genre:0, sidebar:sidebar ? 1 : 0, activationInputDelay:sidebar ? rounded(sidebar.delay) : null,
+      activationToRender:rounded(started - activation), restored:0, coldLoad:0, joinedLoad:0, cachedLoad:0,
+      activationToCatalog:null, categoriesMs:null, listFetchMs:null, listMapMs:null, listings:null, buildMs:null,
+      rankMs:null, rankedEntries:null, rerankMs:null, genreEntries:null, versionIndexMs:null, groupMs:null, cards:null,
+      activationToRows:null, rowsRenderMs:null, activationToPaintOpportunity:null,
+      inputsBeforeRows:0, maxInputDelayBeforeRows:null, activationToFirstInput:null, firstInputDelay:null,
+      firstInputHandlerMs:null, firstInputToPaintOpportunity:null, timedOut:0};
+    if (fields && fields.genre === 1) record.genre = 1;
+    if (fields && fields.restored === 1) record.restored = 1;
+    var list = window.__velvoDiscovery = Array.isArray(window.__velvoDiscovery) ? window.__velvoDiscovery : [];
+    list.push(record);
+    if (list.length > TRACE_KEEP) list.splice(0, list.length - TRACE_KEEP);
+    var rowsAt = null, closed = false, pendingInput = null, inputSeen = false, renderFrom = started;
+    function elapsed() { return now() - activation; }
+    function open() {
+      if (closed) return false;
+      if (elapsed() <= TRACE_LIMIT) return true;
+      record.timedOut = 1;
+      api.close();
+      return false;
+    }
+    function later(fn) {
+      if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(function () { setTimeout(fn, 0); });
+      else setTimeout(fn, 0);
+    }
+    var api = {
+      // Load timings from A.discovery.load, copied by allowlist. Genre
+      // results call this when the catalog arrives, then grouped() after
+      // grouping it.
+      catalog:function (timing) {
+        if (!open()) return;
+        if (record.activationToCatalog === null) record.activationToCatalog = rounded(elapsed());
+        ['coldLoad', 'joinedLoad', 'cachedLoad'].forEach(function (name) { if (timing && timing[name] === 1) record[name] = 1; });
+        ['categoriesMs', 'listFetchMs', 'listMapMs', 'buildMs', 'rankMs', 'rerankMs', 'versionIndexMs', 'groupMs'].forEach(function (name) {
+          if (timing && timing[name] != null) record[name] = rounded(timing[name]);
+        });
+        ['listings', 'rankedEntries', 'genreEntries', 'cards'].forEach(function (name) {
+          var value = timing && timing[name];
+          if (typeof value === 'number' && isFinite(value) && value >= 0) record[name] = Math.min(Math.round(value), 9999999);
+        });
+        renderFrom = now();
+      },
+      // Genre grouping timings. The rows render after this, so rowsRenderMs
+      // leaves grouping out.
+      grouped:function (timing) {
+        api.catalog(timing);
+      },
+      // The rows are in the page. rowsRenderMs runs from the catalog (or the
+      // grouping), or from the render for a page shown from saved results.
+      // Their paint opportunity counts while this page stays active, even
+      // after a quick first input.
+      rows:function () {
+        if (!open() || rowsAt !== null) return;
+        rowsAt = now();
+        record.activationToRows = rounded(rowsAt - activation);
+        record.rowsRenderMs = rounded(rowsAt - renderFrom);
+        later(function () { if (open()) record.activationToPaintOpportunity = rounded(elapsed()); });
+      },
+      // True when this input is the first one after the rows. delay is
+      // the input's wait from its own timestamp, or null when unknown.
+      inputStart:function (handled, delay) {
+        if (!open() || inputSeen) return false;
+        if (rowsAt === null) {
+          record.inputsBeforeRows = Math.min(record.inputsBeforeRows + 1, 999);
+          if (delay !== null && (record.maxInputDelayBeforeRows === null || delay > record.maxInputDelayBeforeRows)) record.maxInputDelayBeforeRows = rounded(delay);
+          return false;
+        }
+        pendingInput = handled;
+        inputSeen = true;
+        record.activationToFirstInput = rounded(handled - activation);
+        record.firstInputDelay = rounded(delay);
+        return true;
+      },
+      // Called once after the page's handlers for that input, even when
+      // they left the page and closed this record. Later inputs are ignored.
+      inputEnd:function () {
+        if (pendingInput === null) return;
+        var begun = pendingInput;
+        record.firstInputHandlerMs = rounded(now() - begun);
+        pendingInput = null;
+        // Measured even when this input left the page.
+        later(function () {
+          if (now() - activation <= TRACE_LIMIT) record.firstInputToPaintOpportunity = rounded(now() - begun);
+        });
+      },
+      // The page was left or replaced: stops further observations, except
+      // the handling and paint opportunity of an input already begun.
+      close:function () {
+        closed = true;
+        if (activeTrace === api) activeTrace = null;
+      }
+    };
+    if (activeTrace) activeTrace.close();
+    activeTrace = api;
+    return api;
+  }
+
+  // One listener pair for remote keys and pointer clicks: capture on window
+  // runs before the page's own handlers and bubbling on window after them.
+  // A handler that stops propagation never reaches the bubbling listener, so
+  // the first task after the event, or the next input, ends it instead. That
+  // task ends only its own trace's input, never a later page's.
+  var inputTrace = null;
+  function inputEnd() {
+    var handled = inputTrace;
+    inputTrace = null;
+    if (handled) handled.inputEnd();
+  }
+  if (window.addEventListener) ['keydown', 'click'].forEach(function (name) {
+    window.addEventListener(name, function (event) {
+      inputEnd();
+      var handled = now(), delay = inputDelay(event, handled);
+      traceInput = {handled:handled, delay:delay};
+      if (activeTrace && activeTrace.inputStart(handled, delay)) {
+        var own = inputTrace = activeTrace;
+        setTimeout(function () { if (inputTrace === own) inputEnd(); }, 0);
+      }
+    }, true);
+    window.addEventListener(name, inputEnd, false);
+  });
+
   A.discovery = {
     clear:clear,
+    // The sidebar calls this just before opening Movies or Series.
+    activate:function (type) {
+      var at = now(), input = traceInput && at - traceInput.handled < 1000 ? traceInput : null;
+      sidebarActivation = {type:type, at:at, delay:input ? input.delay : null};
+    },
+    trace:trace,
     groupVersions:groupVersions,
     genreVersions:genreVersions,
     versionOptions:versionOptions,
+    // The third callback argument, timing, describes how this catalog was
+    // obtained, for diagnostics only: a cold load, joining a load already in
+    // progress or the cached catalog, with durations in milliseconds and
+    // counts. A cached catalog ranked again for new scores reports rerankMs.
     load:function (type, cb) {
       if (type !== 'movie' && type !== 'series') { cb('Invalid catalog type'); return; }
       if (account !== A.creds) clear();
       var state = states[type];
       if (state) {
         if (state.catalog) {
-          if (state.rankingSources && state.rankingRevision !== revision(type)) state.catalog = rankCatalog(type, state, state.catalog);
-          cb(null, state.catalog);
+          var reranked = state.rankingSources && state.rankingRevision !== revision(type);
+          if (reranked) state.catalog = rankCatalog(type, state, state.catalog);
+          cb(null, state.catalog, {cachedLoad:1, rerankMs:reranked ? state.rankMs : null, rankedEntries:reranked ? state.rankedEntries : null});
         }
         else state.waiters.push(cb);
         return;
       }
       state = states[type] = {waiters:[cb], catalog:null};
+      var timing = {coldLoad:1, categoriesMs:null, listFetchMs:null, listMapMs:null, listings:null, buildMs:null, rankMs:null, rankedEntries:null};
       function current() { return account === A.creds && states[type] === state; }
       function done(err, catalog) {
         var waiters = state.waiters;
@@ -714,14 +904,27 @@
         if (!current()) { err = 'Hesap değişti'; catalog = null; }
         else if (err) delete states[type];
         else state.catalog = catalog;
-        waiters.forEach(function (fn) { fn(err, catalog); });
+        waiters.forEach(function (fn, i) {
+          var copy = {};
+          Object.keys(timing).forEach(function (name) { copy[name] = timing[name]; });
+          if (i) { copy.coldLoad = 0; copy.joinedLoad = 1; }
+          fn(err, catalog, copy);
+        });
       }
+      var started = now();
       A.loadCats(type, function (err, categories) {
         if (!current() || err) { done(err || 'Hesap değişti'); return; }
-        A.loadList(type, null, function (error, list) {
+        timing.categoriesMs = now() - started;
+        A.loadList(type, null, function (error, list, listTiming) {
           if (!current() || error) { done(error || 'Hesap değişti'); return; }
           A.dropCache(type === 'movie' ? 'get_vod_streams' : 'get_series', true);
-          done(null, build(type, list || [], categories || A.cats[type] || [], state));
+          if (listTiming) { timing.listFetchMs = listTiming.fetchMs; timing.listMapMs = listTiming.mapMs; }
+          var building = now(), catalog = build(type, list || [], categories || A.cats[type] || [], state);
+          timing.listings = (list || []).length;
+          timing.rankMs = state.rankMs;
+          timing.rankedEntries = state.rankedEntries;
+          timing.buildMs = now() - building - state.rankMs;
+          done(null, catalog);
         });
       });
     },

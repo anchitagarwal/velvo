@@ -311,3 +311,68 @@ test('after a timeout only the retried subscription reports its request and read
  assert.deepEqual(marks,[['request',8000],['ready',9200]]);
  leave();
 });
+
+function fullRecord(window){
+ const calls=[],record={};
+ ['mark','attempt','delivery'].forEach(name=>Object.defineProperty(record,name,{value:(...args)=>calls.push([name,...args])}));
+ window.__velvoStartup.push(record);
+ return calls;
+}
+const delivery=(phase,values)=>({returnValue:true,event:'delivery',phase,...values});
+
+test('every subscription attempt and timeout is recorded while request and ready stay with the successful one',()=>{
+ const {A,url,requests,page,window,timers,clock}=setup();
+ page.entry={name:'player'};
+ const calls=fullRecord(window);
+ clock.now=2000;
+ const leave=A.openVodRelay('movie','mp4',()=>{},true,100);
+ // Delivery before ready and from the timed-out subscription never counts.
+ requests[0].onSuccess(delivery('index',{reads:1}));
+ clock.now=8000;
+ const timer=Array.from(timers).at(-1);timers.delete(timer);timer();
+ clock.now=8100;requests[0].onSuccess({url,container:'mp4'});
+ requests[0].onSuccess(delivery('index',{reads:2}));
+ clock.now=9200;requests[1].onSuccess({url,container:'mp4'});
+ clock.now=9300;requests[1].onSuccess(delivery('index',{reads:8,gapMs:280}));
+ requests[1].onSuccess(delivery('private',{reads:3}));
+ requests[1].onSuccess(delivery('constructor',{reads:3}));
+ clock.now=9400;requests[1].onSuccess(milestone('refillDemand'));
+ assert.deepEqual(calls.map(call=>call[0]==='delivery'?call.slice(0,2):call),[['attempt','attempt',2000],['attempt','timeout',8000],
+   ['attempt','attempt',8000],['mark','request',8000],['mark','ready',9200],['delivery','index'],['mark','refillDemand',9400]]);
+ assert.equal(calls[5][2].reads,8);
+ assert.equal(calls[5][2].gapMs,280);
+ leave();
+ requests[1].onSuccess(delivery('refill',{bytes:1}));
+ requests[1].onSuccess(milestone('refillStart'));
+ assert.equal(calls.length,7);
+});
+
+test('an ordinary relay timeout records the failed attempt before the direct fallback',()=>{
+ const {A,requests,page,window,timers,clock}=setup();
+ page.entry={name:'player'};
+ const calls=fullRecord(window),seen=[];
+ clock.now=3000;
+ const leave=A.openVodRelay('movie','mp4',source=>seen.push(source),true,0);
+ clock.now=9000;
+ const timer=Array.from(timers).at(-1);timers.delete(timer);timer();
+ requests[0].onFailure({returnValue:false,reason:'unavailable'});
+ assert.deepEqual(seen,[null]);
+ assert.deepEqual(calls,[['attempt','attempt',3000],['attempt','timeout',9000]]);
+ leave();
+});
+
+test('a claimed browsing relay replays its attempt with the browsing stamp, then marks the claim and later delivery',()=>{
+ const {A,url,requests,scans,page,window,clock}=setup();
+ clock.now=1000;A.warmVod('movie',100,()=>{});
+ clock.now=1050;requests[0].onSuccess({url,container:'mp4',frontIndexed:true});
+ scans[0].cb({status:'tamam',container:'mp4'});
+ page.entry={name:'player'};
+ const calls=fullRecord(window);
+ clock.now=2000;
+ const leave=A.openVodRelay('movie','mp4',()=>{},true,100);
+ assert.deepEqual(calls,[['attempt','attempt',1000],['mark','request',1000],['mark','ready',1050],['attempt','claim',2000]]);
+ clock.now=2500;requests[0].onSuccess(delivery('refill',{crossed:0,bytes:4096}));
+ assert.deepEqual(calls.at(-1).slice(0,2),['delivery','refill']);
+ assert.equal(calls.at(-1)[2].bytes,4096);
+ leave();
+});

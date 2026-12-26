@@ -405,7 +405,10 @@
       ['live', 'live', 'Canlı TV'], ['mylist', 'heart', 'Listem'], ['settings', 'settings', 'Ayarlar']].forEach(function (r) {
       var e = h('div', 'ri', A.icon[r[1]] + '<span>' + r[2] + '</span>');
       e.setAttribute('data-go', r[0]);
-      A.fc(e, 'rail-' + r[0], function () { R.root(r[0]); });
+      A.fc(e, 'rail-' + r[0], function () {
+        if ((r[0] === 'movies' || r[0] === 'series') && A.discovery && A.discovery.activate) A.discovery.activate(r[0] === 'movies' ? 'movie' : 'series');
+        R.root(r[0]);
+      });
       rail.appendChild(e);
     });
   }
@@ -1211,6 +1214,7 @@
         var featureInfo = state.featureInfo || (state.featureInfo = Object.create(null));
         var requested = Object.create(null), detailTimer, focusTimer;
         var items = [], current = 0, catalogReady = false, loadingTouched = false;
+        var trace = A.discovery.trace ? A.discovery.trace(type, {restored:restore && state.catalogSnapshot ? 1 : 0}) : null;
         el.innerHTML = '<div class="vs discovery-vs" data-toppad="70"><div class="vtrack discovery-track">' +
           '<div class="discovery-feature"></div><div class="rows"></div></div></div>';
         var feature = A.$('.discovery-feature', el), rows = A.$('.rows', el);
@@ -1301,7 +1305,7 @@
 
         showFeature(0);
         if (!restore) focusTimer = setTimeout(function () { if (alive()) A.restoreFocus(entry, false); }, 0);
-        entry.discoveryCleanup = function () { clearTimeout(detailTimer); clearTimeout(focusTimer); };
+        entry.discoveryCleanup = function () { clearTimeout(detailTimer); clearTimeout(focusTimer); if (trace) trace.close(); };
         // Genre tiles read as one wrapped list: Right on the last tile of a
         // row starts the next genre row at its first tile, not at the tile
         // remembered for that row. The final row keeps focus on its last tile.
@@ -1313,8 +1317,9 @@
           return true;
         }
 
-        function showCatalog(err, catalog) {
+        function showCatalog(err, catalog, timing) {
           if (!alive()) return;
+          if (trace) trace.catalog(timing);
           clearTimeout(focusTimer);
           var preferDetails = !restore && !loadingTouched && F.cur && feature.contains(F.cur);
           catalogReady = true;
@@ -1340,6 +1345,7 @@
           }
           if (!F.cur || !F.cur.offsetParent) A.restoreFocus(entry, restore);
           A.lazy();
+          if (trace && !err && catalog) trace.rows();
         }
         if (restore && state.catalogSnapshot) showCatalog(null, state.catalogSnapshot);
         else A.discovery.load(type, showCatalog);
@@ -1562,16 +1568,24 @@
           if (restore) restoreView();
           if (!F.cur || !F.cur.offsetParent) A.restoreFocus(entry, restore);
           A.lazy();
+          if (trace) trace.rows();
         }
+        var trace = A.discovery.trace ? A.discovery.trace(type, {genre:1, restored:restore && state.genreSnapshot ? 1 : 0}) : null;
+        entry.genreTrace = trace;
         if (restore && state.genreSnapshot) showItems(null, state.genreSnapshot);
-        else A.discovery.load(type, function (err, catalog) {
+        else A.discovery.load(type, function (err, catalog, timing) {
+          // The catalog arrived; grouping is timed on its own, before render.
+          if (trace && alive()) trace.catalog(timing);
           var genre = !err && catalog && (catalog.genres || []).filter(function (group) { return group.name === p.genre; })[0];
           // Group the ranked list before pagination so every page holds
           // whole films or shows and each keeps its best-ranked position.
           // Copies come from every eligible listing of this type already loaded.
-          var results = genre && genre.items;
-          if (results) results = A.discovery.genreVersions ? A.discovery.genreVersions(catalog, results, type) :
+          var results = genre && genre.items, grouping = {};
+          if (results) results = A.discovery.genreVersions ? A.discovery.genreVersions(catalog, results, type, grouping) :
             results.map(function (item) { return {item:item, copies:[item]}; });
+          if (trace && alive() && results) {
+            trace.grouped({versionIndexMs:grouping.indexMs, groupMs:grouping.groupMs, genreEntries:genre.items.length, cards:results.length});
+          }
           showItems(err, results);
         });
       },
@@ -1581,6 +1595,7 @@
       leave: function (entry) {
         var vtrack = entry.el && A.$('.vtrack', entry.el);
         if (vtrack && entry.state) entry.state.scrollOff = vtrack._off || 0;
+        if (entry.genreTrace) entry.genreTrace.close();
       }
     };
   }

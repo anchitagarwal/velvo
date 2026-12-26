@@ -355,3 +355,39 @@ test('a single genre row, the trending row and compact Search genres keep their 
   assert.equal(s.key(),'search-genre-movie-Action');
   assert.equal(s.F.cur.onnav,undefined);
 });
+
+test('the sidebar, Movies page and genre results report their timing points to the page trace', () => {
+  const s = setup({deferred:true});
+  const events = [];
+  s.A.discovery.activate = type => events.push(['activate', type]);
+  s.A.discovery.trace = (type, fields) => {
+    const name = fields && fields.genre ? 'genre' : 'landing';
+    events.push([name, type, {...fields}]);
+    return {catalog:timing => events.push([name + ':catalog', timing && {...timing}]), rows:() => events.push([name + ':rows']),
+      grouped:timing => events.push([name + ':grouped', {...timing}]), close:() => events.push([name + ':close'])};
+  };
+  s.A.discovery.genreVersions = (catalog, items, type, timing) => {
+    timing.indexMs = 7; timing.groupMs = 9;
+    return items.map(item => ({item, copies:[item]}));
+  };
+  s.A.refreshRail();
+  s.F.set(s.F.byKey('rail-movies'));
+  s.ok();
+  assert.deepEqual(events.splice(0), [['activate', 'movie'], ['landing', 'movie', {restored:0}]]);
+  const {cb} = s.pending.shift();
+  cb(null, s.catalog.movie, {coldLoad:1, rankMs:3});
+  assert.deepEqual(events.splice(0), [['landing:catalog', {coldLoad:1, rankMs:3}], ['landing:rows']]);
+  s.F.set(s.F.byKey('genre-Action'));
+  s.ok();
+  assert.deepEqual(events.splice(0, 2), [['landing:close'], ['genre', 'movie', {genre:1, restored:0}]]);
+  s.pending.shift().cb(null, s.catalog.movie, {cachedLoad:1});
+  // The catalog is stamped before grouping, which is reported apart from rendering.
+  assert.deepEqual(events.splice(0), [['genre:catalog', {cachedLoad:1}],
+    ['genre:grouped', {versionIndexMs:7, groupMs:9, genreEntries:61, cards:61}], ['genre:rows']]);
+  s.R.back();
+  assert.deepEqual(events.splice(0), [['genre:close'], ['landing', 'movie', {restored:1}], ['landing:catalog', undefined], ['landing:rows']]);
+  // Series from the sidebar.
+  s.F.set(s.F.byKey('rail-series'));
+  s.ok();
+  assert.deepEqual(events.splice(0, 3), [['activate', 'series'], ['landing:close'], ['landing', 'series', {restored:0}]]);
+});

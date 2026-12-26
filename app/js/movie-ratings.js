@@ -95,10 +95,10 @@
     A.store.set(CACHE, cache);
   }
 
-  function savedScore(query) {
+  function savedScore(query, now) {
     var saved = cache[query.key];
     if (saved && !query.id && query.title && saved.title && saved.title !== exactTitle(query.title)) return null;
-    return saved && saved.until > Date.now() ? saved : null;
+    return saved && saved.until > (now || Date.now()) ? saved : null;
   }
 
   function retryTime(result, status) {
@@ -270,9 +270,21 @@
     return item.id == null ? '' : String(item.id) + '|' + item.title + '|' + item.year;
   }
 
-  function catalogItem(item) {
+  function catalogItem(item, now) {
     var saved = catalog[catalogKey(item)];
-    return saved && saved.until > Date.now() ? saved.item : null;
+    return saved && saved.until > (now || Date.now()) ? saved.item : null;
+  }
+
+  // The year, score and date added that order a listing on Home and in
+  // discovery rows, read from the scores available at now.
+  function rankKey(item, now) {
+    var q = lookup(item), saved = apiKey && savedScore(q, now);
+    var resolved = apiKey && !q.id && catalogItem(item, now);
+    if (resolved && (imdbId(resolved.imdbId) || !(saved && saved.scores))) saved = savedScore(lookup(resolved), now);
+    var scores = saved && saved.until > now && saved.scores;
+    var rating = +(scores && scores.imdb);
+    if (!(rating > 0 && rating <= 10)) rating = +(item.playlistRating == null ? item.rating : item.playlistRating);
+    return {item:item, year:+q.year || 0, rating:rating > 0 && rating <= 10 ? rating : 0, added:+item.added || 0};
   }
 
   function canEnrich(item) {
@@ -342,9 +354,11 @@
     enabled: function () { return !!apiKey; },
     // A small fingerprint of scores that can affect ranking. Expired hits,
     // key removal and provider IMDb-ID discoveries also change the snapshot.
-    rankingRevision: function () {
+    // Pass the time a ranking snapshot read its scores at, so a score that
+    // expires while that ranking runs changes the next revision.
+    rankingRevision: function (at) {
       if (!apiKey) return 'disabled';
-      var now = Date.now();
+      var now = typeof at === 'number' ? at : Date.now();
       return String(catalogRevision) + '|' + Object.keys(cache).filter(function (key) {
         var record = cache[key];
         return record && record.until > now && record.scores && +record.scores.imdb > 0;
@@ -355,21 +369,27 @@
     },
     fromDetails: fromDetails,
     // Snapshot the available scores once per row. Network responses update
-    // badges without moving a card while the viewer is navigating.
-    orderHome: function (items) {
-      var now = Date.now();
+    // badges without moving a card while the viewer is navigating. Rows
+    // ranked with one snapshot (from rankingSnapshot) read every score at the
+    // same time, and a listing that appears in several rows has its score
+    // read only once. The order is the same as ranking each row on its own.
+    orderHome: function (items, snapshot) {
+      var now = snapshot ? snapshot.now : Date.now(), keys = snapshot && snapshot.keys;
       return items.map(function (item, index) {
-        var q = lookup(item), saved = apiKey && savedScore(q);
-        var resolved = apiKey && !q.id && catalogItem(item);
-        if (resolved && (imdbId(resolved.imdbId) || !(saved && saved.scores))) saved = savedScore(lookup(resolved));
-        var scores = saved && saved.until > now && saved.scores;
-        var rating = +(scores && scores.imdb);
-        if (!(rating > 0 && rating <= 10)) rating = +(item.playlistRating == null ? item.rating : item.playlistRating);
-        return { item: item, index: index, year: +q.year || 0,
-          rating: rating > 0 && rating <= 10 ? rating : 0, added: +item.added || 0 };
+        var id = keys && item.id != null ? String(item.id) : '', key = id ? keys[id] : null;
+        // Only the same record reuses a key: another record with this ID is
+        // read on its own.
+        if (!key || key.item !== item) {
+          key = rankKey(item, now);
+          if (id) keys[id] = key;
+        }
+        return { item: item, index: index, year: key.year, rating: key.rating, added: key.added };
       }).sort(function (a, b) {
         return b.year - a.year || b.rating - a.rating || b.added - a.added || a.index - b.index;
       }).map(function (row) { return row.item; });
+    },
+    rankingSnapshot: function () {
+      return {now: Date.now(), keys: Object.create(null)};
     },
     saveKey: function (key) {
       if (key && !/^[a-zA-Z0-9_-]{4,100}$/.test(key)) return false;

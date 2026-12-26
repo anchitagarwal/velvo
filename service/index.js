@@ -8,7 +8,17 @@ const service = new Service(pkg.name);
 // Keep the bounded in-memory index available for a short retry on the TV.
 if (service.activityManager) service.activityManager.idleTimeout = 90;
 const types = {mkv: 'video/x-matroska', mp4: 'video/mp4'};
-const MILESTONES = ['indexDemand', 'indexFillStart', 'indexFilled', 'resumeDemand', 'resumeAccepted', 'preparedEnd', 'preparedStall'];
+const MILESTONES = ['indexDemand', 'indexFillStart', 'indexFilled', 'resumeDemand', 'resumeAccepted', 'preparedEnd', 'preparedStall',
+  'indexServeStart', 'indexServed', 'refillDemand', 'refillStart', 'refillFirstByte'];
+// Delivery summaries: per phase, the only fields forwarded, each a safe
+// non-negative integer (a count, bytes, milliseconds or a 0/1 flag).
+// Keep in step with DELIVERY in app/js/startup-stats.js.
+const DELIVERY = {
+  index: ['reads', 'browserReads', 'fullHit', 'durationMs', 'bytes', 'cacheBytes', 'upstreamBytes', 'requests',
+    'waitMs', 'maxWaitMs', 'responseWaitMs', 'drainMs', 'gapMs', 'maxGapMs'],
+  refill: ['crossed', 'gapMs', 'startMs', 'responseMs', 'firstByteMs', 'windowMs', 'bytes', 'requests',
+    'waitMs', 'maxWaitMs', 'responseWaitMs', 'drainMs', 'waiting', 'draining', 'complete', 'failed', 'canceled', 'windowElapsed']
+};
 let current;
 
 function mp4Diagnostics(relay, response) {
@@ -47,6 +57,15 @@ service.register('open', async message => {
   session.probe.onStartup = milestone => {
     if (session !== current || session.probe.closed || !MILESTONES.includes(milestone)) return;
     try { message.respond({returnValue:true, event:'startup', milestone}); } catch (_) { /* subscriber closed */ }
+  };
+  session.probe.onDelivery = (phase, values) => {
+    if (session !== current || session.probe.closed || !Object.prototype.hasOwnProperty.call(DELIVERY, phase) ||
+        !values || typeof values !== 'object') return;
+    const response = {returnValue:true, event:'delivery', phase};
+    DELIVERY[phase].forEach(name => {
+      if (Number.isSafeInteger(values[name]) && values[name] >= 0) response[name] = values[name];
+    });
+    try { message.respond(response); } catch (_) { /* subscriber closed */ }
   };
   session.probe.onHit = () => {
     if (current === session) message.respond({returnValue:true, event:'buffered'});

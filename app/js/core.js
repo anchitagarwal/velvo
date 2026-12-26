@@ -658,13 +658,20 @@ var App = (function () {
     }
   };
 
+  function clock() {
+    return window.performance && typeof window.performance.now === 'function' ? window.performance.now() : Date.now();
+  }
+
+  // The third callback argument times the provider fetch, including its
+  // parse or a cached reply, and the conversion separately in milliseconds.
   A.loadList = function (type, catId, cb) {
     var action = { movie: 'get_vod_streams', series: 'get_series', live: 'get_live_streams' }[type];
-    var params = { action: action };
+    var params = { action: action }, started = clock();
     if (catId != null) params.category_id = catId;
     A.api(params, function (err, list) {
       if (err) { cb(err); return; }
-      cb(null, (list || []).map(A.toItem[type]));
+      var fetched = clock(), items = (list || []).map(A.toItem[type]);
+      cb(null, items, { fetchMs: fetched - started, mapMs: clock() - fetched });
     });
   };
 

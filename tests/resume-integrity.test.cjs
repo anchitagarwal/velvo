@@ -196,24 +196,26 @@ test('closing a native request while the leading sample bytes are still pending 
 
 test('startup milestones mark the native resume demand and its first accepted bytes once, including after a retry',async t=>{
   const healthy=await fixture(t);
-  assert.deepEqual(healthy.milestones,['indexDemand','indexFillStart','indexFilled']);
+  // The native open-ended index read also reports when it was served.
+  const index=['indexServeStart','indexDemand','indexFillStart','indexFilled','indexServed'];
+  assert.deepEqual(healthy.milestones,index);
   await (await healthy.read(healthy.seek+'-'+(healthy.seek+39999))).arrayBuffer();
   await (await healthy.read(healthy.seek+'-'+(healthy.seek+39999))).arrayBuffer();
-  assert.deepEqual(healthy.milestones,['indexDemand','indexFillStart','indexFilled','resumeDemand','resumeAccepted']);
+  assert.deepEqual(healthy.milestones,[...index,'resumeDemand','resumeAccepted']);
   healthy.relay.close();
   const retried=await fixture(t,{corrupt:1});
   await (await retried.read(retried.seek+'-'+(retried.seek+39999))).arrayBuffer();
-  assert.deepEqual(retried.milestones.slice(3),['resumeDemand','resumeAccepted']);
+  assert.deepEqual(retried.milestones.slice(index.length),['resumeDemand','resumeAccepted']);
   retried.relay.close();
   const invalid=await fixture(t,{corrupt:2});
   await assert.rejects(async()=>{await (await invalid.read(invalid.seek+'-'+(invalid.seek+39999))).arrayBuffer();});
-  assert.deepEqual(invalid.milestones.slice(3),['resumeDemand']);
+  assert.deepEqual(invalid.milestones.slice(index.length),['resumeDemand']);
   invalid.relay.close();
   // Browser reads and other offsets are not native resume demand.
   const other=await fixture(t);
   await (await other.read(other.seek+'-'+(other.seek+39999),true)).arrayBuffer();
   await (await other.read((other.seek+20000)+'-'+(other.seek+39999))).arrayBuffer();
-  assert.deepEqual(other.milestones,['indexDemand','indexFillStart','indexFilled']);
+  assert.deepEqual(other.milestones,index);
 });
 
 test('a prepared resume range that breaks mid-transfer reports a prepared stall and continues at the exact byte',async t=>{
