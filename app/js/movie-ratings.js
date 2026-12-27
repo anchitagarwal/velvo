@@ -317,19 +317,21 @@
   // A.clean reads only at the end, so "Film (2019) [1080p]" still names
   // 2019. IDs are read with A.imdbKey, as version grouping reads them, so
   // placeholders such as tt0000000 name no film, and the listing's own
-  // grouping ID (versionImdb) counts. Only recovery for
-  // a copy chosen from a version menu reads this. When found is an object,
-  // found.imdb receives the one valid ID all of these name, or '' when they
-  // name none or several, so recovery can keep a Details ID that fromDetails
-  // does not read (imdbID, mobile links) without parsing Details again.
+  // grouping ID (versionImdb) counts. Recovery for a copy chosen from a
+  // version menu and automatic subtitle matching use this check. When found
+  // is an object, found.imdb reports the combined ID and found.detailsImdb
+  // reports the Details-only ID. Each is '' when missing or conflicting.
   function detailsConflict(item, data, found) {
     var info = data && data.info || {}, movie = data && data.movie_data || {};
     var ids = Object.create(null), years = Object.create(null), conflict = !!(item.yearConflict || item.imdbConflict);
-    [info.imdb_id, info.imdb, info.imdbId, info.imdbID, movie.imdb_id, movie.imdb, movie.imdbId, movie.imdbID,
-      item.imdbId, item.versionImdb].forEach(function (value) {
+    function addId(value) {
       var id = A.imdbKey(value);
       if (id) ids[id] = true;
-    });
+    }
+    [info.imdb_id, info.imdb, info.imdbId, info.imdbID, movie.imdb_id, movie.imdb, movie.imdbId, movie.imdbID].forEach(addId);
+    var detailsIds = Object.keys(ids);
+    if (found && typeof found === 'object') found.detailsImdb = detailsIds.length === 1 ? detailsIds[0] : '';
+    [item.imdbId, item.versionImdb].forEach(addId);
     function add(cleaned, raw) {
       if (cleaned.yearConflict) conflict = true;
       A.itemYears(cleaned, raw).forEach(function (year) { years[year] = true; });

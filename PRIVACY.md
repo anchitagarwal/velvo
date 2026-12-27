@@ -12,11 +12,11 @@ The app keeps the following in its own local storage on the TV:
   - for Xtream, the server address, username and password
   - for M3U, the playlist URL
 - Profiles: name and color
-- Your preferences: interface language, preferred audio and subtitle language, subtitle style and home screen rows
+- Your preferences: interface language, preferred audio and subtitle language, automatic English subtitle downloads, subtitle style and home screen rows
 - Watch progress, My List, and the audio/subtitle choice you made for each series
 - For Xtream accounts, the picture size of up to 200 movies and episodes you played, per profile: their ID numbers in your playlist, file container, width and height, and hashes of the title with its year and of the IMDb ID. Velvo uses them to label versions and does not send them anywhere.
 - An optional OMDb API key and cached movie ratings
-- An optional OpenSubtitles API key and downloaded subtitles
+- An optional OpenSubtitles API key and downloaded subtitles. Velvo stores identity and edition metadata with automatically downloaded subtitles to check that they still match the copy you play.
 
 ## Where the app connects
 
@@ -26,7 +26,7 @@ Velvo has no server of its own. It only connects to:
 2. **Image addresses provided by your playlist**, such as posters and channel logos. These may be hosted by third parties, for example TMDB (`image.tmdb.org`).
 3. **The YouTube app.** If you press the trailer button, the TV's YouTube app opens with that video.
 4. **OMDb**, if you save an OMDb API key in Settings. To find movie ratings, Velvo sends that key and either the movie's IMDb ID or its title and release year to OMDb. If a lookup fails, Velvo can check your playlist provider's movie details and search OMDb again for a match.
-5. **OpenSubtitles**, when you request subtitles. The search can include a title, year, language, episode numbers, a file fingerprint and file size. The app uses your API key to search and download subtitles.
+5. **OpenSubtitles**, if you configure an API key. With English selected as the preferred subtitle language, Velvo can automatically send the title, year, language and episode numbers once a movie or episode is playing and no embedded or saved English track is available. Velvo uses the API key to search for and download a matching subtitle. This automatic setting is on by default and can be turned off for each profile in **Settings → Language and subtitles**. Manual searches can also include a file fingerprint and file size.
 
 These services are run by your provider or by third parties, and their own privacy policies apply.
 
@@ -42,9 +42,9 @@ Velvo uses webOS system services on the TV to select subtitle and audio tracks a
 
 ## Deleting your data
 
-- **Settings → IPTV account → Sign out** removes your playlist details. Signing out or changing accounts also stops Velvo from using the saved picture sizes, but they stay on the TV until new ones replace them, the profile is deleted or Velvo is uninstalled.
+- **Settings → IPTV account → Sign out** removes your playlist details. Signing out or changing accounts also stops Velvo from using the saved picture sizes and automatically downloaded subtitles for that account. They stay on the TV until new ones replace them, the profile is deleted or Velvo is uninstalled.
 - **Settings → Movie Ratings → Remove key** removes the OMDb key and clears cached scores.
-- **Deleting a profile** removes that profile's preferences, progress, list, track choices and saved picture sizes.
+- **Deleting a profile** removes that profile's preferences, progress, list, track choices, saved picture sizes and automatically downloaded subtitles.
 - **Uninstalling Velvo** removes everything it stored.
 
 ## Children
@@ -71,11 +71,11 @@ Uygulama aşağıdakileri TV'deki kendi yerel depolamasında tutar:
   - Xtream için sunucu adresi, kullanıcı adı ve şifre
   - M3U için liste adresi
 - Profiller: ad ve renk
-- Tercihlerin: arayüz dili, tercih edilen ses ve altyazı dili, altyazı görünümü ve ana sayfa satırları
+- Tercihlerin: arayüz dili, tercih edilen ses ve altyazı dili, otomatik İngilizce altyazı indirme, altyazı görünümü ve ana sayfa satırları
 - İzleme ilerlemesi, Listem ve her dizi için yaptığın ses/altyazı seçimi
 - Xtream hesaplarında, her profil için oynattığın en fazla 200 film ve bölümün görüntü boyutu: listendeki kimlik numaraları, dosya türü, genişlik ve yükseklik ile yıl dahil adın ve IMDb kimliğinin karma (hash) değerleri. Velvo bunları sürümleri etiketlemek için kullanır ve hiçbir yere göndermez.
 - İsteğe bağlı OMDb API anahtarı ve önbelleğe alınan film puanları
-- İsteğe bağlı OpenSubtitles API anahtarı ve indirilen altyazılar
+- İsteğe bağlı OpenSubtitles API anahtarı ve indirilen altyazılar. Velvo, otomatik indirilen altyazıların oynattığın kopyayla hâlâ eşleştiğini denetlemek için kimlik ve sürüm bilgilerini bunlarla birlikte saklar.
 
 ## Uygulamanın bağlandığı yerler
 
@@ -85,7 +85,7 @@ Velvo'nun kendine ait bir sunucusu yoktur. Uygulama yalnızca şunlara bağlanı
 2. **Listenin verdiği görsel adresleri** (afişler, kanal logoları). Bunlar üçüncü taraf sunucularda olabilir, örneğin TMDB (`image.tmdb.org`).
 3. **YouTube uygulaması.** Fragman düğmesine basarsan TV'nin YouTube uygulaması o videoyla açılır.
 4. **OMDb**, Ayarlar'da bir OMDb API anahtarı kaydedersen kullanılır. Film puanlarını bulmak için anahtar ve filmin IMDb kimliği veya adı ve çıkış yılı OMDb'ye gönderilir. Eşleşme bulunamazsa Velvo, yayın sağlayıcından film ayrıntılarını alıp OMDb'de yeniden arama yapabilir.
-5. **OpenSubtitles**, altyazı istediğinde kullanılır. Aramalarda başlık, yıl, dil, bölüm numaraları, dosya parmak izi ve boyutu gönderilebilir. Arama ve indirme için API anahtarın kullanılır.
+5. **OpenSubtitles**, bir API anahtarı kaydettiğinde kullanılır. Tercih edilen altyazı dili İngilizce ise ve gömülü ya da kayıtlı bir İngilizce altyazı yoksa, film veya bölüm oynatılmaya başladıktan sonra Velvo başlığı, yılı, dili ve bölüm numaralarını otomatik olarak gönderebilir. Eşleşen altyazıyı aramak ve indirmek için API anahtarın kullanılır. Bu ayar varsayılan olarak açıktır ve **Ayarlar → Dil ve altyazı** bölümünde her profil için kapatılabilir. Elle yapılan aramalar dosya parmak izini ve boyutunu da içerebilir.
 
 Bu hizmetleri sağlayıcın ya da üçüncü taraflar işletir ve kendi gizlilik politikaları geçerlidir.
 
@@ -101,8 +101,8 @@ Velvo; altyazı ve ses kanalını seçmek ve YouTube uygulamasını açmak için
 
 ## Verilerini silmek
 
-- **Ayarlar → IPTV hesabı → Hesaptan çık**, liste bilgilerini siler. Hesaptan çıktığında veya hesabı değiştirdiğinde Velvo kayıtlı görüntü boyutlarını da artık kullanmaz; ancak bunlar yenileriyle değiştirilene, profil silinene veya Velvo kaldırılana kadar TV'de kalır.
-- **Bir profili silmek**, o profilin tercihlerini, ilerlemesini, listesini, kanal seçimlerini ve kayıtlı görüntü boyutlarını siler.
+- **Ayarlar → IPTV hesabı → Hesaptan çık**, liste bilgilerini siler. Hesaptan çıktığında veya hesabı değiştirdiğinde Velvo o hesabın kayıtlı görüntü boyutlarını ve otomatik indirilen altyazılarını artık kullanmaz. Bunlar yenileriyle değiştirilene, profil silinene veya Velvo kaldırılana kadar TV'de kalır.
+- **Bir profili silmek**, o profilin tercihlerini, ilerlemesini, listesini, kanal seçimlerini, kayıtlı görüntü boyutlarını ve otomatik indirilen altyazılarını siler.
 - **Velvo'yu kaldırmak**, uygulamanın sakladığı her şeyi siler.
 
 ## Çocuklar

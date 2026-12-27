@@ -147,6 +147,8 @@
       'Önce İngilizce, sonra Hintçe': 'English, then Hindi',
       'Film açılınca bu dil varsa otomatik seçilir': 'Selected automatically when available',
       'Tercih edilen altyazı': 'Preferred subtitles',
+      'İngilizce altyazıları otomatik bul': 'Automatically find English subtitles',
+      'İngilizce tercih edildiğinde, ses İngilizce olsa bile altyazı açılır. Gerekirse oynatma başladıktan sonra OpenSubtitles kullanılır.': 'Shows preferred English subtitles even with English audio. Uses OpenSubtitles after playback starts if needed.',
       'Önce dosyanın içinde aranır': 'Looked for inside the video file first',
       'Ses altyazı dilindeyse altyazıyı kapat': 'Skip subtitles on matching audio',
       'Dublajlı izlerken altyazı açılmaz': 'Subtitles stay off when you watch dubbed',

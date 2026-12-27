@@ -1632,6 +1632,31 @@
     return cuts.filter(function (entry) { return entry[0].test(text); }).map(function (entry) { return entry[1]; }).join('|');
   }
 
+  A.subtitleRelease = {
+    title: function (title) {
+      var name = releaseTags(title).title, tokens = titleTokens(name), i = 0;
+      while (i < tokens.length - 1 && tokens[i].bracket && tagKind(tokens[i].text.slice(1, -1))) i++;
+      return i ? name.slice(tokens[i].start) : name;
+    },
+    cut: function (item, parentOnly) {
+      // For unattended downloads also treat unbracketed cut names as a
+      // possible edition. It is safer to skip an ambiguous release.
+      return item.subtitleCut || pickedEdition(item, [item.title, parentOnly ? '' : item.epTitle]);
+    },
+    agreedCut: function (values) {
+      var named = values.filter(Boolean), cut = named[0] || '';
+      if (typeof cut !== 'string' || named.some(function (value) { return value !== cut; })) return null;
+      var parts = cut.split('|');
+      if (cut && parts.some(function (part) {
+        return !cuts.some(function (entry) { return entry[1] === part; });
+      })) return null;
+      if (parts.indexOf('Theatrical') >= 0 && parts.some(function (part) {
+        return /^(?:Extended|Director’s Cut|Unrated|Uncut|Unabridged|Uncensored|Final Cut|Ultimate Cut|Alternate Cut)$/.test(part);
+      })) return null;
+      return cut;
+    }
+  };
+
   // The cut and language a chosen copy must keep. The catalog record the
   // viewer chose holds them even when Details is generic. Details may narrow
   // them but never widen or contradict them: conflicting cuts or languages
@@ -1702,6 +1727,11 @@
         excluded[String(item.id)] = true;
         var copy = {id:item.id, ext:container, title:item.title, year:matchedYear, imdbId:imdbIdentity(item),
           badges:Array.isArray(item.badges) ? item.badges.slice() : []};
+        var subtitleCut = A.subtitleRelease.cut(item);
+        if (subtitleCut) copy.subtitleCut = subtitleCut;
+        var listingImdb = A.imdbKey(item.imdbId), versionImdb = A.imdbKey(item.versionImdb);
+        if (item.imdbConflict || item.yearConflict || (listingImdb && versionImdb && listingImdb !== versionImdb)) copy.subtitleDetailsConflict = true;
+        if (listingImdb || versionImdb) copy.subtitleDetailsImdb = versionImdb || listingImdb;
         var resolution = resumeResolution(item);
         if (resolution) copy.resolution = resolution;
         var languageLabel = resumeLanguages.filter(function (language) { return hints.known[language[0]]; })

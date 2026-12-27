@@ -122,7 +122,6 @@ Katkılara (pull request) açığız.
 
 ## Yol haritası
 
-- Gömülü altyazısı olmayan dosyalar için internetten altyazı (ör. OpenSubtitles)
 - Canlı kanallar için yayın akışı (EPG)
 - Daha fazla arayüz dili
 - Samsung Tizen sürümü
@@ -136,3 +135,7 @@ Velvo, [GNU Genel Kamu Lisansı v3.0](LICENSE) ile lisanslanmıştır. Kullanabi
 ## Gizlilik
 
 Velvo hiçbir veri toplamaz. Liste bilgilerin ve tercihlerin TV'nde kalır. [Gizlilik politikasını](PRIVACY.md) oku (çevrim içi: [ftanborn.github.io/velvo/privacy.html](https://ftanborn.github.io/velvo/privacy.html)).
+
+### İngilizce altyazıları otomatik bulma
+
+**Ayarlar → Dil ve altyazı** bölümündeki **İngilizce altyazıları otomatik bul** seçeneği varsayılan olarak açıktır. Tercih edilen altyazı dili İngilizce ise, ses de İngilizce olsa bile Velvo önce gömülü, ardından kayıtlı altyazıyı kullanır. İkisi de yoksa ve OpenSubtitles API anahtarı kayıtlıysa, oynatma başladıktan sonra arka planda eşleşen bir İngilizce altyazı arar. Bölümlerde dizinin IMDb kimliği eşleşmelidir. Bir film kopyasında otomatik arama ve kayıtlı altyazıyı yeniden kullanma, güvenilir kimlik ve sürüm bilgisi gerektirir. Elle yaptığın altyazı seçimi ve bir dizi için kaydettiğin altyazı tercihi (**Kapalı** dahil) önceliklidir. Anahtarı oynatma sırasında **Altyazı → İnternette altyazı bul** menüsünden kaydedebilirsin.

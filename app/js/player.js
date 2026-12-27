@@ -383,20 +383,28 @@
 
   var EXTERNAL_SUBTITLE = -2;
 
-  function selectSub(idx, cb, nativeOnly, cues, canApply) {
+  function useSavedSubtitle(saved, cb, cues) {
+    selectSub(EXTERNAL_SUBTITLE, function (err) {
+      if (!err) P.externalLanguage = saved.language;
+      cb(err);
+    }, false, cues || A.parseSubtitleFile(saved.text));
+  }
+
+  function selectSub(idx, cb, nativeOnly, cues, canApply, quiet) {
     cancelSubtitleIndex();
     var v = P.v, id = v.mediaId, token = P.subRequest = (P.subRequest || 0) + 1;
     function current() { return owned() && P.v === v && v.mediaId === id && P.subRequest === token; }
+    function canSelect() { return current() && (!canApply || canApply()); }
     function done(err) {
-      if (!current()) return;
-      if (err) { A.toast('Altyazı seçilemedi'); if (cb) cb(err); return; }
+      if (!canSelect()) return;
+      if (err) { if (!quiet) A.toast('Altyazı seçilemedi'); if (cb) cb(err); return; }
       P.subSel = idx;
       applySubStyle();
       if (cb) cb(null);
     }
     if (!id) { done('mediaId yok'); return; }
     if (idx === EXTERNAL_SUBTITLE) {
-      var external = A.externalSubtitle.get(P.sourceItem || P.item);
+      var external = !cues && !P.externalCues && A.externalSubtitle.get(P.sourceItem || P.item, false, P.subtitleSource);
       cues = cues || P.externalCues || (external && A.parseSubtitleFile(external.text));
       if (!cues || !cues.length) { done('Altyazılar okunamadı'); return; }
       A.luna('luna://com.webos.media/setSubtitleEnable', { mediaId: id, enable: false }, function (err) {
@@ -420,10 +428,10 @@
     if (mkvText && !track.mkvIndex) {
       var info = { track: track.number, segmentStart: mkv.segmentStart, cuesOffset: mkv.cuesOffset, secondsPerTick: mkv.secondsPerTick };
       P.cancelSubtitleIndex = A.loadMkvTextIndex(P.url, info, function (err, index) {
-        if (!current()) return;
+        if (!canSelect()) return;
         P.cancelSubtitleIndex = null;
         if (!err) track.mkvIndex = index;
-        selectSub(idx, cb, !!err);
+        selectSub(idx, cb, !!err, null, canApply, quiet);
       });
       return;
     }
@@ -432,8 +440,8 @@
     var decode = mkvText ? function (bytes, sample) { return A.decodeMkvTextBlock(bytes, sample, track.codec); } : null;
     if (!nativeOnly && P.overlay && samples && samples.length) {
       A.luna('luna://com.webos.media/setSubtitleEnable', { mediaId: id, enable: false }, function (err) {
-        if (!current()) return;
-        if (err) { selectSub(idx, cb, true); return; }
+        if (!canSelect()) return;
+        if (err) { selectSub(idx, cb, true, null, canApply, quiet); return; }
         stopSubOverlay();
         var reads = P.subtitleReads || (P.subtitleReads = []);
         var readState = reads[idx] || (reads[idx] = {});
@@ -451,11 +459,11 @@
       return;
     }
     A.luna('luna://com.webos.media/setSubtitleEnable', { mediaId: id, enable: idx >= 0 }, function (err) {
-      if (!current()) return;
+      if (!canSelect()) return;
       if (err) { done(err); return; }
       if (idx < 0) { stopSubOverlay(); done(null); return; }
       A.luna('luna://com.webos.media/selectTrack', { mediaId: id, type: 'text', index: idx }, function (error) {
-        if (!current()) return;
+        if (!canSelect()) return;
         if (!error) stopSubOverlay();
         done(error);
       });
@@ -506,8 +514,8 @@
     var subs = P.probe ? P.probe.subs : [], s = P.subSel >= 0 ? subs[P.subSel] : null;
     var mem = trackMem(), previous = mem[it.seriesId];
     mem[it.seriesId] = { audio: a ? normLang(a.lang) : null, sub: s ? normLang(s.lang) : 'off', sdh: s ? isSdh(s) : false, forced: s ? !!s.forced : false, t: Date.now() };
-    if (P.subSel === EXTERNAL_SUBTITLE) {
-      // An episode-specific download should not change subtitle preferences for the series.
+    if (P.subSel === EXTERNAL_SUBTITLE || (P.autoSubtitle && audioIdx != null)) {
+      // An episode-specific download or an audio-only change must not set a series subtitle preference.
       mem[it.seriesId].sub = previous ? previous.sub : null;
       mem[it.seriesId].sdh = previous ? previous.sdh : false;
       mem[it.seriesId].forced = previous ? previous.forced : false;
@@ -554,11 +562,28 @@
       });
     }
     var memSub = mem && mem.sub && (mem.sub === 'off' ? -2 : pickSubLike(subs, mem));
+    if (P.manualSubtitle) return;
     if (mem && memSub === -2) {
       fromMem = true; // bu dizide altyazıyı kapatmıştın
     } else if (mem && typeof memSub === 'number' && memSub >= 0) {
       fromMem = true;
-      autoSub(memSub, true);
+      if (P.autoSubtitle && langIs(subs[memSub].lang, 'en')) {
+        P.autoSubtitle.embedded = memSub;
+        P.autoSubtitle.remembered = true;
+      } else autoSub(memSub, true);
+    } else if (P.autoSubtitle) {
+      // Keep the remembered language even when this episode lacks the track.
+      if (!mem || !mem.sub || langIs(mem.sub, 'en')) {
+        var english = pickSub(subs, 'en');
+        if (english >= 0) P.autoSubtitle.embedded = english;
+        else if (A.externalSubtitle) {
+          var saved = A.externalSubtitle.get(P.sourceItem, true, P.subtitleSource);
+          var cues = saved && A.parseSubtitleFile(saved.text);
+          if (cues && cues.length) useSavedSubtitle(saved, labels, cues);
+          else P.autoSubtitle.eligible = P.probe.status === 'tamam' && !P.subtitleSource.subtitleUnverified &&
+            (!A.externalSubtitle.canMatch || A.externalSubtitle.canMatch(P.subtitleSource));
+        }
+      }
     } else if (A.prefs.sub !== 'off' && subs.length) {
       var sameLang = cur && langIs(cur.lang, A.prefs.sub);
       if (!(A.prefs.subOffWithTrAudio && sameLang)) {
@@ -571,8 +596,8 @@
     }
     function applySavedSubtitle() {
       if (!A.externalSubtitle || P.item.kind === 'live') return;
-      var saved = A.externalSubtitle.get(P.sourceItem || P.item);
-      if (saved && langIs(saved.language, A.prefs.sub)) selectSub(EXTERNAL_SUBTITLE, function () { labels(); });
+      var saved = A.externalSubtitle.get(P.sourceItem || P.item, false, P.subtitleSource);
+      if (saved && langIs(saved.language, A.prefs.sub)) useSavedSubtitle(saved, labels);
     }
     if (memSub === -2 && !msg.length) msg.push('altyazı kapalı');
     if (msg.length) A.toast((fromMem ? 'Son seçimin: ' : '') + msg.join(' · '));
@@ -679,7 +704,7 @@
         saved.id === +item.id || !sourceExt(saved.ext) ||
         (saved.year != null && (typeof saved.year !== 'number' || sourceYear(saved) !== saved.year)) ||
         (saved.imdbId != null && (typeof saved.imdbId !== 'string' || !sourceImdb(saved)))) return null;
-    return {source:{kind:'movie', id:saved.id, ext:saved.ext, title:item.title, year:item.year, imdbId:item.imdbId, badges:[]},
+    return {source:{kind:'movie', id:saved.id, ext:saved.ext, title:item.title, year:item.year, imdbId:item.imdbId, badges:[], subtitleUnverified:true},
       matches:sourceIdentityMatches(item, saved)};
   }
 
@@ -896,9 +921,9 @@
     return out;
   };
 
-  function rememberMovieSource(item, source) {
+  function rememberMovieSource(item, source, subtitleSource) {
     var key = 'm' + item.id, year = sourceYear(item), imdbId = sourceImdb(item);
-    scopedMovieSources()[key] = {source:source, year:year, imdbId:imdbId};
+    scopedMovieSources()[key] = {source:source, year:year, imdbId:imdbId, subtitleSource:subtitleSource};
     var id = sourceId(source.id);
     if (sourceId(item.id) === null || id === null || id === +item.id || !sourceExt(source.ext)) return;
     var record = storedMovieSources(true);
@@ -930,15 +955,16 @@
     if (!it || !owned() || it.kind === 'live' || P.recovery || P.resumeAttempt || P.restartAttempt || P.advanceCheck || !v.duration || !isFinite(v.duration)) return;
     if (P.scrub && P.scrub.pending() && !final) return;
     var t = P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime, dur = v.duration, finished = t / dur > 0.95;
+    var subtitleHistory = A.externalSubtitle && A.externalSubtitle.historyEvidence ? A.externalSubtitle.historyEvidence(it) : null;
     if (it.kind === 'movie') {
-      A.progress.put('m' + it.id, { type: 'movie', hidden: false, id: it.id, title: it.title, year: it.year, imdbId: it.imdbId, badges: it.badges, poster: it.poster, backdrop: it.backdrop, ext: it.ext, t: finished ? 0 : t, dur: dur });
+      A.progress.put('m' + it.id, { type: 'movie', hidden: false, id: it.id, title: it.title, year: it.year, imdbId: it.imdbId, badges: it.badges, poster: it.poster, backdrop: it.backdrop, ext: it.ext, t: finished ? 0 : t, dur: dur, subtitleHistory: subtitleHistory });
     } else {
       A.progress.put('e' + it.id, { t: finished ? dur : t, dur: dur });
       var next = P.queue && P.queue[P.qi + 1];
       if (finished && next) {
-        A.progress.put('s' + it.seriesId, { type: 'series', id: it.seriesId, epId: next.id, season: next.season, epNum: next.num, epTitle: next.title, ext: next.ext, title: it.title, poster: it.poster, backdrop: it.backdrop, t: 0, dur: 0, hidden: false });
+        A.progress.put('s' + it.seriesId, { type: 'series', id: it.seriesId, epId: next.id, season: next.season, epNum: next.num, epTitle: next.title, ext: next.ext, title: it.title, poster: it.poster, backdrop: it.backdrop, t: 0, dur: 0, hidden: false, subtitleHistory: subtitleHistory });
       } else {
-        A.progress.put('s' + it.seriesId, { type: 'series', id: it.seriesId, epId: it.id, season: it.season, epNum: it.epNum, epTitle: it.epTitle, ext: it.ext, title: it.title, poster: it.poster, backdrop: it.backdrop, t: t, dur: dur, hidden: finished && !next });
+        A.progress.put('s' + it.seriesId, { type: 'series', id: it.seriesId, epId: it.id, season: it.season, epNum: it.epNum, epTitle: it.epTitle, ext: it.ext, title: it.title, poster: it.poster, backdrop: it.backdrop, t: t, dur: dur, hidden: finished && !next, subtitleHistory: subtitleHistory });
       }
     }
   }
@@ -948,7 +974,7 @@
   var IC = {
     rew: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 108-8H9"/><path d="M11 1L8 4l3 3"/><text x="12" y="15.5" font-size="7" text-anchor="middle" fill="currentColor" stroke="none" font-weight="700">10</text></svg>',
     fwd: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 11-8-8h3"/><path d="M13 1l3 3-3 3"/><text x="12" y="15.5" font-size="7" text-anchor="middle" fill="currentColor" stroke="none" font-weight="700">10</text></svg>',
-    lang: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5h9M8.5 3v2M6 5c.5 3 3 6 6 7M11 5c-.5 3-3 6-6.5 7"/><path d="M13 21l4-9 4 9M14.5 18h5"/></svg>',
+    lang: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.9 3.1C2.5 2.3 3.4 1.9 4.4 1.9C6 1.9 7.1 2.8 7.1 4.2C7.1 5.7 6 6.6 4.5 6.6H3.7M4.5 6.6C6.4 6.6 7.7 7.7 7.7 9.4C7.7 11.2 6.4 12.3 4.5 12.3C3.1 12.3 2 11.8 1.3 10.8M6.4 6.2C7.6 7.9 9.4 8.4 11.6 7.7M11.6 1.9V13.2M9.4 1.9H13.8"/><path d="M13.4 22.1L17.9 11.3L22.4 22.1M15 18.6H20.8"/></svg>',
     cc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10.5 10.5a2 2 0 100 3M17 10.5a2 2 0 100 3" stroke-linecap="round"/></svg>',
     next: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 5v14l10-7z"/><rect x="16" y="5" width="3" height="14" rx="1"/></svg>',
     restart: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="3" height="14" rx="1"/><path d="M19 5v14L9 12z"/></svg>'
@@ -1038,6 +1064,7 @@
 
   function seekBy(d, code) {
     if (!P.scrub || P.suspended || P.recovery || P.item.kind === 'live') return;
+    cancelAutoSubtitle();
     if (!osdVisible()) showControls('p-seek');
     armHide();
     P.scrub.step(d < 0 ? -1 : 1, code);
@@ -1188,6 +1215,7 @@
   function restartFromBeginning() {
     var it = P.item, v = P.v;
     if (!it || it.kind === 'live' || P.suspended || P.leaving) return false;
+    cancelAutoSubtitle();
     var reloading = P.startingMedia || !!v.error || !!P.retryTimer || !!(P.recovery && !P.recovery.metadata) ||
       !isFinite(v.duration) || !(v.duration > 0);
     var prior = P.restartAttempt, from = isFinite(v.currentTime) ? v.currentTime : null;
@@ -1288,7 +1316,79 @@
     P.cancelOnlineSubtitle = null;
   }
 
+  function cancelAutoSubtitle() {
+    var state = P.autoSubtitle;
+    if (!state) return;
+    state.observed = null;
+    var job = state.job;
+    state.job = null;
+    if (job && job.embedded) cancelSubtitleIndex();
+    if (job && job.cancelSearch) job.cancelSearch();
+    if (job && job.cancelDownload) job.cancelDownload();
+  }
+
+  function autoEnglishEnabled() {
+    return A.prefs && A.prefs.autoEnglishSubtitles && langIs(A.prefs.sub, 'en');
+  }
+
+  function manualSubtitleChoice() {
+    P.manualSubtitle = true;
+    cancelAutoSubtitle();
+  }
+
+  function maybeAutoSubtitle(v) {
+    var state = P.autoSubtitle;
+    if (!state || (!state.eligible && state.embedded == null) || state.tried || P.manualSubtitle || P.subSel !== -1 ||
+        P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;
+    var time = v.currentTime;
+    if (!restartPlayable(v) || v.ended || !isFinite(time)) { state.observed = null; return; }
+    if (state.observed == null || time < state.observed) { state.observed = time; return; }
+    if (time - state.observed < 0.25) return;
+    var job = state.job = {}, item = P.sourceItem, request = P.loadRequest, mediaId = v.mediaId;
+    function current() {
+      return owned() && P.autoSubtitle === state && state.job === job && P.loadRequest === request &&
+        P.v === v && v.mediaId === mediaId && P.sourceItem === item && !P.manualSubtitle && !P.leaving && !P.suspended &&
+        !v.error && !v.ended && !v.seeking && !P.recovery && !(P.scrub && P.scrub.pending()) &&
+        (!P.entry || A.alive(P.entry)) && autoEnglishEnabled();
+    }
+    if (!current()) { cancelAutoSubtitle(); return; }
+    state.tried = true;
+    if (state.embedded != null) {
+      job.embedded = true;
+      selectSub(state.embedded, function (err) {
+        state.job = null;
+        if (err) return;
+        labels();
+        A.toast((state.remembered ? 'Son seçimin: ' : '') + A.langName(P.probe.subs[state.embedded].lang) + ' altyazı');
+      }, false, null, current);
+      return;
+    }
+    var provider = A.externalSubtitle, key = provider.key(), source = P.subtitleSource;
+    if (!key) { state.job = null; return; }
+    function onlineCurrent() { return current() && provider.key() === key; }
+    // The subtitle API gets metadata only. Playback keeps its provider connection.
+    job.cancelSearch = provider.search(source, 'en', null, 0, function (err, rows) {
+      if (!onlineCurrent()) return;
+      if (err || !rows.length) { state.job = null; return; }
+      var row = rows[0];
+      job.cancelDownload = provider.download(row, function (error, text, cues) {
+        if (!onlineCurrent()) return;
+        if (error) { state.job = null; return; }
+        selectSub(EXTERNAL_SUBTITLE, function (selectionError) {
+          if (!onlineCurrent()) return;
+          state.job = null;
+          if (!selectionError) {
+            P.externalLanguage = row.language;
+            provider.saveAutomatic(source, row, text);
+            labels();
+          }
+        }, false, cues, onlineCurrent, true);
+      });
+    }, true);
+  }
+
   function onlineSubtitles(configure, choose) {
+    manualSubtitleChoice();
     var provider = A.externalSubtitle, item = P.sourceItem || P.item, request = P.loadRequest;
     var preferred = normLang(A.prefs.sub);
     var lang = /^[a-z]{2}$/.test(preferred) ? preferred : 'en';
@@ -1321,6 +1421,7 @@
         selectSub(EXTERNAL_SUBTITLE, function (selectError) {
           if (!current()) return;
           if (selectError) { showResults(P.onlineResults.rows); return; }
+          P.externalLanguage = row.language;
           var saved = provider.save(item, row, text);
           closePop(); labels();
           A.toast(saved ? 'Altyazı indirildi ve kaydedildi' : 'Altyazı açıldı, ancak kaydedilemedi');
@@ -1397,17 +1498,31 @@
       renderOnline(box);
     } else {
       var subs = P.probe ? P.probe.subs : [];
-      var downloaded = A.externalSubtitle.get(P.sourceItem || P.item);
-      opt(box, P.subSel === -1, 'Kapalı', '', function () { selectSub(-1, function (err) { if (err) return; rememberTracks(); closePop(); labels(); A.toast('Altyazı kapalı'); }); }, 'ps-1');
+      var downloaded = A.externalSubtitle.get(P.sourceItem || P.item, false, P.subtitleSource);
+      opt(box, P.subSel === -1, 'Kapalı', '', function () {
+        manualSubtitleChoice();
+        selectSub(-1, function (err) { if (err) return; rememberTracks(); closePop(); labels(); A.toast('Altyazı kapalı'); });
+      }, 'ps-1');
       subs.forEach(function (s, i) {
-        opt(box, P.subSel === i, A.trackLabel(s), '', function () { selectSub(i, function (err) { if (err) return; rememberTracks(); closePop(); labels(); A.toast(A.langName(s.lang) + ' altyazı açıldı'); }); }, 'ps' + i);
+        opt(box, P.subSel === i, A.trackLabel(s), '', function () {
+          manualSubtitleChoice();
+          selectSub(i, function (err) { if (err) return; rememberTracks(); closePop(); labels(); A.toast(A.langName(s.lang) + ' altyazı açıldı'); });
+        }, 'ps' + i);
       });
       if (!subs.length) {
         box.appendChild(A.h('div', 'opt dim', !P.probe ? 'Altyazılar okunuyor…' : P.probe.status === 'yok' ? 'Bu dosya türünde altyazı okunamıyor' : P.probe.status === 'hata' ? 'Altyazılar okunamadı' : 'Bu içerikte altyazı yok'));
       }
       if (downloaded) {
-        opt(box, P.subSel === EXTERNAL_SUBTITLE, 'İndirilen altyazı', A.langName(downloaded.language), function () {
-          selectSub(EXTERNAL_SUBTITLE, function (err) { if (!err) { closePop(); labels(); } });
+        var savedEnglish = !langIs(downloaded.language, 'en') && A.externalSubtitle.get(P.sourceItem || P.item, true, P.subtitleSource);
+        if (savedEnglish) {
+          opt(box, P.subSel === EXTERNAL_SUBTITLE && langIs(P.externalLanguage, 'en'), 'İndirilen altyazı', A.langName(savedEnglish.language), function () {
+            manualSubtitleChoice();
+            useSavedSubtitle(savedEnglish, function (err) { if (!err) { closePop(); labels(); } });
+          }, 'sub-saved-en');
+        }
+        opt(box, P.subSel === EXTERNAL_SUBTITLE && (!savedEnglish || !langIs(P.externalLanguage, 'en')), 'İndirilen altyazı', A.langName(downloaded.language), function () {
+          manualSubtitleChoice();
+          useSavedSubtitle(downloaded, function (err) { if (!err) { closePop(); labels(); } });
         }, 'sub-saved');
       }
       var hasOnlineSelection = !!downloaded || P.subSel === EXTERNAL_SUBTITLE;
@@ -1490,6 +1605,7 @@
   }
 
   function releasePlayback() {
+    cancelAutoSubtitle();
     P.loadRequest = (P.loadRequest || 0) + 1;
     P.subRequest = (P.subRequest || 0) + 1;
     if (P.stopStats) P.stopStats();
@@ -1572,6 +1688,7 @@
 
   function recoverVideo(v) {
     if (P.retryTimer || !owned()) return;
+    cancelAutoSubtitle();
     if (P.resumeAttempt && P.resumeAttempt.invalid) { abandonInvalidResume(); return; }
     if (!P.recovery) {
       saveProgress(false);
@@ -1656,10 +1773,12 @@
     closeResumeSheet();
     P.suspended = false;
     if (!alternate) P.failedCopies = null;
+    cancelAutoSubtitle();
     cancelOnlineSubtitle();
     P.readTracks = null;
     if (P.cancelProbe) P.cancelProbe();
     P.externalCues = null;
+    P.externalLanguage = null;
     P.onlineResults = null;
     clearPlaybackRetry();
     stopSubOverlay();
@@ -1687,6 +1806,17 @@
     P.owner = {creds:A.creds, profile:A.profileId};
     var source = item.kind === 'movie' && resumeAt ? alternate || (item.pickedCopy ? item : A.resumeMovieSource(item)) : item;
     P.sourceItem = source === item ? item : {kind:'movie', id:source.id, ext:source.ext, title:item.title, year:source.year || item.year, imdbId:source.imdbId || item.imdbId, badges:source.badges};
+    var session = source !== item && !alternate && scopedMovieSources()['m' + item.id];
+    var actual = session && session.subtitleSource || source;
+    P.subtitleSource = source === item ? item : {
+      kind:'movie', id:actual.id, ext:actual.ext, title:actual.title, year:actual.year, imdbId:actual.imdbId,
+      badges:actual.badges, subtitleCut:actual.subtitleCut, subtitleDetailsImdb:actual.subtitleDetailsImdb,
+      subtitleUnverified:actual.subtitleUnverified || actual.subtitleDetailsConflict || item.subtitleDetailsConflict || item.detailsConflict ||
+        (A.externalSubtitle && A.externalSubtitle.canMatch && !A.externalSubtitle.canMatch(item))
+    };
+    if (!alternate) P.manualSubtitle = false;
+    P.autoSubtitle = (item.kind === 'movie' || item.kind === 'series') && autoEnglishEnabled() ?
+      { observed: null } : null;
     // An alternate's listing: its own when just chosen, else what is known
     // of the film it stands in for.
     var known = alternate || item.listing || item;
@@ -1791,7 +1921,9 @@
     P.qi = i;
     closePop(true);
     load({ kind: 'series', id: ep.id, ext: ep.ext, title: base.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
-      seriesId: base.seriesId, listing: base.listing, season: ep.season, epNum: ep.num, epTitle: ep.title, poster: base.poster, backdrop: base.backdrop, resume: true }, activation);
+      seriesId: base.seriesId, listing: base.listing, subtitleDetailsImdb:base.subtitleDetailsImdb, subtitleDetailsConflict:base.subtitleDetailsConflict,
+      subtitleHistory: base.subtitleHistory, subtitleDetailsTitles: base.subtitleDetailsTitles,
+      season: ep.season, epNum: ep.num, epTitle: ep.title, poster: base.poster, backdrop: base.backdrop, resume: true }, activation);
   }
 
   function zap(d) {
@@ -1872,11 +2004,13 @@
     }, false);
     v.addEventListener('waiting', function () {
       if (!active()) return;
+      if (P.autoSubtitle) P.autoSubtitle.observed = null;
       if (P.restartAttempt) restartSuspend(P.restartAttempt);
       if (!P.recovery || !P.recovery.active) P.spin.classList.remove('hidden');
     }, false);
     v.addEventListener('pause', function () {
       if (!active()) return;
+      if (P.autoSubtitle) P.autoSubtitle.observed = null;
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
       if (P.restartAttempt) {
         P.restartAttempt.observed = null;
@@ -1893,6 +2027,7 @@
     }, false);
     v.addEventListener('seeking', function () {
       if (!active()) return;
+      cancelAutoSubtitle();
       // A seek is not playback. Advancement needs two samples after it.
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
       if (P.restartAttempt) {
@@ -1914,7 +2049,7 @@
         noteWorked(P.item, P.sourceItem);
         readDecoded(v);
         if (P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item) {
-          rememberMovieSource(P.item, P.sourceItem);
+          rememberMovieSource(P.item, P.sourceItem, P.subtitleSource);
         }
       }
       // A restart or hold lets saving resume only once verified (see
@@ -1945,12 +2080,14 @@
       }
       // Some media reports its size only after the clock has advanced.
       if (P.sizeWanted && !P.resumeAttempt && !P.restartAttempt && !P.advanceCheck && restartPlayable(v)) readDecoded(v);
+      maybeAutoSubtitle(v);
       if (v.paused || v.seeking || v.error || P.recovery || !P.retryCount) return;
       if (P.retryHealthySince == null) P.retryHealthySince = v.currentTime;
       if (v.currentTime - P.retryHealthySince >= 30) P.retryCount = 0;
     }, false);
     v.addEventListener('error', function () {
       if (!active()) return;
+      cancelAutoSubtitle();
       P.spin.classList.add('hidden');
       var code = v.error ? v.error.code : '?';
       A.log('video hatası: ' + code);
@@ -1971,6 +2108,7 @@
     v.addEventListener('ended', function () {
       // Playback that was never verified ends nothing.
       if (!active() || P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;
+      cancelAutoSubtitle();
       saveProgress(true);
       var next = P.queue && P.queue[P.qi + 1];
       if (next) {
@@ -2010,6 +2148,7 @@
         '<div class="ppop hidden"></div>';
       P.v = A.$('#video', el);
       P.el = el;
+      P.entry = entry;
       P.overlay = A.$('.vsub-overlay', el);
       P.top = A.$('.posd.top', el);
       P.bottom = A.$('.posd.bottom', el);
@@ -2120,7 +2259,8 @@
       }
       if (k === K.BLUE) {
         var subs = P.probe ? P.probe.subs : [];
-        if (subs.length) {
+        if (subs.length || P.autoSubtitle) {
+          manualSubtitleChoice();
           var s = P.subSel + 1 < subs.length ? P.subSel + 1 : -1;
           selectSub(s, function (err) {
             if (err) return;

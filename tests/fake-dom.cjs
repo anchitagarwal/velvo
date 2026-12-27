@@ -5,13 +5,14 @@ const vm = require('node:vm');
 
 class Node {
   constructor(tag) {
+    this.nodeType = 1;
     this.tagName = tag.toUpperCase();
     this.children = [];
     this.parentNode = null;
     this.attrs = {};
     this.style = {};
     this.classes = new Set();
-    this.text = '';
+    this.textNodes = [];
     this.handlers = {};
     this.classList = {
       contains: c => this.classes.has(c), add: c => this.classes.add(c), remove: c => this.classes.delete(c),
@@ -42,20 +43,21 @@ class Node {
   hasAttribute(key) {return key in this.attrs;}
   addEventListener(name, fn) {this.handlers[name] = fn;}
   getBoundingClientRect() {return {left:0, top:0, right:100, bottom:100, width:100, height:100};}
-  get textContent() {return this.text + this.children.map(child => child.textContent).join('');}
-  set textContent(value) {this.innerHTML = ''; this.text = String(value);}
+  appendText(value) {this.textNodes.push({nodeType:3, nodeValue:String(value), parentNode:this});}
+  get textContent() {return [...this.textNodes.map(node => node.nodeValue), ...this.children.map(child => child.textContent)].join('');}
+  set textContent(value) {this.innerHTML = ''; this.appendText(value);}
   get innerHTML() {return this.rawHTML || '';}
   set innerHTML(html) {
     this.rawHTML = html;
     this.children.forEach(child => {child.parentNode = null;});
     this.children = [];
-    this.text = '';
+    this.textNodes = [];
     const stack = [this];
     for (const token of html.match(/<[^>]+>|[^<]+/g) || []) {
       const parent = stack.at(-1);
       if (token.startsWith('</')) {stack.pop(); continue;}
       const tag = /^<(\w+)/.exec(token);
-      if (!tag) {parent.text += token; continue;}
+      if (!tag) {parent.appendText(token); continue;}
       const n = parent.appendChild(new Node(tag[1]));
       for (const match of token.matchAll(/([\w-]+)="([^"]*)"/g)) n.setAttribute(match[1], match[2]);
       if (!/\/>$/.test(token) && !/^(img|input|br|hr)$/i.test(tag[1])) stack.push(n);
@@ -91,11 +93,15 @@ function loadApp({scripts = []} = {}) {
   host.setAttribute('id', 'screens');
   body.appendChild(new Node('div')).setAttribute('id', 'toast');
   const handlers = {};
-  const document = {body, createElement: tag => new Node(tag), addEventListener(name, fn) {handlers[name] = fn;},
+  const document = {body, documentElement:new Node('html'), createElement: tag => new Node(tag), addEventListener(name, fn) {handlers[name] = fn;},
+    createTreeWalker(root) {
+      const text = [root, ...root.descendants()].flatMap(node => node.textNodes);
+      return {nextNode: () => text.shift() || null};
+    },
     querySelector: selector => body.querySelector(selector), querySelectorAll: selector => body.querySelectorAll(selector)};
   const store = new Map(), timers = new Map();
   let timerId = 0;
-  const context = vm.createContext({window: {}, navigator: {}, document,
+  const context = vm.createContext({window: {}, navigator: {}, document, NodeFilter:{SHOW_TEXT:4},
     localStorage: {getItem: k => store.get(k), setItem: (k, v) => store.set(k, v)},
     setTimeout(fn, delay) {timers.set(++timerId, {fn, delay}); return timerId;}, clearTimeout(id) {timers.delete(id);},
     setInterval() {}, clearInterval() {}});
@@ -107,7 +113,7 @@ function loadApp({scripts = []} = {}) {
     rail.appendChild(node);
   });
   scripts.forEach(name => vm.runInContext(fs.readFileSync('app/js/' + name + '.js', 'utf8'), context));
-  A.movieRatings = {enabled: () => false};
+  if (!A.movieRatings) A.movieRatings = {enabled: () => false};
   A.streamUrl = () => '';
   const source = fs.readFileSync('app/js/screens.js', 'utf8').split('  // ---------------------------------------------------------------- başlangıç')[0] + '}(App));';
   vm.runInContext(source, context);

@@ -183,6 +183,11 @@
     return A.fc(e, key, function () { A.openItem(it); });
   }
 
+  function favoriteCard(item, small) {
+    var favorite = A.extend({}, item, {subtitleHistory: item.subtitleFavorite || null});
+    return posterCard(favorite, 'fav-' + item.type + item.id, small);
+  }
+
   function removeFromContinue(key) {
     if (!A.progress.hideFromContinue(key)) {
       A.toast('Could not update Continue Watching');
@@ -235,7 +240,7 @@
       A.lazy();
     });
     remove.setAttribute('aria-label', 'Remove from Continue Watching');
-    var saved = { type: c.type, id: c.id, title: c.title, poster: c.poster, year: c.year, rating: c.rating, badges: c.badges };
+    var saved = A.extend({}, c, {subtitleHistory: c.subtitleHistory || null});
     var heart = A.fc(h('span', 'cw-fav'), key + '-fav', function () {
       var on = A.fav.toggle(saved);
       showSaved(on);
@@ -291,8 +296,9 @@
     };
     e.onblurx = A.cancelTrackPreview;
     return A.fc(e, key, function () {
-      if (c.type === 'series') A.playSeries({ id: c.id, title: c.title, poster: c.poster, backdrop: c.backdrop }, c.epId);
-      else A.playMovie(c, true);
+      var item = A.extend({}, c, {subtitleHistory: c.subtitleHistory || null});
+      if (c.type === 'series') A.playSeries(item, c.epId);
+      else A.playMovie(item, true);
     });
   }
 
@@ -329,6 +335,10 @@
     var activation = A.startupNow ? A.startupNow() : null;
     var item = { kind: 'movie', id: m.id, ext: m.ext, title: m.title, year: m.year, imdbId: m.imdbId, badges: m.badges, sub: [m.year, A.fmtDuration(m.durSec)].filter(Boolean).join(' · '),
       poster: m.poster, backdrop: m.backdrop, resume: resume, listing: m.listing || listingOf(m, m.id) };
+    if (detailsConflict) item.subtitleDetailsConflict = true;
+    if (m.subtitleDetailsImdb != null) item.subtitleDetailsImdb = m.subtitleDetailsImdb;
+    if (m.subtitleDetailsTitles) item.subtitleDetailsTitles = m.subtitleDetailsTitles;
+    if (m.subtitleHistory !== undefined) item.subtitleHistory = m.subtitleHistory;
     if (pickedCopy) item.pickedCopy = true;
     if (pickedCopy && detailsConflict) item.detailsConflict = true;
     // The listing's grouping-only IMDb ID, so recovery reads the chosen copy
@@ -339,12 +349,16 @@
     R.go('player', { activation: activation, item: item });
   };
 
-  // What the catalog listing itself states, for the identity of a decoded
-  // size (A.sizeIdentity) only: Details may show another title or year.
+  // Keep the catalog listing's evidence for decoded sizes and automatic
+  // subtitles. Details may show other metadata.
   // It is never stored or sent as it is.
   function listingOf(item, id) {
-    return { id: id, title: item.title, year: item.year, ext: item.ext, imdbId: item.imdbId, versionImdb: item.versionImdb,
+    var listing = { id: id, title: item.title, year: item.year, ext: item.ext, imdbId: item.imdbId, versionImdb: item.versionImdb,
       yearConflict: item.yearConflict, imdbConflict: item.imdbConflict };
+    var cut = A.subtitleRelease && A.subtitleRelease.cut(item, true);
+    if (cut) listing.subtitleCut = cut;
+    if (item.seriesPart) listing.seriesPart = true;
+    return listing;
   }
 
   A.playLive = function (ch, list) {
@@ -380,10 +394,14 @@
       var qi = 0;
       if (epId != null) for (var i = 0; i < q.length; i++) if (String(q[i].id) === String(epId)) qi = i;
       var ep = q[qi];
+      var listing = s.listing || listingOf(s, s.id), found = {};
+      var conflict = A.movieRatings && A.movieRatings.detailsConflict && A.movieRatings.detailsConflict(listing, info, found);
       R.go('player', {
         activation: activation,
         item: { kind: 'series', id: ep.id, ext: ep.ext, title: s.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
-          seriesId: s.id, listing: s.listing || listingOf(s, s.id), season: ep.season, epNum: ep.num, epTitle: ep.title, poster: s.poster, backdrop: s.backdrop, resume: !fromStart },
+          seriesId: s.id, listing: listing, subtitleDetailsImdb: found.imdb, subtitleDetailsConflict: conflict,
+          subtitleHistory: s.subtitleHistory, subtitleDetailsTitles: [(info.info || {}).name],
+          season: ep.season, epNum: ep.num, epTitle: ep.title, poster: s.poster, backdrop: s.backdrop, resume: !fromStart },
         queue: q, qi: qi
       });
     }
@@ -620,7 +638,7 @@
         });
         var bInfo = A.fc(h('span', 'btn', A.icon.info + 'Detaylar'), 'hero-info', function () { A.openItem(it); });
         var bFav = hero.fav = A.fc(h('span', 'btn round' + (fav ? ' on' : ''), fav ? A.icon.heartFill : A.icon.heart), 'hero-fav', function () {
-          var on = A.fav.toggle(it);
+          var on = A.fav.toggle(A.extend({}, it, {listing: listingOf(it, it.id)}));
           bFav.innerHTML = on ? A.icon.heartFill : A.icon.heart;
           bFav.classList.toggle('on', on);
           A.toast(on ? 'Listeme eklendi' : 'Listemden çıkarıldı');
@@ -668,7 +686,7 @@
         if (focusedKey && focusedKey.indexOf('hero-') === 0) F.set(F.byKey(focusedKey), { noScroll: true });
       }
 
-      function favCard(f) { return posterCard(f, 'fav-' + f.type + f.id, false); }
+      function favCard(f) { return favoriteCard(f, false); }
 
       // Update My List in place after a Continue Watching heart changes it.
       // Existing cards are reused so the row keeps its remembered tile.
@@ -906,13 +924,19 @@
         for (var j = 0; j < btns.children.length; j++) btns.children[j].setAttribute('data-top', '1');
       }
 
+      function metaHtml(parts) {
+        return parts.filter(Boolean).map(function (part) {
+          return part.nt ? '<span class="nt">' + esc(part.nt) + '</span>' : esc(part);
+        }).join('<span class="sep"></span>');
+      }
+
       // The header stays in normal flow, so rows below it start after its
       // real height. Its minimum height preserves the usual layout.
       function head(title, metaParts, badges, plot, extra) {
         return '<div style="position:absolute; left:110px; top:64px; font-size:26px; color:#c9cdd4">' + A.icon.back + ' ' + (base.catName ? '<span class="nt">' + esc(base.catName) + '</span>' : esc(p.type === 'movie' ? 'Filmler' : 'Diziler')) + '</div>' +
           '<div class="dhead' + (p.type === 'movie' ? '' : ' series') + '">' +
           '<h1 class="t-hero clamp2 nt">' + esc(title) + '</h1>' +
-          '<div class="meta" style="margin:22px 0 18px">' + metaParts.filter(Boolean).map(function (x) { return x.nt ? '<span class="nt">' + esc(x.nt) + '</span>' : esc(x); }).join('<span class="sep"></span>') + '</div>' +
+          '<div class="meta" style="margin:22px 0 18px">' + metaHtml(metaParts) + '</div>' +
           '<div class="badges">' + badges.map(function (b) { return '<span class="badge' + (b === 'Netflix' || b === 'Marvel' ? ' acc' : '') + '">' + esc(b) + '</span>'; }).join('') + '<span class="langbox"></span></div>' +
           '<p class="plot clamp3 nt" style="margin-top:8px">' + esc(plot || '') + '</p>' + (extra || '') +
           '<div class="dbtns" style="margin-top:30px"></div></div>';
@@ -920,14 +944,15 @@
 
       function renderMovie(d) {
         var i = d.info, md = d.movie_data || {};
-        // A chosen copy checks every ID and year in Details and its listing
-        // before they collapse; a conflict blocks only recovery offers.
+        // Check conflicting IDs and years before the Details display
+        // collapses them. Recovery still uses this check only for a picked copy.
         var found = {imdb:''};
-        var conflict = !!p.pickedCopy && A.movieRatings.detailsConflict(base, d, found);
+        var conflict = A.movieRatings.detailsConflict && A.movieRatings.detailsConflict(base, d, found);
         var c = A.clean(md.name || i.name || base.title);
         var ratingItem = A.movieRatings.fromDetails(base, d);
         var it = A.extend({}, base, { type: 'movie', id: p.id, title: c.title || base.title, year: ratingItem.year || base.year,
           imdbId: ratingItem.imdbId, listing: listingOf(base, p.id),
+          subtitleDetailsImdb: found.detailsImdb, subtitleDetailsTitles: [i.name, md.name],
           ext: md.container_extension || base.ext, poster: i.cover_big || i.movie_image || base.poster, backdrop: (i.backdrop_path || [])[0] || base.backdrop,
           durSec: +i.duration_secs || 0, rating: c.rating || (i.rating ? (+i.rating).toFixed(1) : base.rating), badges: c.badges.length ? c.badges : (base.badges || []) });
         if (it.backdrop) bg.style.backgroundImage = 'url("' + A.img(it.backdrop, 'w1280') + '")';
@@ -937,7 +962,9 @@
         var extra = '<div class="kv">' +
           (i.cast ? '<div><b>Oyuncular</b><span class="clamp2 nt">' + esc(i.cast) + '</span></div>' : '') +
           (i.director ? '<div><b>Yönetmen</b><span class="nt">' + esc(i.director) + '</span></div>' : '') + '</div>';
-        body.innerHTML = head(it.title, [it.year, A.fmtDuration(it.durSec || i.duration), i.genre ? { nt: i.genre } : '', it.rating ? '★ ' + it.rating : ''], badges, i.plot || i.description, extra) +
+        var metaParts = [it.year, A.fmtDuration(it.durSec || i.duration), i.genre ? { nt: i.genre } : ''];
+        var providerRating = it.rating ? '★ ' + it.rating : '';
+        body.innerHTML = head(it.title, metaParts.concat(providerRating), badges, i.plot || i.description, extra) +
           '<div class="similar dlower"></div>';
         var meta = A.$('.meta', body);
         if (A.movieRatings.enabled()) {
@@ -952,10 +979,9 @@
                 if (deferred || retries++ === 0) setTimeout(loadRatings, deferred ? 60 : Math.max(0, retryAt - Date.now()));
                 return;
               }
-              var parts = [it.year, A.fmtDuration(it.durSec || i.duration), i.genre].concat(value ? ratingLabels(value, false) : [it.rating && '★ ' + it.rating, 'Ratings unavailable']);
-              meta.innerHTML = parts.filter(Boolean).map(function (part) {
-                return '<span class="nt">' + esc(part) + '</span>';
-              }).join('<span class="sep"></span>');
+              var ratings = value ? ratingLabels(value, false) : [providerRating, 'Ratings unavailable'];
+              meta.innerHTML = metaHtml(metaParts.concat(ratings));
+              translate(meta);
               keepFocusVisible();
             }, active, true);
             if (!started) setTimeout(loadRatings, 300);
@@ -969,7 +995,7 @@
         // The saved place stays until the player sees the new start advance.
         if (resumable) btns.appendChild(btn(A.icon.replay, 'Baştan izle', 'd-restart', function () { A.playMovie(it, false, p.pickedCopy, conflict, found.imdb); }));
         if (i.youtube_trailer) btns.appendChild(trailerBtn(i.youtube_trailer));
-        btns.appendChild(favBtn(it));
+        btns.appendChild(favBtn(A.extend({}, it, {subtitleDetailsConflict: conflict})));
         addRemoveButton(btns, 'm' + it.id);
         anchorActions(btns);
         var source = movieResumeSource(it, resumeAt, p.pickedCopy);
@@ -1015,7 +1041,10 @@
           btns.appendChild(btn(A.icon.play, 'İzle · ' + first.season + '. Sezon ' + first.num + '. Bölüm', 'd-play', function () { A.playSeries(s, first.id, false, d); }, 'acc'));
         }
         if (info.youtube_trailer) btns.appendChild(trailerBtn(info.youtube_trailer));
-        btns.appendChild(favBtn(s));
+        var found = {};
+        var conflict = A.movieRatings && A.movieRatings.detailsConflict && A.movieRatings.detailsConflict(s.listing, d, found);
+        btns.appendChild(favBtn(A.extend({}, s, {subtitleDetailsImdb: found.imdb, subtitleDetailsConflict: conflict,
+          subtitleDetailsTitles: [info.name]})));
         addRemoveButton(btns, 's' + s.id);
         anchorActions(btns);
         var target = cont || first;
@@ -1645,7 +1674,7 @@
         '<h1 class="t-l" style="margin:60px 0 30px">Listem</h1><div class="grid"></div></div></div>';
       var grid = A.$('.grid', el);
       if (!favs.length) grid.innerHTML = '<div class="empty">Listen boş. Bir film ya da dizinin detayında kalp düğmesine basarak ekleyebilirsin.</div>';
-      favs.forEach(function (f) { grid.appendChild(posterCard(f, 'fav-' + f.type + f.id, true)); });
+      favs.forEach(function (f) { grid.appendChild(favoriteCard(f, true)); });
     }
   };
 
@@ -2120,6 +2149,8 @@
             function () { return A.prefs.audio; }, function (v) { A.prefs.audio = v; A.savePrefs(); }, 'set-audio'));
           panel.appendChild(segRow('Tercih edilen altyazı', 'Önce dosyanın içinde aranır', langOpts(A.prefs.sub, [A.homeLang, 'en', 'off']),
             function () { return A.prefs.sub; }, function (v) { A.prefs.sub = v; A.savePrefs(); }, 'set-sub'));
+          panel.appendChild(toggleRow('İngilizce altyazıları otomatik bul', 'İngilizce tercih edildiğinde, ses İngilizce olsa bile altyazı açılır. Gerekirse oynatma başladıktan sonra OpenSubtitles kullanılır.',
+            function () { return A.prefs.autoEnglishSubtitles; }, function (v) { A.prefs.autoEnglishSubtitles = v; A.savePrefs(); }, 'set-auto-en-subs'));
           panel.appendChild(toggleRow('Ses altyazı dilindeyse altyazıyı kapat', 'Dublajlı izlerken altyazı açılmaz',
             function () { return A.prefs.subOffWithTrAudio; }, function (v) { A.prefs.subOffWithTrAudio = v; A.savePrefs(); }, 'set-subofftr'));
           panel.appendChild(h('div', 'empty', 'İzlerken Ses ve Altyazı düğmeleriyle dili her zaman değiştirebilirsin. Sarı tuş sesi, mavi tuş altyazıyı hızlıca değiştirir. Bir dizide yaptığın seçim sonraki bölümlerde de uygulanır.'));
