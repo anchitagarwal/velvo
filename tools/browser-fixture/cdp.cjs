@@ -2,7 +2,10 @@
 // Minimal headless Chrome driver for offline fixtures, with no dependencies.
 // Name resolution fails for every host and all proxied traffic goes to a
 // closed local port. Any request that is not a local file is counted, never
-// recorded, so no address appears in output.
+// recorded, so no address appears in output. loopback lists the ports on
+// 127.0.0.1 a fixture may reach: servers it started itself. Chrome connects to
+// nothing else, any other port on this machine included, and counts it as
+// external. Requests to these ports and the bytes they bring are counted.
 const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -12,14 +15,15 @@ const CANDIDATES = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Co
   '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].filter(Boolean);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function launch({width = 1920, height = 1080} = {}) {
+async function launch({width = 1920, height = 1080, loopback = []} = {}) {
+  if (!Array.isArray(loopback) || !loopback.every(port => Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('loopback takes port numbers.');
   const executable = CANDIDATES.find(candidate => fs.existsSync(candidate));
   if (!executable) throw new Error('Chrome was not found. Set CHROME_PATH.');
   if (typeof WebSocket !== 'function') throw new Error('This Node.js version has no WebSocket client.');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'velvo-fixture-'));
   const child = spawn(executable, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
     '--remote-debugging-port=0', '--user-data-dir=' + profile, `--window-size=${width},${height}`, '--force-device-scale-factor=1',
-    '--allow-file-access-from-files', '--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9',
+    '--allow-file-access-from-files', '--host-resolver-rules=' + loopback.map(port => `MAP 127.0.0.1:${port} 127.0.0.1:${port}, `).join('') + 'MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9',
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions',
     '--disable-default-apps', '--no-pings', 'about:blank'], {stdio: 'ignore'});
   const portFile = path.join(profile, 'DevToolsActivePort');
@@ -46,9 +50,17 @@ async function launch({width = 1920, height = 1080} = {}) {
   const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
   const page = (method, params) => send(method, params, sessionId);
   let external = 0;
+  const local = new Map(loopback.map(port => [port, {requests:0, bytes:0}])), owners = new Map();
   listeners.push(message => {
-    if (message.sessionId !== sessionId || message.method !== 'Network.requestWillBeSent') return;
-    if (!/^(?:file|data|about|blob):/i.test(message.params.request.url)) external++;
+    if (message.sessionId !== sessionId) return;
+    if (message.method === 'Network.dataReceived') {
+      const owner = owners.get(message.params.requestId);
+      if (owner) owner.bytes += message.params.dataLength;
+    }
+    if (message.method !== 'Network.requestWillBeSent') return;
+    const {url} = message.params.request, port = /^http:\/\/127\.0\.0\.1:(\d+)\//.exec(url), known = port && local.get(+port[1]);
+    if (known) { known.requests++; owners.set(message.params.requestId, known); }
+    else if (!/^(?:file|data|about|blob):/i.test(url)) external++;
   });
   await page('Network.enable');
   await page('Page.enable');
@@ -112,7 +124,7 @@ async function launch({width = 1920, height = 1080} = {}) {
     child.kill();
     fs.rmSync(profile, {recursive: true, force: true});
   }
-  return {evaluate, waitFor, key, move, click, wheel, screenshot, open, close, externalCount: () => external, realStorageCount, sleep};
+  return {evaluate, waitFor, key, move, click, wheel, screenshot, open, close, externalCount: () => external, loopbackTraffic: port => Object.assign({}, local.get(port)), realStorageCount, sleep};
 }
 
 module.exports = {launch, sleep};

@@ -10,8 +10,11 @@ const MKV = {
   SEEK_HEAD: 0x114d9b74, SEEK: 0x4dbb, SEEK_ID: 0x53ab, SEEK_POSITION: 0x53ac,
   CLUSTER: 0x1f43b675, CUES: 0x1c53bb6b, CUE_POINT: 0xbb, CUE_TIME: 0xb3,
   CUE_POSITIONS: 0xb7, CUE_TRACK: 0xf7, CUE_CLUSTER: 0xf1, CUE_REFERENCE: 0xdb,
-  CUE_CODEC_STATE: 0xea
+  CUE_CODEC_STATE: 0xea, CUE_DURATION: 0xb2,
+  FLAG_FORCED: 0x55aa, TRACK_SCALE: 0x23314f, TRACK_OFFSET: 0x537f
 };
+const SUBTITLE = 17;
+const MAX_TIMING_TRACKS = 32, MAX_TRACK_TIMES = 16000, MAX_TIMES = 48000, MAX_MS = 360000000;
 
 function requireIndex(condition) {
   if (!condition) throw new Error('Invalid Matroska cue index');
@@ -216,4 +219,89 @@ function mkvOffset(bytes, info, seconds, total) {
   }
 }
 
-module.exports = {mkvInfo, mkvOffset};
+// The subtitle tracks of a header mkvInfo accepted. Forced tracks hold only a
+// few lines, and a track with its own scale or offset is not on the clock the
+// index uses. total counts every subtitle track, usable or not.
+function subtitleTracks(bytes, total) {
+  const ebml = element(bytes, 0, bytes.length);
+  let segment = element(bytes, ebml.end, bytes.length, total);
+  while (segment.id === MKV.VOID) segment = element(bytes, segment.end, bytes.length, total);
+  const usable = new Map();
+  let count = 0;
+  for (let offset = segment.start; offset < Math.min(segment.end, bytes.length);) {
+    const child = element(bytes, offset, bytes.length, segment.end);
+    if (child.id === MKV.CLUSTER) break;
+    if (child.id === MKV.TRACKS) {
+      for (const entry of children(bytes, child)) {
+        if (entry.id !== MKV.TRACK_ENTRY) continue;
+        const found = fields(bytes, entry, [MKV.TRACK_TYPE, MKV.TRACK_NUMBER, MKV.FLAG_FORCED, MKV.TRACK_SCALE, MKV.TRACK_OFFSET]);
+        if (uint(bytes, found[MKV.TRACK_TYPE]) !== SUBTITLE) continue;
+        count++;
+        if (found[MKV.FLAG_FORCED] && uint(bytes, found[MKV.FLAG_FORCED]) || found[MKV.TRACK_SCALE] || found[MKV.TRACK_OFFSET] ||
+            usable.size === MAX_TIMING_TRACKS) continue;
+        usable.set(uint(bytes, found[MKV.TRACK_NUMBER]), []);
+      }
+    }
+    offset = child.end;
+  }
+  return {count, usable};
+}
+
+// When the captions of each subtitle track are on screen, from an index that
+// is already in memory: numbers only, no text and no positions in the file.
+// cues starts at info.cuesOffset and must hold the whole index. A track with
+// a caption whose duration the index omits is left out. Resolves to {status}
+// and, for 'ok', tracks as [{track, times:[startMs, endMs, ...]}]. Yields to
+// the media transfer regularly, and ends early once stopped() is true.
+async function mkvSubtitleTimes(header, cues, info, total, stopped) {
+  try {
+    const {count, usable} = subtitleTracks(header, total);
+    if (!count) return {status: 'no-tracks'};
+    const index = element(cues, 0, cues.length);
+    requireIndex(index.id === MKV.CUES && !index.unknown && index.end <= MAX_INDEX_SIZE);
+    let work = 0, kept = 0;
+    for (const point of children(cues, index)) {
+      if (++work >= 256) {
+        work = 0;
+        await new Promise(resolve => setImmediate(resolve));
+        if (stopped()) return {status: 'stopped'};
+      }
+      if (point.id !== MKV.CUE_POINT) continue;
+      let time = null;
+      const positions = [];
+      for (const field of children(cues, point)) {
+        if (field.id === MKV.CUE_TIME) {
+          requireIndex(time === null);
+          time = uint(cues, field);
+        } else if (field.id === MKV.CUE_POSITIONS) {
+          requireIndex(positions.length < 256);
+          positions.push(field);
+        }
+      }
+      requireIndex(time !== null);
+      work += positions.length;
+      for (const position of positions) {
+        const found = fields(cues, position, [MKV.CUE_TRACK, MKV.CUE_DURATION]);
+        const track = uint(cues, found[MKV.CUE_TRACK]), times = usable.get(track);
+        if (!times) continue;
+        const duration = found[MKV.CUE_DURATION] ? uint(cues, found[MKV.CUE_DURATION]) : 0;
+        const start = Math.round(time * info.secondsPerTick * 1000);
+        const end = Math.round((time + duration) * info.secondsPerTick * 1000);
+        if (!(end > start) || end > MAX_MS || times.length >= MAX_TRACK_TIMES * 2 || kept >= MAX_TIMES) {
+          kept -= times.length / 2;
+          usable.delete(track);
+          continue;
+        }
+        times.push(start, end);
+        kept++;
+      }
+    }
+    const tracks = [];
+    usable.forEach((times, track) => { if (times.length) tracks.push({track, times}); });
+    return tracks.length ? {status: 'ok', tracks} : {status: 'no-times'};
+  } catch (error) {
+    return {status: 'invalid'};
+  }
+}
+
+module.exports = {mkvInfo, mkvOffset, mkvSubtitleTimes};

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Offline fixture for speech sync: a real video element plays a synthetic film through the real relay, and the app scripts decode its AAC with WebCodecs. The app itself loads none of this. See run-speech-sync.cjs. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo speech sync fixture</title>
+</head>
+<body>
+<video id="video" muted></video>
+<script>var App = {creds: {}, profileId: 'p1', lang: 'en'};</script>
+<script src="../../app/js/speech-activity.js"></script>
+<script src="../../app/js/speech-sync.js"></script>
+<script>
+(function () {
+  'use strict';
+  var A = App, video = document.getElementById('video');
+  // The harness hands over what the capture collected. This transport exists
+  // only here: the app has none.
+  function source(harness) {
+    return function (on, options) {
+      var closed = false, stop = new AbortController();
+      function tell(what) { fetch(harness + what, {method: 'POST'}).catch(function () {}); }
+      fetch(harness + '/watch?window=' + options.window + '&period=' + options.period, {signal: stop.signal}).then(function (response) {
+        var reader = response.body.getReader(), text = '', decode = new TextDecoder();
+        function bytes(value) { return Uint8Array.from(atob(value), function (c) { return c.charCodeAt(0); }); }
+        (function next() {
+          reader.read().then(function (part) {
+            if (closed || part.done) return;
+            text += decode.decode(part.value, {stream: true});
+            var lines = text.split('\n');
+            text = lines.pop();
+            lines.forEach(function (line) {
+              var event = JSON.parse(line);
+              if (closed) return;
+              if (event.start) { event.start.description = bytes(event.start.description); on.onStart(event.start); }
+              else if (event.batch) {
+                event.batch.units.forEach(function (unit) { unit.data = bytes(unit.data); });
+                event.batch.release = function () { tell('/release/' + event.id); };
+                on.onBatch(event.batch);
+              } else if (event.drop) on.onDrop(event.drop, event.reason);
+              else if (event.end) on.onEnd(event.end);
+            });
+            next();
+          }, function () {});
+        }());
+      }, function () {});
+      return {stop: function () { if (!closed) { closed = true; stop.abort(); tell('/stop'); } }, skip: function () { tell('/skip'); }};
+    };
+  }
+  var stalls = 0;
+  window.__play = function (url) {
+    video.addEventListener('playing', function () { video.addEventListener('waiting', function () { if (!video.ended) stalls++; }); }, {once: true});
+    video.src = url;
+    return video.play().then(function () { return true; });
+  };
+  window.__heard = [];
+  window.__compare = function (harness, container, cues, plan) {
+    var proof = A.speechSync.proof, decode = A.speechActivity.decode;
+    proof.selection = proof.clock = proof.speech = true; // for this page only
+    A.speechActivity.decode = function (config, on) {
+      return decode(config, {done: function (window_) {
+        window.__heard.push({start: window_.start, step: window_.step, state: window_.state, cost: window_.cost, active: Array.prototype.join.call(window_.active, '')});
+        on.done(window_);
+      }, fail: function (reason) { window.__heard.push({failed: reason}); on.fail(reason); }});
+    };
+    window.__cancel = A.speechSync.find(cues, {video: video, container: container, source: source(harness), plan: plan}, function (result) { window.__result = result; });
+  };
+  window.__state = function () {
+    var quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+    return {time: video.currentTime, ended: video.ended, stalls: stalls, ready: video.readyState, error: video.error && video.error.code, dropped: quality.droppedVideoFrames, frames: quality.totalVideoFrames,
+      heard: window.__heard.length, result: window.__result || null};
+  };
+  window.__ready = true;
+}());
+</script>
+</body>
+</html>

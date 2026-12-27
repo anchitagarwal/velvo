@@ -392,6 +392,7 @@
     if (P.offsetTrack !== track) {
       P.offsetTrack = track;
       P.subOffset = 0;
+      P.syncUndo = null;
     }
     return P.subOffset / 10;
   }
@@ -401,6 +402,42 @@
     if (P.subSel === -1) return 'off';
     if (P.stopOverlay && P.stopOverlay.setOffset) return 'ready';
     return P.recovery ? 'reconnecting' : 'native';
+  }
+
+  // Compares the downloaded captions on screen with the subtitle tracks of
+  // this very copy, only when asked. MP4 tracks and MKV tracks used before
+  // have their times in memory. For other MKV tracks the relay reads them
+  // from the index it holds. None of this opens a connection to the provider.
+  // cb gets a result of A.subtitleSync.find or the reason there is nothing to
+  // compare with. Returns a function that cancels it.
+  function syncTiming(cues, cb) {
+    var probe = P.probe, cancel = null, stopped = false;
+    var tracks = probe ? probe.subs.filter(function (track) { return !track.forced; }) : [];
+    var timer = setTimeout(function () {
+      if (!probe) cb({state: 'pending'});
+      else if (probe.status !== 'tamam') cb({state: 'unread'});
+      else if (!probe.subs.length) cb({state: 'no-tracks'});
+      else if (probe.container === 'mkv' && P.usingRelay && P.relayUrl && A.readRelaySubtitleTimes &&
+          tracks.some(function (track) { return !track.mkvIndex; })) {
+        var read = A.readRelaySubtitleTimes(P.relayUrl, compare);
+        cancel = cancel || read; // an answer may come before it returns
+      } else compare('missing', {});
+    }, 0);
+    function compare(status, lists) {
+      if (stopped || P.probe !== probe) return;
+      var loadable = false;
+      var times = tracks.map(function (track) {
+        loadable = loadable || !!(probe.mkv && probe.mkv.cuesOffset !== null && track.number && !track.nativeOnly && A.supportsMkvText(track.codec));
+        return track.samples || track.mkvIndex && track.mkvIndex.samples || track.number && lists[track.number];
+      }).filter(function (list) { return list && list.length; });
+      if (!times.length) { cb({state: status === 'pending' ? 'pending' : status === 'missing' && loadable ? 'missing' : 'no-times'}); return; }
+      cancel = A.subtitleSync.find(cues, times, P.v.duration, cb);
+    }
+    return function () {
+      stopped = true;
+      clearTimeout(timer);
+      if (cancel) cancel();
+    };
   }
 
   function openTiming() {
@@ -414,13 +451,27 @@
     // Hides the other controls and lifts the captions above the panel.
     P.el.classList.add('timing');
     P.okUsed = true;
+    var external = P.subSel === EXTERNAL_SUBTITLE && !!A.subtitleSync, cues = P.externalCues;
     P.timing = A.subtitleTiming.open(P.el, P.subOffset, {
+      sync: external ? function (cb) {
+        return syncTiming(cues, function (result) { if (live() && P.externalCues === cues) cb(result); });
+      } : null,
+      undo: external && P.syncUndo ? function () {
+        if (live() && P.syncUndo) {
+          P.subOffset = P.syncUndo.value;
+          P.syncUndo = null;
+          overlay.setOffset(P.subOffset / 10);
+        }
+        return P.subOffset;
+      } : null,
       // Text not read yet waits for Keep: only a kept offset moves the reads.
       preview: function (tenths) {
         if (live()) overlay.preview(tenths / 10, function (missing) { if (P.timing) P.timing.missing(missing); });
       },
-      keep: function (tenths) {
+      keep: function (tenths, synced) {
         if (live()) {
+          // Undo takes back the last change if automatic sync made it.
+          if (tenths !== P.subOffset) P.syncUndo = synced ? {value: P.subOffset} : null;
           P.subOffset = tenths;
           A.toast(A.t('Altyazı zamanlaması') + ': ' + A.subtitleTiming.describe(tenths));
         }
@@ -1707,6 +1758,7 @@
   function closeVodRelay() {
     if (P.closeRelay) P.closeRelay();
     P.closeRelay = null;
+    P.relayUrl = null;
     P.usingRelay = false;
   }
 
@@ -1897,6 +1949,7 @@
     P.subRequest = (P.subRequest || 0) + 1;
     P.offsetTrack = null;
     P.subOffset = 0;
+    P.syncUndo = null;
     P.leaving = false;
     P.startingMedia = true;
     P.resumeDone = false;
@@ -1962,6 +2015,7 @@
     function startVideo(relayUrl) {
       if (!current()) return;
       P.usingRelay = !!relayUrl;
+      P.relayUrl = relayUrl || null;
       if (P.stopStats && P.stopStats.sourceAttached) P.stopStats.sourceAttached(!!relayUrl);
       if (relayUrl) A.log('VOD relay active');
       P.v.src = relayUrl || url;

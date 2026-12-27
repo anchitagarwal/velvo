@@ -52,7 +52,7 @@ var App = (function () {
   };
   window.__sahneLogs = logs;
   window.onerror = function (msg, src, line) {
-    var file = /(?:^|\/)((?:core|screens|player|i18n|external-subtitles|mkv-subtitles|movie-ratings|mp4|scrub|startup-stats|subtitle-overlay|subtitle-timing|vod-relay|webOSTV)\.js)(?:[?#]|$)/.exec(String(src || ''));
+    var file = /(?:^|\/)((?:core|screens|player|i18n|external-subtitles|mkv-subtitles|movie-ratings|mp4|scrub|startup-stats|subtitle-overlay|subtitle-sync|subtitle-timing|vod-relay|webOSTV)\.js)(?:[?#]|$)/.exec(String(src || ''));
     A.log('HATA @' + (file ? file[1] : 'script') + ':' + (typeof line === 'number' && isFinite(line) ? line : 0));
   };
 

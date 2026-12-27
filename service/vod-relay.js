@@ -7,7 +7,7 @@ const {randomBytes} = require('crypto');
 const {once} = require('events');
 const {startupIndex} = require('./mp4-startup');
 const {resumeOffset, resumeKeyframe} = require('./mp4-resume');
-const {mkvInfo, mkvOffset} = require('./mkv-resume');
+const {mkvInfo, mkvOffset, mkvSubtitleTimes} = require('./mkv-resume');
 
 const LOOPBACK = '127.0.0.1';
 const REDIRECTS = [301, 302, 303, 307, 308];
@@ -112,6 +112,39 @@ function waitForDrain(response) {
     response.once('drain', finish);
     response.once('close', finish);
   });
+}
+
+// ---- Watching what native playback receives (see speech-capture.js)
+// A watcher sees bytes after playback got them. Whatever it does or throws,
+// delivery and teardown go on as without it, so its first failure ends it.
+
+// Ends one watcher and lets another be installed. A watcher that ended
+// before never takes a newer one with it.
+function unwatch(media, watcher) {
+  if (media.watcher === watcher) media.watcher = null;
+  if (watcher.over) return;
+  watcher.over = true;
+  try { if (watcher.capture) watcher.capture.stop(); } catch (_) { /* it is gone either way */ }
+}
+
+function show(media, from, bytes) {
+  const watcher = media.watcher;
+  try { watcher.capture.observe(from, bytes); } catch (_) { unwatch(media, watcher); }
+}
+
+// Parts of the file already in memory that may say where its media data lies:
+// the first bytes of a prepared range right after an MP4 index, and what
+// holds the Cues of a Matroska file. These are views, for use at once.
+function heldPieces(media, mp4) {
+  const pieces = [], index = media.index, ahead = media.ahead, tail = media.tail;
+  if (mp4) {
+    const end = index ? index.bytes.length : 0;
+    if (end && ahead && ahead.start === end) pieces.push({start:end, bytes:ahead.bytes.subarray(0, Math.min(64, ahead.next - end))});
+  } else {
+    if (index) pieces.push({start:0, bytes:index.bytes});
+    if (tail && tail.done && !tail.closed) pieces.push({start:tail.start, bytes:tail.bytes.subarray(0, tail.next - tail.start)});
+  }
+  return pieces;
 }
 
 // Read exactly the sniff window, leaving the rest of the authorized response
@@ -505,6 +538,10 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     if (!draining) return waitForDrain(res);
     return waitForDrain(res).then(() => { leave(draining, 'drain', state); });
   }
+  // Bytes at from went to native playback.
+  function observe(from, bytes) {
+    if (media.watcher && state.native && !state.closed && (writer === res || writer.accepted)) show(media, from, bytes);
+  }
   // [from, to) was written and any backpressure has drained.
   function sent(from, to, upstream) {
     if (state.closed) return;
@@ -531,6 +568,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       state.preparedEnd = null;
       throw error;
     }
+    if (bytes) observe(from, bytes);
   }
   // The cache contains only initialized bytes through the end of moov.
   // It also covers short native header probes such as bytes=0-1.
@@ -551,6 +589,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     next = stop;
     if (!writer.write(bytes)) await drain(from);
     sent(from, stop, false);
+    observe(from, bytes);
   }
   if (state.closed) return;
   const tail = media.tail;
@@ -588,6 +627,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       settleHit();
       if (!flushed) await drain(from);
       sent(from, stop, false);
+      observe(from, bytes);
       deadline = Date.now() + 1200;
     }
     // Open native demand leaving the prepared range before its end falls
@@ -674,6 +714,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         settleHit();
         if (!flushed) await drain(from);
         sent(from, next, true);
+        observe(from, bytes);
         if (next > range.end) break;
         waiting = enter(meters(media, state, next), 'wait', state);
       }
@@ -699,6 +740,22 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     }
   }
   if (!state.closed) finish(undefined, held, next, true);
+}
+
+// The caption times of a Matroska file, from the header and index this relay
+// already holds for playback. Nothing is requested from the origin, not even
+// when they are missing: the app then says so.
+async function subtitleTimes(media, stopped) {
+  const header = media.index && media.index.bytes;
+  const info = header && mkvInfo(header, media.total);
+  if (!info) return {status: 'missing'};
+  const held = info.cuesOffset < media.index.next ? {start:0, next:media.index.next, bytes:header, done:true} : media.tail;
+  if (!held) return {status: 'missing'};
+  const cues = held.bytes.subarray(Math.max(0, info.cuesOffset - held.start), held.next - held.start);
+  // The element's own size tells whether all of it has arrived.
+  const result = held.next - info.cuesOffset < 12 ? {status: 'invalid'} : await mkvSubtitleTimes(header, cues, info, media.total, stopped);
+  if (result.status !== 'invalid') return result;
+  return {status: held.done ? 'missing' : 'pending'};
 }
 
 async function sendRange(res, origin, range, media, state, onResume) {
@@ -836,7 +893,36 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     if (probe.warmSeconds > 30 && !resume) return;
     prepareAhead(origin, media, userAgent, resume).catch(() => cancelAhead(media));
   }
+  // The current pass over the index, shared by requests that overlap. It
+  // ends with the last of them, and a later request starts a new one.
+  let times = null;
+  function sendTimes(res) {
+    const state = {closed:false};
+    let job = times;
+    function end() { if (times === job) times = null; }
+    if (!job) {
+      job = times = {readers:0};
+      job.result = type === 'video/x-matroska' ? subtitleTimes(media, () => probe.closed || !job.readers) : Promise.resolve({status:'missing'});
+    }
+    job.readers++;
+    clients.set(res, state);
+    res.on('close', () => {
+      state.closed = true;
+      clients.delete(res);
+      if (!--job.readers) end();
+    });
+    job.result.catch(() => ({status:'missing'})).then(result => {
+      end();
+      if (state.closed) return;
+      const body = Buffer.from(JSON.stringify(result));
+      res.writeHead(200, {'Access-Control-Allow-Origin':'null', 'Content-Type':'application/json',
+        'Content-Length':body.length, 'Cache-Control':'no-store'});
+      res.end(body);
+    });
+  }
   const server = http.createServer((req, res) => {
+    // Never falls through to the media: no range and no origin request.
+    if (req.url === route + '/subtitle-times' && req.method === 'GET') { sendTimes(res); return; }
     if (req.url !== route || !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       res.writeHead(404).end();
       return;
@@ -915,8 +1001,32 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     indexInitialBytes,
     mediaTotalBytes: media.total,
     url: 'http://' + LOOPBACK + ':' + server.address().port + route,
+    // For tests and measurement only: the service never calls this. create
+    // receives what this relay holds and returns {observe, stop}. It has to
+    // call detach once it ends by itself, so that another can follow. One at
+    // a time: null when one is installed, or when this one was refused.
+    watch(create) {
+      if (probe.closed || media.watcher) return null;
+      const index = media.index, mp4 = type === 'video/mp4', whole = index && (!mp4 || index.next === index.bytes.length);
+      const watcher = media.watcher = {capture:null, over:false};
+      let capture = null, sound = false;
+      try {
+        capture = create({container:mp4 ? 'mp4' : 'mkv', header:whole ? index.bytes : null, total:media.total,
+          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4), detach:() => unwatch(media, watcher)});
+        // Looking at what it returned may throw as well.
+        sound = !!capture && typeof capture.observe === 'function' && !watcher.over;
+      } catch (_) { /* refused below */ }
+      if (sound) {
+        watcher.capture = capture;
+        return capture;
+      }
+      unwatch(media, watcher);
+      try { if (capture) capture.stop(); } catch (_) { /* it was never installed */ }
+      return null;
+    },
     close() {
       probe.closed = true;
+      if (media.watcher) unwatch(media, media.watcher);
       discardInitial(media);
       cancelAhead(media);
       if (media.tail) {
