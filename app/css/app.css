@@ -326,6 +326,12 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .pbtn.big { width: 100px; height: 100px; line-height: 100px; border-radius: 50px; }
 .pbtn.big svg { width: 46px; height: 46px; }
 .pbtn.focus { background: #fff; color: #0a0b0f; transform: scale(1.08); }
+/* Icon-only Play from beginning, the first control: its name shows below it, left-aligned, while focused or hovered. */
+.pbtn.restart { position: relative; }
+.pbtn.restart::after { content: attr(aria-label); position: absolute; left: 0; top: 100%; margin-top: 6px;
+  height: 34px; line-height: 34px; padding: 0 14px; border-radius: 17px; background: rgba(20,21,26,.92); color: #fff;
+  font-size: 20px; font-weight: 600; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity .15s; }
+.pbtn.restart.focus::after { opacity: 1; }
 .ppop { position: absolute; bottom: 168px; width: 600px; background: rgba(20,21,26,.97); border: 2px solid rgba(255,255,255,.08); border-radius: 22px; padding: 14px 16px 18px; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
 .ph2 { font-size: 22px; font-weight: 700; letter-spacing: 1px; color: #8f95a0; margin: 12px 20px 10px; text-transform: uppercase; }
 .opt { height: 68px; line-height: 68px; padding: 0 22px; border-radius: 14px; font-size: 28px; color: #d9dce2; white-space: nowrap; position: relative; overflow: hidden; text-overflow: ellipsis; }

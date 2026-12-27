@@ -237,7 +237,12 @@
   function build(type, list, categories, state) {
     var items = [], byId = Object.create(null), names = Object.create(null), categoryGenres = Object.create(null), trendingIds = Object.create(null);
     var genreLists = Object.create(null), genreMemo = Object.create(null), latestYear = new Date().getFullYear();
-    var cachedGenres = A.cachedMediaGenres ? A.cachedMediaGenres(type) : {};
+    // Every cached Details of this type, read once: their genres and any
+    // categories they name join the listing's own on the first build. They
+    // are kept apart from the listing's genres so later Details replace
+    // them, omissions included.
+    var details = Object.create(null);
+    (A.mediaDetailsEvidence ? A.mediaDetailsEvidence(type, true) : []).forEach(function (entry) { details[entry.id] = entry; });
     // Series categories that name a season or episode, so a listing filed
     // under any of them, first or secondary, stays out of version groups.
     var partCats = type === 'series' ? Object.create(null) : null, anyPartCat = false, evidence = Object.create(null);
@@ -260,6 +265,7 @@
         if (!duplicate.poster) duplicate.poster = item.poster;
         if (!duplicate.backdrop) duplicate.backdrop = item.backdrop;
         mergeVersionEvidence(duplicate, item, evidence[key] || (evidence[key] = {imdb:versionImdb(duplicate) || '', year:year(duplicate)}));
+        mergeQualityEvidence(duplicate, item);
         if (partCats && !duplicate.seriesPart && (inPartCat(item) || seriesPartLabels(item))) duplicate.seriesPart = true;
         return;
       }
@@ -267,9 +273,29 @@
       if (inPartCat(item)) item.seriesPart = true;
       item.catName = names[item.cat] || item.catName || '';
       item.searchName = A.norm(item.title);
-      if (key && cachedGenres[key] && item.genre !== cachedGenres[key]) item.genre = [item.genre, cachedGenres[key]].filter(Boolean).join(' / ');
+      // The catalog position keeps genre rows in catalog order when Details
+      // add a record to them later.
+      item.listIndex = items.length;
       items.push(item);
     });
+    // extra holds, by ID, the genres Details named this session or, for
+    // records without session Details, remembered from earlier launches.
+    // listingGenre holds the listing's own genre text of records whose
+    // shown genre also carries Details text.
+    var context = {type:type, categoryGenres:categoryGenres, items:items, byId:byId, latestYear:latestYear,
+      extra:null, listingGenre:Object.create(null)};
+    // Genres learned from Details this session, then remembered genres of
+    // records whose Details were not read this session.
+    var extra = Object.create(null), memory = genreMemory(false), memoryChanged = false, created = false;
+    Object.keys(details).forEach(function (id) {
+      var item = byId[id];
+      if (!item) return;
+      extra[id] = detailGenres(details[id], categoryGenres);
+      if (!memory && !created) { memory = genreMemory(true); created = true; }
+      if (rememberGenres(memory, type, item, extra[id])) memoryChanged = true;
+    });
+    if (memory) recalledGenres(memory, type, byId, extra);
+    if (memoryChanged) saveGenreMemory(memory);
 
     // Future-dated records remain searchable by title but don't qualify
     // for discovery rows or release-year rankings.
@@ -283,17 +309,216 @@
       itemCats(item).forEach(function (id) {
         (categoryGenres[id] || []).forEach(function (genre) { genres[genre] = true; });
       });
+      var learned = item.id != null && extra[String(item.id)];
+      if (learned) learned.forEach(function (genre) { genres[genre] = true; });
       Object.keys(genres).forEach(function (genre) { genreLists[genre].push(item); });
     });
+    // The shown genre adds the Details text once the listing's own rows,
+    // duplicates included, have been read.
+    Object.keys(details).forEach(function (id) { if (byId[id]) showDetailGenre(context, byId[id], details[id]); });
+    context.extra = extra;
 
     var trending = Object.keys(trendingIds).length ? eligible.filter(function (item) {
       return itemCats(item).some(function (id) { return trendingIds[id]; });
     }) : [];
     state.rankingSources = {picks:pickYears(trending.length ? trending : eligible), genres:genreLists};
-    var catalog = rankCatalog(type, state, {items:items, latest:latestItems(eligible), trending:trending.length > 0});
-    if (type !== 'movie') state.rankingSources = null;
+    state.genreContext = context;
+    return rankCatalog(type, state, {items:items, latest:latestItems(eligible), trending:trending.length > 0});
+  }
+
+  // ---- Genres from Details that arrive after the first build
+  // Details read anywhere in the app (a Details page, the Home carousel,
+  // ratings enrichment) are marked by the API cache. The next fresh load
+  // of the catalog replaces each such record's earlier Details or
+  // remembered genres with what the new Details name: genres gained join
+  // their rows in catalog order, genres no longer named leave them unless
+  // the listing's own genre or categories still name them. Only the rows
+  // that changed are ranked again. Nothing is fetched and the list is not
+  // converted or built again.
+
+  function detailGenres(entry, categoryGenres) {
+    var genres = Object.create(null);
+    classify(entry.genre || '').forEach(function (genre) { genres[genre] = true; });
+    (entry.categories || []).forEach(function (id) {
+      (categoryGenres[id] || []).forEach(function (genre) { genres[genre] = true; });
+    });
+    return Object.keys(genres);
+  }
+
+  function listingGenreText(context, item) {
+    var id = String(item.id);
+    return Object.prototype.hasOwnProperty.call(context.listingGenre, id) ? context.listingGenre[id] : item.genre || '';
+  }
+
+  // The shown genre: the listing's own text, then the Details text.
+  function showDetailGenre(context, item, entry) {
+    var listing = listingGenreText(context, item);
+    context.listingGenre[String(item.id)] = listing;
+    item.genre = entry.genre && listing !== entry.genre ? [listing, entry.genre].filter(Boolean).join(' / ') : listing;
+  }
+
+  // Genres the listing itself names through its genre text and categories.
+  function listingGenres(context, item) {
+    var genres = Object.create(null);
+    classify(listingGenreText(context, item)).forEach(function (genre) { genres[genre] = true; });
+    itemCats(item).forEach(function (id) {
+      (context.categoryGenres[id] || []).forEach(function (genre) { genres[genre] = true; });
+    });
+    return genres;
+  }
+
+  // Position of item in a genre list kept in catalog order: index is where
+  // it is or would be inserted, found tells whether it is there.
+  function memberAt(list, item) {
+    var low = 0, high = list.length, at = item.listIndex;
+    while (low < high) {
+      var mid = (low + high) >> 1;
+      if (list[mid].listIndex < at) low = mid + 1; else high = mid;
+    }
+    return {index:low, found:list[low] === item};
+  }
+
+  function insertMember(list, item) {
+    var place = memberAt(list, item);
+    if (place.found) return false;
+    list.splice(place.index, 0, item);
+    return true;
+  }
+
+  function removeMember(list, item) {
+    var place = memberAt(list, item);
+    if (!place.found) return false;
+    list.splice(place.index, 1);
+    return true;
+  }
+
+  // Genre names whose rows gained or lost a record, or [] when none did.
+  function refreshDetails(type, state) {
+    var context = state.genreContext, sources = state.rankingSources;
+    var entries = A.mediaDetailsEvidence ? A.mediaDetailsEvidence(type, false) : [];
+    if (!entries.length || !context || !context.extra || !sources) return [];
+    var changed = Object.create(null), memory, memoryChanged = false;
+    entries.forEach(function (entry) {
+      var item = context.byId[entry.id];
+      if (!item) return;
+      var genres = detailGenres(entry, context.categoryGenres), old = context.extra[entry.id] || [];
+      showDetailGenre(context, item, entry);
+      context.extra[entry.id] = genres;
+      if (memory === undefined) memory = genreMemory(true);
+      if (rememberGenres(memory, type, item, genres)) memoryChanged = true;
+      if (year(item) > context.latestYear || typeof item.listIndex !== 'number') return;
+      var own = listingGenres(context, item), named = Object.create(null);
+      genres.forEach(function (genre) {
+        named[genre] = true;
+        if (sources.genres[genre] && insertMember(sources.genres[genre], item)) changed[genre] = true;
+      });
+      old.forEach(function (genre) {
+        if (!named[genre] && !own[genre] && sources.genres[genre] && removeMember(sources.genres[genre], item)) changed[genre] = true;
+      });
+    });
+    if (memoryChanged) saveGenreMemory(memory);
+    return Object.keys(changed);
+  }
+
+  // A cached catalog with only the named genre rows ranked again. The
+  // other rows keep their order, which the same score revision produced.
+  function rerankGenres(type, state, base, names) {
+    var sources = state.rankingSources, started = now(), entries = 0, dirty = Object.create(null), rows = Object.create(null);
+    var snapshot = type === 'movie' && A.movieRatings && A.movieRatings.rankingSnapshot ? A.movieRatings.rankingSnapshot() : null;
+    names.forEach(function (name) { dirty[name] = true; });
+    (base.genres || []).forEach(function (row) { rows[row.name] = row; });
+    var catalog = {items:base.items, latest:base.latest, trending:base.trending, picks:base.picks, genres:definitions.map(function (definition) {
+      var name = definition[0], items = sources.genres[name];
+      if (!dirty[name]) return rows[name] || null;
+      entries += items.length;
+      return items.length ? {name:name, items:order(type, items, snapshot)} : null;
+    }).filter(Boolean)};
+    state.rankMs = now() - started;
+    state.rankedEntries = entries;
     return catalog;
   }
+
+  // ---- Genres remembered across launches
+  // Genres that Details named for a record, kept for the saved Xtream
+  // account only and bounded to the most recent records. Each entry holds a
+  // hash of the record's exact cleaned title (trimmed only), year and IMDb
+  // ID, and applies only while the same ID still lists that identity: a
+  // changed letter, accent, case or punctuation mark is another identity.
+  // Records without a title and a year or IMDb ID are never remembered.
+  // M3U lists keep nothing. Provider metadata is kept for the account, not
+  // per profile. Records of earlier versions, which hashed looser titles,
+  // are discarded.
+  var GENRE_MEMORY = 'velvo_genre_evidence', GENRE_MEMORY_LIMIT = 800, GENRE_MEMORY_VERSION = 3;
+  var genreNames = Object.create(null);
+  definitions.forEach(function (definition) { genreNames[definition[0]] = true; });
+
+  function hashText(text) {
+    var a = 2166136261, b = 5381;
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charCodeAt(i);
+      a ^= c;
+      a = (a + (a << 1) + (a << 4) + (a << 7) + (a << 8) + (a << 24)) >>> 0;
+      b = ((b << 5) + b + c) >>> 0;
+    }
+    return a.toString(36) + '.' + b.toString(36);
+  }
+
+  function genreIdentity(item) {
+    var title = typeof item.title === 'string' ? item.title.trim() : '';
+    var y = year(item), imdb = versionImdb(item) || '';
+    return title && (y || imdb) && !item.yearConflict && !item.imdbConflict ? hashText(title + '|' + (y || '') + '|' + imdb) : '';
+  }
+
+  function genreMemory(create) {
+    var scope = A.store && A.accountStoreScope ? A.accountStoreScope(create) : null;
+    if (!scope) return null;
+    var record = A.store.get(GENRE_MEMORY, null);
+    if (!record || record.v !== GENRE_MEMORY_VERSION || record.scope !== scope || !record.entries || typeof record.entries !== 'object' || Array.isArray(record.entries)) {
+      record = create ? {v:GENRE_MEMORY_VERSION, scope:scope, entries:{}} : null;
+    }
+    return record;
+  }
+
+  function saveGenreMemory(record) {
+    var keys = Object.keys(record.entries);
+    keys.slice(0, Math.max(0, keys.length - GENRE_MEMORY_LIMIT)).forEach(function (key) { delete record.entries[key]; });
+    A.store.set(GENRE_MEMORY, record);
+  }
+
+  // Records what fresh Details say. Details without any genre remove an
+  // earlier entry rather than keep a stale one. True when it changed.
+  function rememberGenres(record, type, item, genres) {
+    if (!record || item.id == null) return false;
+    var key = (type === 'movie' ? 'm' : 's') + item.id, identity = genreIdentity(item), old = record.entries[key];
+    var text = genres.slice().sort().join('|');
+    if (!identity || !text) {
+      if (!old) return false;
+      delete record.entries[key];
+      return true;
+    }
+    if (old && old[0] === identity && old[1] === text) return false;
+    // Re-adding moves the entry to the newest end.
+    delete record.entries[key];
+    record.entries[key] = [identity, text];
+    return true;
+  }
+
+  // Adds remembered genres to extra for records not read this session.
+  function recalledGenres(record, type, byId, extra) {
+    var prefix = type === 'movie' ? 'm' : 's';
+    Object.keys(record.entries).forEach(function (key) {
+      if (key.charAt(0) !== prefix) return;
+      var id = key.slice(1), item = byId[id], entry = record.entries[key];
+      if (!item || extra[id] || !Array.isArray(entry) || typeof entry[0] !== 'string' || typeof entry[1] !== 'string' ||
+          entry[0] !== genreIdentity(item)) return;
+      var genres = entry[1].split('|').filter(function (name) { return genreNames[name] === true; });
+      if (genres.length) extra[id] = genres;
+    });
+  }
+
+  A.forgetGenreEvidence = function () {
+    if (A.store) A.store.set(GENRE_MEMORY, null);
+  };
 
   // The IMDb ID version grouping trusts: the record's first valid ID from
   // any IMDb field (versionImdb, set when the listing loads) or else its
@@ -317,6 +542,26 @@
     if (row.yearConflict || y && seen.year && y !== seen.year) kept.yearConflict = true;
     if (id && !seen.imdb) seen.imdb = kept.versionImdb = id;
     seen.year = seen.year || y;
+  }
+
+  // Every repeated row's quality claims stay with the kept listing for
+  // version labels, as distinct values: its resolution field values, and
+  // the quality tags of its title and badges when those differ from the
+  // first row's. Listings without repeated rows never get here.
+  function mergeQualityEvidence(kept, row) {
+    if (row.resolution) {
+      var values = kept.resolution ? kept.resolution.split(',') : [];
+      row.resolution.split(',').forEach(function (value) { if (values.indexOf(value) < 0) values.push(value); });
+      kept.resolution = values.join(',');
+    }
+    var badges = Array.isArray(row.badges) ? row.badges : [];
+    if (row.title === kept.title && badges.join('|') === (Array.isArray(kept.badges) ? kept.badges : []).join('|')) return;
+    var texts = badges.concat([releaseTags(row.title || '').tags]).map(function (text) { return ' ' + tagWords(text) + ' '; });
+    qualities.forEach(function (entry) {
+      var named = entry[2].some(function (term) { return texts.some(function (text) { return text.indexOf(' ' + term + ' ') >= 0; }); });
+      var claims = kept.qualityClaims || [];
+      if (named && claims.indexOf(entry[0]) < 0) kept.qualityClaims = claims.concat([entry[0]]);
+    });
   }
 
   // ---- Movie versions in genre results
@@ -634,25 +879,201 @@
       audio_language:item.audio_language, audioLanguages:item.audioLanguages, languages:item.languages, catName:item.catName} : item);
   }
 
+  // ---- Quality evidence for version labels
+  // A conventional tier from frame width and height, read from either side
+  // so cropped or anamorphic frames keep theirs: 1920×800 and 1440×1080 are
+  // both 1080p, 3840×1600 is 4K. Any other size, such as 2560×1440 or
+  // 7680×4320, is shown as measured rather than rounded to a tier it is
+  // not. A width alone is read against the widths only. Nonsense sizes
+  // give ''.
+  function measuredQuality(width, height) {
+    width = Math.round(+width || 0);
+    height = Math.round(+height || 0);
+    if (!(width >= 160 && width <= 16384) || height && !(height >= 90 && height <= 16384)) return '';
+    function tier(minWidth, maxWidth, minHeight, maxHeight) {
+      return width >= minWidth && width <= maxWidth && (!height || height <= maxHeight) ||
+        !!height && height >= minHeight && height <= maxHeight && width <= maxWidth;
+    }
+    if (tier(3800, 4100, 2100, 2200)) return '4K';
+    if (tier(1900, 2050, 1060, 1100)) return '1080p';
+    if (tier(1260, 1300, 700, 740)) return '720p';
+    if (width < 1260 && (!height || height < 700)) return 'SD';
+    return height ? width + '×' + height : '';
+  }
+
+  var sizeLabel = /^(\d+)×(\d+)$/;
+
+  // Sort weight of a quality: its tier's, or for a measured size the gap
+  // between the tiers it falls in.
+  function qualityScore(name) {
+    var size = sizeLabel.exec(name || '');
+    if (!size) {
+      var entry = qualities.filter(function (quality) { return quality[0] === name; })[0];
+      return entry ? entry[1] : 0;
+    }
+    var pixels = +size[1] * +size[2];
+    return pixels > 4100 * 2200 ? 5.5 : pixels > 2050 * 1100 ? 4.5 : pixels > 1300 * 740 ? 3.5 : 2.5;
+  }
+
+  // The listing's own resolution or quality fields, kept by A.toItem, as
+  // claims: named qualities are explicit, frame sizes are measurements.
+  function listedQualities(value) {
+    var listed = {explicit:[], measured:[]};
+    (typeof value === 'string' ? value.split(',') : []).forEach(function (text) {
+      var size = /^(\d{3,5})x(\d{3,5})$/.exec(text);
+      if (size) listed.measured.push(measuredQuality(size[1], size[2]));
+      else listed.explicit.push(/^(?:4K|1080p|1080i|720p|HD|SD)$/.test(text) ? text : text === '2160p' ? '4K' :
+        /^(?:576|480|360)[pi]$/.test(text) ? 'SD' : '');
+    });
+    return listed;
+  }
+
+  // HD covers 720p and 1080p. A measured size agrees only with itself. A
+  // measured 1080-line frame says nothing about scanning, so it agrees with
+  // 1080i; between explicit claims (scan) 1080p and 1080i conflict.
+  function compatibleQuality(a, b, scan) {
+    return a === b || (a === 'HD' ? /^(?:720p|1080[pi])$/.test(b) : b === 'HD' ? /^(?:720p|1080[pi])$/.test(a) :
+      !scan && /^1080[pi]$/.test(a) && /^1080[pi]$/.test(b));
+  }
+
+  // The most specific tier all claims allow, '' with none, or null when two
+  // claims conflict, as a 4K tag on a copy Details measure at 1280 wide.
+  // scan: the claims are all explicit, so their scan types must match.
+  function agreedQuality(claims, scan) {
+    var result = '';
+    for (var i = 0; i < claims.length; i++) {
+      var claim = claims[i];
+      if (!claim) continue;
+      if (!result) result = claim;
+      else if (!compatibleQuality(result, claim, scan)) return null;
+      else if (result === 'HD' || result === '1080p' && claim === '1080i') result = claim;
+    }
+    return result;
+  }
+
+  // Frame sizes of episodes: cached series Details by episode ID, with a
+  // size the TV itself decoded deciding that episode. Rows repeating an
+  // episode ID must agree. Returns the agreed tier ('' without sizes, null
+  // when episodes or rows of one episode disagree) and whether every row
+  // Details list has a valid ID (a finite number or a non-blank string,
+  // trimmed) and a size. Without
+  // Details the episodes the TV played are only samples.
+  function episodeQuality(item) {
+    var sizes = Object.create(null), rows = 0, unmeasured = false, data = A.cachedMediaDetails ? A.cachedMediaDetails('series', item.id) : null;
+    var seasons = data && data.episodes && typeof data.episodes === 'object' ? data.episodes : {};
+    Object.keys(seasons).forEach(function (season) {
+      (Array.isArray(seasons[season]) ? seasons[season] : []).forEach(function (episode) {
+        rows++;
+        var video = episode && episode.info && episode.info.video;
+        var tier = video && typeof video === 'object' ? measuredQuality(video.width, video.height) : '';
+        var id = !episode ? '' : typeof episode.id === 'number' ? isFinite(episode.id) ? String(episode.id) : '' :
+          typeof episode.id === 'string' ? episode.id.trim() : '';
+        if (!id) { unmeasured = true; return; }
+        (sizes[id] || (sizes[id] = [])).push(tier);
+      });
+    });
+    var native = A.seriesWorkedVideo ? A.seriesWorkedVideo(item) : null;
+    if (native) Object.keys(native).forEach(function (id) {
+      var measured = native[id] && measuredQuality(native[id].width, native[id].height);
+      if (measured) sizes[id] = [measured];
+    });
+    var tiers = [], conflict = false;
+    Object.keys(sizes).forEach(function (id) {
+      var known = sizes[id].filter(Boolean), agreed = agreedQuality(known);
+      if (known.length < sizes[id].length) unmeasured = true;
+      if (agreed === null) conflict = true;
+      else if (agreed) tiers.push(agreed);
+    });
+    return {quality:conflict ? null : agreedQuality(tiers), complete:rows > 0 && !unmeasured};
+  }
+
+  // Quality tags of the listing: badges and release tags trailing the
+  // title of its first row, and those of its repeated rows.
+  function taggedQualities(item, has) {
+    var found = qualities.filter(function (entry) { return entry[2].some(has); }).map(function (entry) { return entry[0]; });
+    return found.concat(item.qualityClaims || []);
+  }
+
+  // The quality of one copy and whether it rests on sampled episodes.
+  // Every explicit tag (badges and release tags trailing the title of any
+  // row of the listing, never other title words), every value of the
+  // listing's resolution fields and the frame size cached Details report
+  // must agree, or the quality stays unknown. Explicit claims must also
+  // agree on scanning: 1080i and 1080p together are unknown, while a 1080i
+  // claim on a measured 1920×1080 frame stays 1080i. For a movie, the size
+  // the TV decoded once this copy's clock advanced in this session decides
+  // the frame size, never the scan type: with explicit 1080i and 1080p
+  // claims a decoded 1080-line frame stays unknown. A
+  // show's episodes are samples: unless every episode Details list has a
+  // size they never narrow or replace the listing's own claim, only
+  // contradict it, and alone they are shown as sampled. A category names
+  // the quality only when nothing else does, and only when the record's
+  // categories name one.
+  function copyQuality(item, type, has) {
+    var listed = listedQualities(item.resolution), claimed = taggedQualities(item, has).concat(listed.explicit);
+    var measured = listed.measured, quality, own;
+    var unknown = {quality:'', sampled:false};
+    if (type !== 'series') {
+      var native = A.movieWorkedVideo ? A.movieWorkedVideo(item) : null;
+      var decoded = native ? measuredQuality(native.width, native.height) : '';
+      if (decoded && decoded !== '1080p') return {quality:decoded, sampled:false};
+      if (decoded) {
+        var scans = ['1080p', '1080i'].filter(function (name) { return claimed.indexOf(name) >= 0; });
+        return scans.length > 1 ? unknown : {quality:scans[0] || decoded, sampled:false};
+      }
+      // Frame sizes cached movie Details give in info, movie_data or both.
+      var data = A.cachedMediaDetails ? A.cachedMediaDetails('movie', item.id) : null;
+      measured = measured.concat((data && A.mediaDetailsParts ? A.mediaDetailsParts('movie', data) : []).map(function (part) {
+        return part.video && typeof part.video === 'object' ? measuredQuality(part.video.width, part.video.height) : '';
+      }));
+    }
+    // Explicit claims first, so a measured frame never changes their scan.
+    own = agreedQuality(claimed, true);
+    var size = agreedQuality(measured);
+    own = own === null || size === null ? null : agreedQuality([own, size]);
+    if (type === 'series') {
+      var episodes = episodeQuality(item);
+      if (episodes.quality === null || own === null) return unknown;
+      if (episodes.complete) quality = agreedQuality([own, episodes.quality]);
+      else if (episodes.quality && own) quality = compatibleQuality(own, episodes.quality) ? own : null;
+      else if (episodes.quality) return {quality:episodes.quality, sampled:true};
+      else quality = own;
+    } else quality = own;
+    if (quality === null) return unknown;
+    if (!quality) {
+      var named = Object.create(null);
+      categoryNames(item, type).forEach(function (name) {
+        var text = ' ' + tagWords(name) + ' ';
+        qualities.forEach(function (entry) {
+          if (entry[2].some(function (term) { return text.indexOf(' ' + term + ' ') >= 0; })) named[entry[0]] = true;
+        });
+      });
+      var found = Object.keys(named);
+      if (found.length === 1) quality = found[0];
+    }
+    return {quality:quality, sampled:false};
+  }
+
+  // Names of every category the record is filed under, or its first
+  // category's name when the categories are not loaded.
+  function categoryNames(item, type) {
+    var list = A.cats && A.cats[type === 'series' ? 'series' : 'movie'], ids = itemCats(item);
+    if (!list || !ids.length) return [item.catName || ''];
+    var names = [];
+    ids.forEach(function (id) {
+      for (var i = 0; i < list.length; i++) if (String(list[i].id) === String(id)) { names.push(list[i].name); return; }
+    });
+    return names.length ? names : [item.catName || ''];
+  }
+
   // Labels read explicit tags: provider badges and release tags trailing the
-  // title, never other words of the title. A category names the quality only
-  // when nothing else does and it names a single one.
-  function versionTraits(item) {
+  // title, never other words of the title. See copyQuality for the quality.
+  function versionTraits(item, type) {
     var badges = Array.isArray(item.badges) ? item.badges : [], tags = releaseTags(item.title).tags;
     var explicit = badges.concat([tags]).map(function (text) { return ' ' + tagWords(text) + ' '; });
-    var category = ' ' + tagWords(item.catName) + ' ';
     function has(term) { return explicit.some(function (text) { return text.indexOf(' ' + term + ' ') >= 0; }); }
     function tier(list, within) { return list.filter(function (entry) { return entry[entry.length - 1].some(within); }); }
-    var quality = tier(qualities, has)[0];
-    var size = /^(\d{3,4})x\d{3,4}$/.exec(typeof item.resolution === 'string' ? item.resolution : '');
-    if (!quality && size && A.resBadge) {
-      var measured = A.resBadge(+size[1]);
-      quality = qualities.filter(function (entry) { return entry[0] === measured; })[0];
-    }
-    if (!quality) {
-      var named = tier(qualities, function (term) { return category.indexOf(' ' + term + ' ') >= 0; });
-      if (named.length === 1) quality = named[0];
-    }
+    var found = copyQuality(item, type, has);
     var rip = tier(prerelease, has).pop();
     var hints = taggedLanguageHints(item, tags);
     var names = resumeLanguages.filter(function (language) { return hints.known[language[0]]; }).map(function (language) { return language[1]; });
@@ -660,7 +1081,7 @@
     var source = sources.filter(function (entry) { return entry[1].some(has); })[0];
     var ext = resumeContainer(item);
     return {
-      quality:quality ? quality[0] : '', score:quality ? quality[1] : 0, rip:rip ? rip[0] : '', ripRank:rip ? rip[1] : 0,
+      quality:found.quality, sampled:!!found.quality && found.sampled, score:qualityScore(found.quality), rip:rip ? rip[0] : '', ripRank:rip ? rip[1] : 0,
       hdr:has('dolby vision') || has('dovi') ? 'Dolby Vision' : has('hdr') || has('hdr10') ? 'HDR' : '',
       language:names.length > 1 ? names.slice(0, 2).join(' / ') : hints.multiple ? 'Multi-audio' : names[0] || '',
       cut:cut ? cut[1] : '', source:source ? source[0] : '', ext:ext ? ext.toUpperCase() : ''
@@ -670,16 +1091,17 @@
   // Short labels for the version menu: quality first, then only the details
   // that differ between copies. Identical copies stay individually numbered.
   // mark is {id, recent}: the copy that last advanced this session (recent),
-  // or a stored verified alternate whose time is unknown.
-  function versionOptions(copies, mark) {
+  // or a stored verified alternate whose time is unknown. type 'series'
+  // reads show listings; anything else reads movie copies.
+  function versionOptions(copies, mark, type) {
     copies = copies || [];
-    var traits = copies.map(versionTraits);
+    var traits = copies.map(function (item) { return versionTraits(item, type === 'series' ? 'series' : 'movie'); });
     function varies(name) {
       return traits.some(function (trait) { return trait[name] !== traits[0][name]; });
     }
     var show = {language:varies('language'), cut:varies('cut'), source:varies('source')};
     var parts = traits.map(function (trait) {
-      var list = trait.rip ? [trait.rip] : [trait.quality || 'Quality unknown'];
+      var list = trait.rip ? [trait.rip] : [trait.quality ? trait.quality + (trait.sampled ? ' (sampled)' : '') : 'Quality unknown'];
       if (!trait.rip && trait.hdr) list.push(trait.hdr);
       if (show.language && trait.language) list.push(trait.language);
       if (show.cut && trait.cut) list.push(trait.cut);
@@ -749,7 +1171,7 @@
     var record = {movie:type === 'movie' ? 1 : 0, genre:0, sidebar:sidebar ? 1 : 0, activationInputDelay:sidebar ? rounded(sidebar.delay) : null,
       activationToRender:rounded(started - activation), restored:0, coldLoad:0, joinedLoad:0, cachedLoad:0,
       activationToCatalog:null, categoriesMs:null, listFetchMs:null, listMapMs:null, listings:null, buildMs:null,
-      rankMs:null, rankedEntries:null, rerankMs:null, genreEntries:null, versionIndexMs:null, groupMs:null, cards:null,
+      rankMs:null, rankedEntries:null, rerankMs:null, genreUpdates:null, genreEntries:null, versionIndexMs:null, groupMs:null, cards:null,
       activationToRows:null, rowsRenderMs:null, activationToPaintOpportunity:null,
       inputsBeforeRows:0, maxInputDelayBeforeRows:null, activationToFirstInput:null, firstInputDelay:null,
       firstInputHandlerMs:null, firstInputToPaintOpportunity:null, timedOut:0};
@@ -782,7 +1204,7 @@
         ['categoriesMs', 'listFetchMs', 'listMapMs', 'buildMs', 'rankMs', 'rerankMs', 'versionIndexMs', 'groupMs'].forEach(function (name) {
           if (timing && timing[name] != null) record[name] = rounded(timing[name]);
         });
-        ['listings', 'rankedEntries', 'genreEntries', 'cards'].forEach(function (name) {
+        ['listings', 'rankedEntries', 'genreUpdates', 'genreEntries', 'cards'].forEach(function (name) {
           var value = timing && timing[name];
           if (typeof value === 'number' && isFinite(value) && value >= 0) record[name] = Math.min(Math.round(value), 9999999);
         });
@@ -888,9 +1310,13 @@
       var state = states[type];
       if (state) {
         if (state.catalog) {
+          var updated = refreshDetails(type, state);
           var reranked = state.rankingSources && state.rankingRevision !== revision(type);
           if (reranked) state.catalog = rankCatalog(type, state, state.catalog);
-          cb(null, state.catalog, {cachedLoad:1, rerankMs:reranked ? state.rankMs : null, rankedEntries:reranked ? state.rankedEntries : null});
+          else if (updated.length) state.catalog = rerankGenres(type, state, state.catalog, updated);
+          var ranked = reranked || updated.length > 0;
+          cb(null, state.catalog, {cachedLoad:1, rerankMs:ranked ? state.rankMs : null, rankedEntries:ranked ? state.rankedEntries : null,
+            genreUpdates:updated.length});
         }
         else state.waiters.push(cb);
         return;

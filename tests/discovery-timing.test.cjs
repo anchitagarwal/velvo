@@ -101,7 +101,7 @@ test('a cached catalog ranks again with a fresh snapshot after new IMDb scores',
   assert.equal(cold.rankedEntries, 4);
   ['categoriesMs', 'buildMs', 'rankMs'].forEach(name => assert.equal(typeof cold[name], 'number', name));
   App.discovery.load('movie', (err, catalog, timing) => loads.push({catalog, timing}));
-  assert.deepEqual({...loads[1].timing}, {cachedLoad:1, rerankMs:null, rankedEntries:null});
+  assert.deepEqual({...loads[1].timing}, {cachedLoad:1, rerankMs:null, rankedEntries:null, genreUpdates:0});
   App.movieRatings.load({title:'Fixture One', year:'2024'}, () => {});
   requests[0].reply({Response:'True', Type:'movie', Title:'Fixture One', Year:'2024', imdbID:'tt7654321', imdbRating:'9.4', Ratings:[]});
   App.discovery.load('movie', (err, catalog, timing) => loads.push({catalog, timing}));
@@ -196,7 +196,7 @@ test('the Movies page trace separates sidebar input delay, loading, rows, paint 
   assert.deepEqual({...record}, {
     movie:1, genre:0, sidebar:1, activationInputDelay:40, activationToRender:5, restored:0, coldLoad:1, joinedLoad:0, cachedLoad:0,
     activationToCatalog:455, categoriesMs:12, listFetchMs:300, listMapMs:91, listings:12000, buildMs:60, rankMs:30,
-    rankedEntries:36706, rerankMs:null, genreEntries:null, versionIndexMs:null, groupMs:null, cards:null,
+    rankedEntries:36706, rerankMs:null, genreUpdates:null, genreEntries:null, versionIndexMs:null, groupMs:null, cards:null,
     activationToRows:575, rowsRenderMs:120, activationToPaintOpportunity:655,
     inputsBeforeRows:1, maxInputDelayBeforeRows:200, activationToFirstInput:2685, firstInputDelay:30,
     firstInputHandlerMs:15, firstInputToPaintOpportunity:30, timedOut:0});

@@ -236,6 +236,67 @@ async function main() {
     await b.waitFor("__fx.route().name === 'movie-genres'");
     step('Details opened normally still uses the verified alternate, which stays stored');
 
+    // Science Fiction stopped at 2021 on the C3 because a newer film had an
+    // empty listing genre and only Details named it.
+    const openGenre = async name => {
+      await b.evaluate("App.router.root('movies')");
+      await b.waitFor(`!!App.focus.byKey(${JSON.stringify('genre-' + name)})`);
+      await b.evaluate(`App.focus.set(App.focus.byKey(${JSON.stringify('genre-' + name)}))`);
+      await b.key(OK);
+      await b.waitFor("__fx.route().name === 'movie-genres' && __fx.cards().length > 0");
+      await b.sleep(300);
+      return (await b.evaluate('__fx.cards()')).map(card => card.key);
+    };
+    assert.deepEqual(await openGenre('Science Fiction'), ['genre-item-951']);
+    await b.evaluate("App.discovery.load('movie', function (err, catalog) { " +
+      "App.openItem(catalog.items.filter(function (item) { return item.id === 952; })[0]); })");
+    await b.waitFor("__fx.route().name === 'detail' && __fx.route().id === 952 && !!App.focus.byKey('d-play')");
+    await b.key(BACK);
+    await b.waitFor("__fx.route().name === 'movie-genres' && __fx.cards().length > 0");
+    assert.deepEqual((await b.evaluate('__fx.cards()')).map(card => card.key), ['genre-item-951']);
+    step('Science Fiction first shows only the category-tagged 2021 film; Back from Details keeps that snapshot');
+    await b.key(BACK);
+    await b.waitFor("__fx.route().name === 'movies' && !!App.focus.byKey('genre-Science Fiction')");
+    // The landing page returns from its own snapshot without loading.
+    assert.equal((await b.evaluate('window.__velvoDiscovery[window.__velvoDiscovery.length - 1]')).restored, 1);
+    await b.evaluate("App.focus.set(App.focus.byKey('genre-Science Fiction'))");
+    await b.key(OK);
+    await b.waitFor("__fx.route().name === 'movie-genres' && __fx.cards().length > 1");
+    assert.deepEqual((await b.evaluate('__fx.cards()')).map(card => card.key), ['genre-item-952', 'genre-item-951']);
+    const fresh = await b.evaluate('window.__velvoDiscovery[window.__velvoDiscovery.length - 1]');
+    assert.equal(fresh.genre, 1);
+    assert.equal(fresh.cachedLoad, 1);
+    assert.equal(fresh.genreUpdates, 1, 'only Science Fiction gained the film; its category already files it under Drama');
+    assert.equal(fresh.buildMs, null, 'no rebuild');
+    assert.equal(typeof fresh.rerankMs, 'number');
+    const remembered = JSON.parse(await b.evaluate("localStorage.getItem('velvo_genre_evidence')"));
+    assert.deepEqual(Object.keys(remembered.entries).filter(key => key === 'm952'), ['m952']);
+    step('the next fresh visit lists the 2024 film first from its Details, without a rebuild, and remembers it for this account');
+
+    // Quality from cached Details: the untagged Lowland copy is unknown
+    // until its Details are read anywhere in the app.
+    const lowlandLabels = async () => {
+      await openGenre('Action');
+      await b.evaluate("App.focus.byKey('genre-more').onok()");
+      await b.waitFor("!!App.focus.byKey('genre-item-931')");
+      await b.evaluate("App.focus.set(App.focus.byKey('genre-item-931'))");
+      await b.key(OK);
+      await b.waitFor('!!__fx.menu()');
+      const menu = await b.evaluate('__fx.menu()');
+      await b.key(BACK);
+      return Object.fromEntries(menu.options.map(option => [option.key, option.label]));
+    };
+    const before = await lowlandLabels();
+    assert.equal(before['version-936'], 'Quality unknown');
+    const servedBefore = await b.evaluate('window.__fixtureServed.length');
+    await b.evaluate("App.api({action: 'get_vod_info', vod_id: 936}, function () {})");
+    await b.waitFor(`window.__fixtureServed.length > ${servedBefore}`);
+    const after = await lowlandLabels();
+    assert.match(after['version-936'], /^1080p\b/);
+    assert.ok(!Object.values(after).includes('Quality unknown'), JSON.stringify(after));
+    for (const key of Object.keys(before)) if (key !== 'version-936') assert.equal(after[key], before[key]);
+    step('an untagged copy shows the quality its cached Details measure; tagged copies keep their labels');
+
     assert.equal(b.externalCount(), 0, 'network requests left the page');
     assert.equal(await b.realStorageCount(), 0, 'the fixture wrote to real storage');
     const blocked = await b.evaluate('window.__fixtureBlocked.requests');

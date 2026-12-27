@@ -284,6 +284,23 @@ var App = (function () {
 
   A.creds = A.store.get('iptv_creds', null);
   var cache = {}, inflight = {}, cacheEpoch = 0;
+  // IDs whose Details arrived since discovery last read them, per type.
+  var detailsDirty = {movie: Object.create(null), series: Object.create(null)};
+
+  // The parts of a Details reply that carry record metadata: movie info
+  // and movie_data, series info. Only objects count.
+  function detailsParts(type, data) {
+    return (data ? type === 'movie' ? [data.info, data.movie_data] : [data.info] : []).filter(function (part) {
+      return part && typeof part === 'object' && !Array.isArray(part);
+    });
+  }
+  A.mediaDetailsParts = detailsParts;
+
+  function noteDetails(params, data) {
+    var type = params.action === 'get_vod_info' ? 'movie' : params.action === 'get_series_info' ? 'series' : '';
+    var id = type === 'movie' ? params.vod_id : params.series_id;
+    if (type && id != null && detailsParts(type, data).length) detailsDirty[type][String(id)] = true;
+  }
 
   // ---------------------------------------------------------------- M3U listesi
   // Liste bir kez indirilip ayrıştırılır; yanıtlar Xtream API biçiminde üretilir, böylece
@@ -450,7 +467,7 @@ var App = (function () {
       finished = true;
       if (key && inflight[key] === waiters) delete inflight[key];
       if (epoch !== cacheEpoch || account !== A.creds) { err = 'Hesap değişti'; data = null; }
-      if (!err && key) cache[key] = data;
+      if (!err && key) { cache[key] = data; noteDetails(params, data); }
       waiters.forEach(function (f) { f(err, data); });
     };
     xhr.open('GET', A.creds.base + '/player_api.php?' + q, true);
@@ -470,6 +487,7 @@ var App = (function () {
   A.clearCache = function () {
     cacheEpoch++;
     cache = {}; inflight = {}; M3U = {data:null, waiting:null}; A.cats = { movie: null, series: null, live: null };
+    detailsDirty = {movie: Object.create(null), series: Object.create(null)};
     if (A.discovery) A.discovery.clear();
     if (A.clearSearchIndex) A.clearSearchIndex();
   };
@@ -574,26 +592,68 @@ var App = (function () {
     }).filter(Boolean)[0] || '';
   }
 
+  // Genre names as text from the fields providers use: a string, a list,
+  // or objects naming the genre by name, title or genre, as in
+  // [{id: 878, name: 'Science Fiction'}]. Numeric IDs alone name nothing.
   function genreText(raw) {
-    var names = [];
-    function collect(value) {
-      if (typeof value === 'string' && value.trim()) names.push(value.trim());
-      else if (Array.isArray(value)) value.forEach(collect);
-      else if (value && typeof value.name === 'string') collect(value.name);
+    var genres = raw.genres, name = raw.genre_name, list = raw.genre_names;
+    if (genres == null && name == null && list == null && raw.genreName == null && raw.genreNames == null) {
+      return typeof raw.genre === 'string' ? raw.genre.trim() : raw.genre == null ? '' : genreTextAll(raw);
     }
-    [raw.genre, raw.genres, raw.genre_name, raw.genre_names].forEach(collect);
+    return genreTextAll(raw);
+  }
+  function genreTextAll(raw) {
+    var names = [];
+    function collect(value, depth) {
+      if (typeof value === 'string' && value.trim()) names.push(value.trim());
+      else if (Array.isArray(value) && depth < 2) value.forEach(function (entry) { collect(entry, depth + 1); });
+      else if (value && typeof value === 'object' && depth < 2) collect(value.name || value.title || value.genre, depth + 1);
+    }
+    [raw.genre, raw.genres, raw.genre_name, raw.genre_names, raw.genreName, raw.genreNames].forEach(function (value) { collect(value, 0); });
     return names.join(' / ');
   }
 
-  A.cachedMediaGenres = function (type) {
-    var prefix = type === 'movie' ? 'action=get_vod_info;vod_id=' : 'action=get_series_info;series_id=';
-    var genres = Object.create(null);
-    Object.keys(cache).forEach(function (key) {
-      if (key.indexOf(prefix) !== 0 || key.charAt(key.length - 1) !== ';') return;
-      var info = cache[key] && cache[key].info;
-      if (info) genres[key.slice(prefix.length, -1)] = genreText(info);
+  function detailsPrefix(type) {
+    return type === 'movie' ? 'action=get_vod_info;vod_id=' : 'action=get_series_info;series_id=';
+  }
+
+  // Details already in this session's cache, or null. Never requests them.
+  // Details already in this session's cache with any usable part (see
+  // detailsParts), or series Details with an episode list, else null.
+  A.cachedMediaDetails = function (type, id) {
+    if (id == null || (type !== 'movie' && type !== 'series')) return null;
+    var data = cache[detailsPrefix(type) + id + ';'];
+    var episodes = type === 'series' && data && data.episodes && typeof data.episodes === 'object';
+    return detailsParts(type, data).length || episodes ? data : null;
+  };
+
+  // Genre evidence from cached Details: [{id, genre, categories}]. all
+  // reads every cached Details of the type, otherwise only those that
+  // arrived since the last call. Either way the arrivals are marked read.
+  // categories are the provider categories Details name for the record.
+  // Movie Details may name genres and categories in info, movie_data or
+  // both; every distinct one counts.
+  A.mediaDetailsEvidence = function (type, all) {
+    if (type !== 'movie' && type !== 'series') return [];
+    var prefix = detailsPrefix(type), dirty = detailsDirty[type], out = [];
+    detailsDirty[type] = Object.create(null);
+    var ids = all ? Object.keys(cache).filter(function (key) {
+      return key.indexOf(prefix) === 0 && key.charAt(key.length - 1) === ';';
+    }).map(function (key) { return key.slice(prefix.length, -1); }) : Object.keys(dirty);
+    ids.forEach(function (id) {
+      var parts = detailsParts(type, cache[prefix + id + ';']);
+      if (!parts.length) return;
+      var genres = [], categories = [];
+      parts.forEach(function (part) {
+        var text = genreText(part);
+        if (text && genres.indexOf(text) < 0) genres.push(text);
+        categoryIds(part).forEach(function (category) {
+          if (categories.indexOf(String(category)) < 0) categories.push(String(category));
+        });
+      });
+      out.push({id: id, genre: genres.join(' / '), categories: categories});
     });
-    return genres;
+    return out;
   };
 
   function firstBackdrop(raw) {
@@ -614,6 +674,27 @@ var App = (function () {
       seen[String(id)] = true;
       return true;
     });
+  }
+
+  // Resolutions or qualities the listing itself states, kept for version
+  // labels: frame sizes such as 1920x1080, or 2160p, 1080p, 1080i, 720p,
+  // 576p, 480p, 4K, UHD, FHD, HD or SD. Every distinct valid value of the
+  // four fields is kept, comma separated, so version labels can tell when
+  // they disagree. Anything else gives ''.
+  var QUALITY_NAMES = {'4k': '4K', uhd: '4K', '2160p': '4K', fhd: '1080p', 'full hd': '1080p', '1080p': '1080p', '1080i': '1080i',
+    '720p': '720p', hd: 'HD', sd: 'SD', '576p': 'SD', '576i': 'SD', '480p': 'SD', '480i': 'SD'};
+  function itemResolution(raw) {
+    if (raw.resolution == null && raw.video_resolution == null && raw.quality == null && raw.video_quality == null) return '';
+    var values = [raw.resolution, raw.video_resolution, raw.quality, raw.video_quality], found = [];
+    for (var i = 0; i < values.length; i++) {
+      var value = values[i], result = '';
+      if (value == null || value === '') continue;
+      var text = String(value).trim().toLowerCase(), size = /^(\d{3,5})\s*[x×]\s*(\d{3,5})$/.exec(text);
+      if (size && +size[1] >= 160 && +size[1] <= 16384 && +size[2] >= 90 && +size[2] <= 16384) result = +size[1] + 'x' + +size[2];
+      else if (Object.prototype.hasOwnProperty.call(QUALITY_NAMES, text)) result = QUALITY_NAMES[text];
+      if (result && found.indexOf(result) < 0) found.push(result);
+    }
+    return found.join(',');
   }
 
   function itemRating(cleaned, raw) {
@@ -639,6 +720,8 @@ var App = (function () {
       // reads this flag and keeps a record with contradictory years apart.
       if (itemYearConflict(c, m)) item.yearConflict = true;
       addImdbEvidence(item, m);
+      var resolution = itemResolution(m);
+      if (resolution) item.resolution = resolution;
       return item;
     },
     series: function (s) {
@@ -650,6 +733,8 @@ var App = (function () {
       // listing that states its own season or episode number.
       if (itemYearConflict(c, s)) item.yearConflict = true;
       addImdbEvidence(item, s);
+      var resolution = itemResolution(s);
+      if (resolution) item.resolution = resolution;
       if (seriesPartFields(s)) item.seriesPart = true;
       return item;
     },
