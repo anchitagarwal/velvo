@@ -4,9 +4,10 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {Node, loadApp} = require('./fake-dom.cjs');
+const {script, render} = require('./subtitle-sync-fixture.cjs');
 
 const LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, OK = 13, BACK = 461, ESC = 27, STOP = 413;
-const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitles', 'scrub', 'subtitle-timing', 'player', 'discovery'];
+const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitles', 'scrub', 'subtitle-sync', 'subtitle-timing', 'vod-relay', 'player', 'discovery'];
 const account = {type:'xtream', base:'fixture-provider', user:'fixture-user', pass:'fixture-password'};
 
 for (const name of ['load', 'removeAttribute']) if (!Node.prototype[name]) Node.prototype[name] = function () {};
@@ -20,7 +21,9 @@ const srt = cues => cues.map(([start, end, text], i) => `${i + 1}\n${time(start)
 // One caption per second for ten minutes: "c100" is on screen from 100 to 101.
 const EVERY_SECOND = srt(Array.from({length:600}, (_, i) => [i, i + 1, 'c' + i]));
 
-function setup({item = {}, subs = [], saved = EVERY_SECOND, queue} = {}) {
+// probe adds to what the track reader found, null leaves it reading. relay is
+// the loopback route playback uses, if any.
+function setup({item = {}, subs = [], saved = EVERY_SECOND, queue, probe = {}, relay = null, duration = 6000} = {}) {
   const clock = {now:1e12}, requests = [], luna = [], progress = [];
   class XHR {
     open(method, url) { this.url = url; requests.push(this); }
@@ -44,7 +47,8 @@ function setup({item = {}, subs = [], saved = EVERY_SECOND, queue} = {}) {
   A.store.set('iptv_creds', account);
   A.prefs.sub = 'en';
   A.luna = (uri, params, cb) => { const call = {name:uri.split('/').pop(), params, cb}; luna.push(call); if (cb) cb(null); };
-  A.probe = (url, ext, cb) => { cb({status:'tamam', audio:[], subs, totalBytes:90000}); return () => {}; };
+  A.probe = (url, ext, cb) => { if (probe) cb({status:'tamam', audio:[], subs, totalBytes:90000, ...probe}); return () => {}; };
+  A.openVodRelay = (url, container, onReady) => { onReady(relay); return () => {}; };
   const put = A.progress.put;
   A.progress.put = function (key, value) { progress.push([key, value.t]); return put.call(this, key, value); };
   const full = {kind:'movie', id:1, title:'Fixture', year:'2020', ext:'mp4', ...item};
@@ -57,7 +61,7 @@ function setup({item = {}, subs = [], saved = EVERY_SECOND, queue} = {}) {
   const seeks = [];
   let position = 0;
   Object.defineProperty(video, 'currentTime', {get:() => position, set(value) { seeks.push(value); position = value; }});
-  Object.assign(video, {duration:6000, readyState:4, paused:false, mediaId:'m1', audioTracks:[]});
+  Object.assign(video, {duration, readyState:4, paused:false, mediaId:'m1', audioTracks:[]});
   const key = () => s.key();
   const at = value => { position = value; video.dispatch('timeupdate'); };
   const event = (code, extra) => { const e = {keyCode:code, defaultPrevented:false, preventDefault() { this.defaultPrevented = true; }, ...extra}; return e; };
@@ -255,15 +259,15 @@ test('remote navigation reaches every control and never leaves the panel', () =>
   s.tap(UP); assert.equal(s.key(), 'timing-field');
   assert.notEqual(s.document.activeElement, s.input, 'moving to the field opens no keyboard');
   s.tap(LEFT); s.tap(UP); assert.equal(s.key(), 'timing-field');
-  for (const name of ['timing-later', 'timing-earlier', 'timing-reset', 'timing-reset']) { s.tap(RIGHT); assert.equal(s.key(), name); }
+  for (const name of ['timing-later', 'timing-earlier', 'timing-reset', 'timing-auto', 'timing-auto']) { s.tap(RIGHT); assert.equal(s.key(), name); }
   s.tap(DOWN); assert.equal(s.key(), 'timing-slider');
-  s.tap(UP); assert.equal(s.key(), 'timing-reset', 'returns to the last control');
+  s.tap(UP); assert.equal(s.key(), 'timing-auto', 'returns to the last control');
   s.tap(DOWN); s.tap(DOWN); assert.equal(s.key(), 'timing-keep');
   s.tap(RIGHT); assert.equal(s.key(), 'timing-cancel');
   s.tap(DOWN); s.tap(RIGHT); assert.equal(s.key(), 'timing-cancel');
   s.tap(UP); assert.equal(s.key(), 'timing-slider');
   // Direction buttons mirror the value; at zero they only choose a side.
-  s.tap(UP); s.tap(LEFT); assert.equal(s.key(), 'timing-earlier');
+  s.tap(UP); s.tap(LEFT); s.tap(LEFT); assert.equal(s.key(), 'timing-earlier');
   s.tap(OK); assert.equal(s.out, 'In sync');
   s.press('timing-slider', 25);
   s.press('timing-earlier'); assert.equal(s.out, '5.0 s earlier');
@@ -1162,4 +1166,409 @@ test('automatic English still starts by itself and never replaces Off or another
   s.at(5); s.at(6); s.at(7); s.wait(2000);
   s.menu();
   assert.match(s.text('sub-timing'), /Choose a subtitle/);
+});
+
+// ---- automatic sync, with the synthetic tracks of subtitle-sync-fixture.cjs
+
+const LINES = script(1);
+// Numbered captions, late by the given seconds for the video.
+const spoken = (late, lines = LINES) => srt(lines.map((c, i) => [c.start + late, c.end + late, 'line ' + i]));
+const other = (seed, extra) => ({lang:['tur', 'hin', 'ara', 'fra'][seed % 4], type:'altyazı', codec:'tx3g',
+  samples:render(LINES, seed).map((c, i) => ({...c, offset:1000 + i * 20, size:20})), ...extra});
+const film = (options = {}) => setup({saved:spoken(5), subs:[1, 2, 3, 4].map(n => other(n)), probe:{container:'mp4'}, duration:10263, ...options});
+const LINE = 700, during = LINES[LINE].start + 0.2; // a moment within one line
+// Presses Sync automatically and lets the comparison finish.
+const auto = s => { s.press('timing-auto'); s.wait(3000); };
+const untouched = (s, calls, requests = 0) => {
+  assert.equal(s.video.calls.length, calls);
+  assert.deepEqual(s.seeks, []);
+  assert.equal(s.requests.length, requests);
+};
+
+test('Sync automatically previews the shift against the same file, and OK keeps it', () => {
+  for (const paused of [false, true]) {
+    const s = film();
+    s.at(during); s.wait(100);
+    if (paused) s.video.pause();
+    const calls = s.video.calls.length, saved = s.A.store.get(s.A.pk('velvo_external_subtitles'));
+    s.menu(); s.select('sub-timing');
+    assert.equal(s.text('timing-auto'), 'Sync automatically');
+    s.tap(UP); for (let i = 0; i < 4; i++) s.tap(RIGHT);
+    assert.equal(s.key(), 'timing-auto');
+    s.tap(OK);
+    assert.equal(s.hint, 'Comparing timing…');
+    assert.equal(s.out, 'In sync', 'nothing moves while it compares');
+    s.wait(3000);
+    assert.equal(s.out, '5.0 s earlier');
+    assert.equal(s.input.value, '5.0');
+    assert.equal(s.layer.textContent, 'line ' + LINE);
+    assert.match(s.hint, /^Preview ready/);
+    assert.equal(s.key(), 'timing-slider');
+    assert.ok(s.panel, 'nothing is kept without OK');
+    s.tap(OK);
+    assert.equal(s.panel, null);
+    assert.equal(s.layer.textContent, 'line ' + LINE);
+    s.menu(); assert.match(s.text('sub-timing'), /5\.0 s earlier/);
+    untouched(s, calls);
+    assert.equal(s.video.paused, paused);
+    assert.deepEqual(s.A.store.get(s.A.pk('velvo_external_subtitles')), saved, 'the saved file is untouched');
+  }
+});
+
+test('the answer is absolute: a kept or previewed value is never added to it, in either direction', () => {
+  for (const [late, text] of [[5, '5.0 s earlier'], [-7.5, '7.5 s later'], [0, 'In sync']]) {
+    const s = film({saved:spoken(late, LINES)});
+    s.timing(); s.press('timing-slider', 60); s.tap(OK);        // 2 s earlier, kept
+    s.timing(); s.press('timing-slider', 25);                   // 5 s later, previewed
+    auto(s);
+    assert.equal(s.out, text);
+    s.tap(OK);
+    s.timing(); assert.equal(s.out, text);
+  }
+  const s = film();
+  s.timing(); s.press('timing-slider', 75); s.tap(OK);
+  s.timing(); auto(s);
+  assert.equal(s.hint, 'Already matches the built-in subtitles.');
+  assert.equal(s.out, '5.0 s earlier');
+});
+
+test('Back drops the preview; Undo after Keep returns the earlier value for this track only', () => {
+  const s = film();
+  s.at(during);
+  s.timing(); s.press('timing-slider', 60); s.tap(OK);
+  s.timing(); auto(s); s.tap(BACK);
+  assert.equal(s.panel, null);
+  assert.equal(s.key(), 'sub-timing');
+  assert.match(s.text('sub-timing'), /2\.0 s earlier/, 'back to the kept value');
+  s.select('sub-timing');
+  assert.equal(s.text('timing-auto'), 'Sync automatically', 'nothing kept, nothing to undo');
+  auto(s); s.wait(800); assert.equal(s.out, '5.0 s earlier'); s.tap(OK);
+  // A look without a change leaves Undo in place, also after a reconnect.
+  s.timing(); s.tap(OK);
+  s.video.error = {code:2}; s.video.dispatch('error'); s.wait(1);
+  s.video.error = null; s.video.mediaId = 'm2'; s.ready(); s.at(during);
+  s.timing();
+  assert.equal(s.text('timing-auto'), 'Undo sync');
+  s.press('timing-auto');
+  assert.equal(s.out, '2.0 s earlier');
+  assert.equal(s.hint, 'Automatic sync undone.');
+  assert.equal(s.text('timing-auto'), 'Sync automatically');
+  s.tap(BACK);
+  assert.match(s.text('sub-timing'), /2\.0 s earlier/, 'undone at once');
+
+  // A manual change replaces it, and another track or title never sees it.
+  const kept = () => { const n = film(); n.timing(); auto(n); n.wait(800); n.tap(OK); n.menu(); assert.match(n.text('sub-timing'), /5\.0 s earlier/); return n; };
+  const manual = kept(); manual.select('sub-timing'); manual.tap(RIGHT); manual.tap(OK); manual.timing();
+  assert.equal(manual.text('timing-auto'), 'Sync automatically');
+  const switched = kept(); switched.select('sub-saved'); switched.menu(); switched.select('sub-timing');
+  assert.equal(switched.text('timing-auto'), 'Undo sync', 'the same file again keeps its timing');
+  switched.tap(BACK); switched.select('ps0'); switched.menu(); switched.select('sub-saved'); switched.timing();
+  assert.deepEqual([switched.out, switched.text('timing-auto')], ['In sync', 'Sync automatically'], 'after another track');
+});
+
+test('only a kept suggestion offers Undo: a value set by hand after it is a manual one', () => {
+  // 2.0 s kept by hand, then a suggestion on screen.
+  const suggested = (late = 5) => {
+    const s = film({saved:spoken(late)});
+    s.timing(); s.press('timing-slider', 60); s.tap(OK);
+    s.timing(); auto(s); s.wait(800);
+    return s;
+  };
+  // Keeps the value and opens the panel again.
+  const reopened = (s, out, label) => {
+    if (s.key() !== 'timing-slider') s.F.set(s.node('timing-slider'));
+    s.tap(OK);
+    assert.equal(s.panel, null, label);
+    s.timing();
+    assert.equal(s.out, out, label);
+    return s.text('timing-auto');
+  };
+
+  const manual = {
+    reset:[s => s.press('timing-reset'), 'In sync'],
+    typed:[s => { s.press('timing-field'); s.type('3'); }, '3.0 s earlier'],
+    nudged:[s => s.tap(LEFT), '4.9 s earlier'],
+    side:[s => s.press('timing-later'), '5.0 s later'],
+    dragged:[s => { s.node('timing-slider').dispatch('mousedown', {target:s.node('timing-slider'), clientX:50, button:0}); s.move(70); s.handlers.mouseup({}); }, '4.0 s earlier'],
+    'away and back':[s => { s.tap(LEFT); s.tap(RIGHT); }, '5.0 s earlier'],
+    'reset, then typed again':[s => { s.press('timing-reset'); s.press('timing-field'); s.type('5'); }, '5.0 s earlier']
+  };
+  for (const [name, [act, out]] of Object.entries(manual)) {
+    const s = suggested();
+    act(s);
+    assert.equal(s.out, out, name);
+    assert.equal(reopened(s, out, name), 'Sync automatically', name);
+  }
+
+  // Dismissing typed text brings the suggestion back, as does the same text.
+  const same = {
+    dismissed:s => { s.press('timing-field'); s.type('3'); s.tap(BACK); },
+    'dismissed with the TV keyboard':s => { s.press('timing-field'); s.keyboard(true); s.type('3'); s.input.blur(); s.keyboard(false); s.up(BACK); s.wait(1000); },
+    'unusable text dismissed':s => { s.press('timing-field'); s.type('3x'); s.tap(BACK); },
+    'typed alike':s => { s.press('timing-field'); s.type('5.0'); },
+    untouched:() => {}
+  };
+  for (const [name, act] of Object.entries(same)) {
+    const s = suggested();
+    act(s);
+    assert.ok(s.panel, name);
+    assert.equal(s.out, '5.0 s earlier', name);
+    assert.equal(reopened(s, '5.0 s earlier', name), 'Undo sync', name);
+    s.press('timing-auto');
+    assert.equal(s.out, '2.0 s earlier', name);
+  }
+  // Dismissing text typed over a manual value does not make it a suggestion.
+  const over = suggested();
+  over.tap(LEFT); over.press('timing-field'); over.type('3'); over.tap(BACK);
+  assert.equal(reopened(over, '4.9 s earlier'), 'Sync automatically');
+
+  // Zero is a suggestion like any other, but not after Reset, although that
+  // changes nothing on screen.
+  const cleared = suggested(0);
+  assert.equal(cleared.out, 'In sync');
+  cleared.press('timing-reset');
+  assert.equal(reopened(cleared, 'In sync'), 'Sync automatically');
+  const zero = suggested(0);
+  assert.equal(reopened(zero, 'In sync'), 'Undo sync');
+  zero.press('timing-auto');
+  assert.equal(zero.out, '2.0 s earlier');
+
+  // Keeping the value already kept leaves Undo, however it was reached.
+  const kept = suggested();
+  assert.equal(reopened(kept, '5.0 s earlier'), 'Undo sync');
+  kept.tap(LEFT); kept.tap(RIGHT);
+  assert.equal(reopened(kept, '5.0 s earlier'), 'Undo sync');
+  const still = suggested(0);
+  assert.equal(reopened(still, 'In sync'), 'Undo sync');
+  still.press('timing-reset');
+  assert.equal(reopened(still, 'In sync'), 'Undo sync', 'Reset of a kept zero changes nothing');
+  // Another value replaces it.
+  kept.press('timing-reset');
+  assert.equal(reopened(kept, 'In sync'), 'Sync automatically');
+});
+
+test('a second OK right after the answer keeps nothing', () => {
+  const s = film();
+  s.timing(); s.select('timing-auto');
+  for (let i = 0; i < 40 && s.key() !== 'timing-slider'; i++) s.wait(10);
+  s.tap(OK);
+  assert.ok(s.panel, 'pressed before the preview could be seen');
+  s.wait(700); s.tap(OK);
+  assert.equal(s.panel, null);
+});
+
+test('any manual change ends a running comparison, whose answer is then ignored', () => {
+  const acts = {
+    step:s => { s.press('timing-slider', 60); }, reset:s => s.press('timing-reset'), side:s => s.press('timing-earlier'),
+    typed:s => { s.press('timing-field'); s.type('3'); }, back:s => s.tap(BACK), stop:s => s.tap(STOP),
+    drop:s => { s.video.error = {code:2}; s.video.dispatch('error'); }
+  };
+  for (const [name, act] of Object.entries(acts)) {
+    const s = film();
+    s.at(during);
+    s.timing();
+    s.press('timing-auto'); s.wait(6);
+    assert.equal(s.hint, 'Comparing timing…');
+    act(s);
+    const out = s.panel && s.out;
+    s.wait(3000);
+    if (s.panel) { assert.equal(s.out, out, name); assert.doesNotMatch(s.hint, /Comparing|ready/, name); }
+    assert.notEqual(out, '5.0 s earlier');
+  }
+  // Media keys and the pointer beside the panel leave it running.
+  const s = film();
+  s.timing(); s.press('timing-auto'); s.tap(19); s.press('timing-auto'); s.wait(3000);
+  assert.equal(s.out, '5.0 s earlier');
+  assert.equal(s.video.paused, true);
+  // Another account or profile cannot receive it.
+  const left = film();
+  left.timing(); left.press('timing-auto'); left.A.profileId = 'p2'; left.wait(3000);
+  assert.equal(left.out, 'In sync');
+});
+
+test('without a usable reference each reason is stated and the preview, typed text and manual controls stay', () => {
+  const sparse = {...other(1), samples:other(1).samples.slice(0, 40)};
+  const reasons = [
+    [{subs:[]}, /no built-in subtitles/],                                             // none in the file
+    [{subs:[other(1, {samples:undefined}), other(2, {samples:undefined})]}, /built-in subtitles, but their timing cannot be read/], // labels only
+    [{subs:[other(1, {forced:true})]}, /timing cannot be read/],
+    [{subs:[], probe:{status:'hata'}}, /could not be read/],
+    [{subs:[], probe:{status:'yok'}}, /could not be read/],
+    [{probe:null}, /Still reading/],
+    [{subs:[sparse]}, /too few captions/],
+    [{subs:[other(1, {samples:render(script(900), 1)})]}, /No clear match/],
+    [{subs:[other(1), other(2, {samples:render(LINES, 2, {shift:9})})]}, /disagree/],
+    [{subs:[other(1, {samples:other(1).samples.filter(c => c.start < 6336)})]}, /only part of the video/],
+    [{subs:[other(1, {samples:other(1).samples.map(c => c.start > 5000 ? {start:c.start + 20, end:c.end + 20} : c)})]}, /changes during the video/],
+    [{subs:[other(1, {samples:render(LINES, 1, {shift:180})})]}, /over 120 seconds/]
+  ];
+  for (const [options, reason] of reasons) {
+    const s = film(options);
+    if (options.probe === null) {                                                     // captions chosen while the tracks are read
+      s.menu(); s.select('sub-saved');
+    }
+    const calls = s.video.calls.length;
+    s.timing(); s.press('timing-slider', 60);
+    auto(s);
+    assert.match(s.hint, reason);
+    assert.equal(s.out, '2.0 s earlier', String(reason));
+    assert.equal(s.key(), 'timing-auto');
+    s.press('timing-slider', 75);
+    assert.match(s.hint, /Tap for 0\.1 s/, 'the hint returns');
+    s.tap(OK);
+    s.menu(); assert.match(s.text('sub-timing'), /5\.0 s earlier/);
+    untouched(s, calls);
+  }
+  // Unusable text stays for correction when there is no answer, and an answer replaces it.
+  for (const [options, field, out] of [[{subs:[]}, '3.', /Enter 0/], [{}, '5.0', /5\.0 s earlier/]]) {
+    const s = film(options);
+    s.timing(); s.press('timing-field'); s.type('3.'); auto(s);
+    assert.equal(s.input.value, field);
+    assert.match(s.out, out);
+  }
+});
+
+test('only downloaded captions offer it, for movies and episodes, manual or automatic', () => {
+  const e = embedded();
+  e.at(100); e.at(100.5); e.at(101); e.wait(200);
+  e.timing();
+  assert.equal(e.node('timing-auto'), undefined);
+  const item = {kind:'series', id:11, seriesId:5, season:1, epNum:1};
+  const show = film({item});
+  show.timing(); auto(show);
+  assert.equal(show.out, '5.0 s earlier');
+  // Found by itself after playback began, then replaced by hand.
+  const s = film({saved:null, item:{imdbId:'tt1234567', listing:{title:'Fixture', year:'2020', imdbId:'tt1234567'}}});
+  let row = 7, text = spoken(5);
+  s.A.externalSubtitle.saveKey('fixture-key');
+  s.A.externalSubtitle.search = (it, lang, url, size, cb) => { cb(null, [{id:row, language:'en', release:'r'}]); return () => {}; };
+  s.A.externalSubtitle.download = (r, cb) => { cb(null, text, s.A.parseSubtitleFile(text)); return () => {}; };
+  s.at(100); s.at(100.5); s.at(101);
+  s.timing(); auto(s); assert.equal(s.out, '5.0 s earlier'); s.wait(800); s.tap(OK);
+  text = spoken(-3); row = 8;
+  s.menu(); s.select('sub-online'); if (s.node('sub-online-result-0')) s.select('sub-online-result-0');
+  s.timing();
+  assert.deepEqual([s.out, s.text('timing-auto')], ['In sync', 'Sync automatically']);
+  auto(s); assert.equal(s.out, '3.0 s later');
+});
+
+test('MKV: automatic English that never opened a track asks the active relay, once and only on demand', () => {
+  const RELAY = 'http://127.0.0.1:5/' + 'a'.repeat(48);
+  const track = (number, extra) => ({lang:'tur', type:'altyazı', codec:'S_TEXT/UTF8', number, nativeOnly:number === 3, forced:number === 9, ...extra});
+  const mkv = {segmentStart:50, cuesOffset:80000, secondsPerTick:0.001};
+  const open = (options = {}) => film({subs:[3, 4, 5, 6, 9].map(n => track(n)), probe:{container:'mkv', mkv}, relay:RELAY, ...options});
+  const times = seed => render(LINES, seed).flatMap(c => [Math.round(c.start * 1000), Math.round(c.end * 1000)]);
+  const reply = (s, body) => { const xhr = s.requests.at(-1); xhr.status = 200; xhr.responseText = JSON.stringify(body); xhr.onload(); };
+  const good = {status:'ok', tracks:[3, 4, 5, 6].map(n => ({track:n, times:times(n)}))};
+
+  const s = open();
+  s.at(during); s.wait(5000);
+  s.timing(); s.wait(5000);
+  assert.deepEqual(s.requests, [], 'nothing before it is asked for');
+  s.press('timing-auto'); s.wait(10);
+  assert.deepEqual(s.requests.map(r => [r.url, r.range]), [[RELAY + '/subtitle-times', undefined]]);
+  assert.equal(s.hint, 'Comparing timing…');
+  reply(s, good); s.wait(3000);
+  assert.equal(s.out, '5.0 s earlier');
+  s.tap(OK);
+  assert.equal(s.requests.length, 1);
+
+  // Tracks of another number or a forced one do not count as this file's.
+  const strange = open();
+  strange.timing(); strange.press('timing-auto'); strange.wait(10);
+  reply(strange, {status:'ok', tracks:[{track:12, times:times(1)}, {track:9, times:times(2)}]}); strange.wait(3000);
+  assert.match(strange.hint, /timing cannot be read/);
+  // Each miss has its own explanation, and nothing else is requested.
+  const image = {codec:'S_HDMV/PGS'};
+  for (const [body, reason, extra] of [[{status:'missing'}, /not loaded/], [{status:'missing'}, /cannot be read/, image], [{status:'pending'}, /Still reading/],
+    [{status:'no-times'}, /cannot be read/], [{status:'no-tracks'}, /cannot be read/]]) {
+    const m = open(extra && {subs:[4, 5].map(n => track(n, extra))});
+    m.timing(); m.press('timing-slider', 60); m.press('timing-auto'); m.wait(10);
+    reply(m, body); m.wait(3000);
+    assert.match(m.hint, reason, JSON.stringify(body));
+    assert.equal(m.out, '2.0 s earlier');
+    assert.equal(m.requests.length, 1);
+  }
+  // Canceled while the relay answers: aborted, and a late reply is ignored.
+  for (const act of [x => x.tap(BACK), x => x.press('timing-slider', 60), x => { x.video.error = {code:2}; x.video.dispatch('error'); }]) {
+    const c = open();
+    c.timing(); c.press('timing-auto'); c.wait(10);
+    const xhr = c.requests[0];
+    act(c);
+    assert.equal(xhr.aborted, true);
+    xhr.status = 200; xhr.responseText = JSON.stringify(good); xhr.onload(); c.wait(3000);
+    if (c.panel) assert.equal(c.out, '2.0 s earlier');
+  }
+  // Direct playback has no relay to ask, and an index read earlier is used as it is.
+  const direct = open({relay:null});
+  direct.timing(); auto(direct);
+  assert.match(direct.hint, /not loaded/);
+  const cached = open({subs:[4, 5].map(n => track(n, {mkvIndex:{total:90000, samples:render(LINES, n)}}))});
+  cached.timing(); auto(cached);
+  assert.equal(cached.out, '5.0 s earlier');
+  assert.deepEqual([direct.requests, cached.requests], [[], []]);
+  // After a reconnect playback is direct: the old route is never asked again.
+  const gone = open();
+  gone.video.error = {code:2}; gone.video.dispatch('error'); gone.wait(1);
+  gone.video.error = null; gone.video.mediaId = 'm2'; gone.ready(); gone.at(during);
+  gone.timing(); auto(gone);
+  assert.match(gone.hint, /not loaded/);
+  assert.deepEqual(gone.requests, []);
+});
+
+test('MKV: a subtitle downloaded from the search syncs with one relay request and no built-in track opened', () => {
+  const RELAY = 'http://127.0.0.1:5/' + 'b'.repeat(48), LABELS = ['tur', 'hin', 'ara', 'fra'];
+  for (const [late, text] of [[5, '5.0 s earlier'], [-7.5, '7.5 s later']]) {
+    const s = film({saved:null, item:{ext:'mkv'}, relay:RELAY,
+      subs:LABELS.map((lang, i) => ({lang, type:'altyazı', codec:'S_TEXT/UTF8', number:i + 3, nativeOnly:false, forced:false})),
+      probe:{container:'mkv', mkv:{segmentStart:50, cuesOffset:80000, secondsPerTick:0.001}}});
+    const asked = [], download = spoken(late);
+    s.A.externalSubtitle.saveKey('fixture-key');
+    s.A.externalSubtitle.search = (item, lang, url, size, cb) => { asked.push('search ' + lang); cb(null, [{id:7, language:'en', release:'r'}]); return () => {}; };
+    s.A.externalSubtitle.download = (row, cb) => { asked.push('download ' + row.id); cb(null, download, s.A.parseSubtitleFile(download)); return () => {}; };
+    assert.equal(s.video.duration, 10263);
+    s.at(during); s.wait(100);
+    const calls = s.video.calls.length;
+    s.menu();
+    const rows = LABELS.map((_, i) => s.node('ps' + i));
+    assert.equal(new Set(rows.map(row => row.textContent)).size, 4, 'four languages');
+    assert.ok(rows.every(row => !/English/.test(row.textContent) && !row.classList.contains('on')), 'none of them English or on');
+    s.select('sub-online');
+    assert.deepEqual(asked, ['search en', 'download 7']);
+    s.at(during); s.wait(5000);
+    s.menu();
+    assert.ok(LABELS.every((_, i) => !s.node('ps' + i).classList.contains('on')));
+    assert.ok(s.node('sub-saved').classList.contains('on'), 'the download is active');
+    s.select('sub-timing');
+    s.press('timing-slider', 60);                               // previewed, never added to the answer
+    assert.deepEqual(s.requests, []);
+    s.press('timing-auto'); s.wait(10);
+    assert.deepEqual(s.requests.map(r => r.url), [RELAY + '/subtitle-times']);
+    const xhr = s.requests[0];
+    xhr.status = 200;
+    xhr.responseText = JSON.stringify({status:'ok', tracks:[3, 4, 5, 6].map(n => ({track:n, times:render(LINES, n).flatMap(c => [Math.round(c.start * 1000), Math.round(c.end * 1000)])}))});
+    xhr.onload(); s.wait(3000);
+    assert.equal(s.out, text);
+    assert.match(s.hint, /^Preview ready/);
+    assert.equal(s.layer.textContent, 'line ' + LINE);
+    s.tap(OK);
+    assert.equal(s.panel, null);
+    s.at(during + 0.1);
+    assert.equal(s.layer.textContent, 'line ' + LINE);
+    s.menu();
+    assert.ok(s.text('sub-timing').includes(text));
+    untouched(s, calls, 1);
+  }
+});
+
+test('automatic sync speaks Turkish too', () => {
+  const s = film();
+  s.A.lang = 'tr';
+  s.timing();
+  assert.equal(s.text('timing-auto'), 'Otomatik eşitle');
+  auto(s);
+  assert.equal(s.out, '5,0 sn erken');
+  assert.match(s.hint, /^Önizleme hazır/);
+  s.wait(800); s.tap(OK); s.timing();
+  assert.equal(s.text('timing-auto'), 'Eşitlemeyi geri al');
 });

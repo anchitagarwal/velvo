@@ -102,6 +102,51 @@
     return close;
   }
 
+  // Caption times of the built-in subtitle tracks, from the MKV index the
+  // relay already holds. The relay never asks the provider for it. Calls
+  // cb(status, lists) once: lists is empty unless status is 'ok', and
+  // otherwise maps track numbers to {start, end} in seconds. Returns cancel.
+  var TIMES_LIMIT = 1048576;
+  function timeLists(result) {
+    var lists = {};
+    if (!result || !Array.isArray(result.tracks) || result.tracks.length > 32) return null;
+    for (var i = 0; i < result.tracks.length; i++) {
+      var track = result.tracks[i], times = track && track.times, list = [];
+      if (!track || !byteCount(track.track) || !track.track || !Array.isArray(times) || !times.length || times.length % 2) return null;
+      for (var j = 0; j < times.length; j += 2) {
+        if (!byteCount(times[j]) || !byteCount(times[j + 1]) || times[j + 1] <= times[j]) return null;
+        list.push({start: times[j] / 1000, end: times[j + 1] / 1000});
+      }
+      lists[track.track] = list;
+    }
+    return lists;
+  }
+  A.readRelaySubtitleTimes = function (source, cb) {
+    var xhr = new XMLHttpRequest(), done = false;
+    function finish(status, lists) {
+      if (done) return;
+      done = true;
+      cb(status, lists || {});
+    }
+    function fail() { finish('missing'); }
+    try {
+      xhr.open('GET', source + '/subtitle-times', true);
+      xhr.timeout = 5000;
+      xhr.onprogress = function (e) { if (e.loaded > TIMES_LIMIT) { fail(); xhr.abort(); } };
+      xhr.onerror = xhr.ontimeout = fail;
+      xhr.onload = function () {
+        if (done) return;
+        var result = null, text = xhr.status === 200 ? xhr.responseText : '';
+        if (text.length <= TIMES_LIMIT) try { result = JSON.parse(text); } catch (e) { /* not an answer */ }
+        var lists = result && result.status === 'ok' ? timeLists(result) : null;
+        if (lists) finish('ok', lists);
+        else finish(result && /^(?:pending|no-tracks|no-times)$/.test(result.status) ? result.status : 'missing');
+      };
+      xhr.send();
+    } catch (e) { fail(); }
+    return function () { if (!done) { done = true; xhr.abort(); } };
+  };
+
   // One short-lived preparation can be transferred from browsing to playback.
   // Canceling the old screen must never close the player's subscription.
   var warm;

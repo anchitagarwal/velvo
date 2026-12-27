@@ -7,7 +7,7 @@ const {randomBytes} = require('crypto');
 const {once} = require('events');
 const {startupIndex} = require('./mp4-startup');
 const {resumeOffset, resumeKeyframe} = require('./mp4-resume');
-const {mkvInfo, mkvOffset} = require('./mkv-resume');
+const {mkvInfo, mkvOffset, mkvSubtitleTimes} = require('./mkv-resume');
 
 const LOOPBACK = '127.0.0.1';
 const REDIRECTS = [301, 302, 303, 307, 308];
@@ -701,6 +701,22 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
   if (!state.closed) finish(undefined, held, next, true);
 }
 
+// The caption times of a Matroska file, from the header and index this relay
+// already holds for playback. Nothing is requested from the origin, not even
+// when they are missing: the app then says so.
+async function subtitleTimes(media, stopped) {
+  const header = media.index && media.index.bytes;
+  const info = header && mkvInfo(header, media.total);
+  if (!info) return {status: 'missing'};
+  const held = info.cuesOffset < media.index.next ? {start:0, next:media.index.next, bytes:header, done:true} : media.tail;
+  if (!held) return {status: 'missing'};
+  const cues = held.bytes.subarray(Math.max(0, info.cuesOffset - held.start), held.next - held.start);
+  // The element's own size tells whether all of it has arrived.
+  const result = held.next - info.cuesOffset < 12 ? {status: 'invalid'} : await mkvSubtitleTimes(header, cues, info, media.total, stopped);
+  if (result.status !== 'invalid') return result;
+  return {status: held.done ? 'missing' : 'pending'};
+}
+
 async function sendRange(res, origin, range, media, state, onResume) {
   const index = media.index;
   // Only a native seek at the exact indexed video sync sample is eligible.
@@ -836,7 +852,36 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     if (probe.warmSeconds > 30 && !resume) return;
     prepareAhead(origin, media, userAgent, resume).catch(() => cancelAhead(media));
   }
+  // The current pass over the index, shared by requests that overlap. It
+  // ends with the last of them, and a later request starts a new one.
+  let times = null;
+  function sendTimes(res) {
+    const state = {closed:false};
+    let job = times;
+    function end() { if (times === job) times = null; }
+    if (!job) {
+      job = times = {readers:0};
+      job.result = type === 'video/x-matroska' ? subtitleTimes(media, () => probe.closed || !job.readers) : Promise.resolve({status:'missing'});
+    }
+    job.readers++;
+    clients.set(res, state);
+    res.on('close', () => {
+      state.closed = true;
+      clients.delete(res);
+      if (!--job.readers) end();
+    });
+    job.result.catch(() => ({status:'missing'})).then(result => {
+      end();
+      if (state.closed) return;
+      const body = Buffer.from(JSON.stringify(result));
+      res.writeHead(200, {'Access-Control-Allow-Origin':'null', 'Content-Type':'application/json',
+        'Content-Length':body.length, 'Cache-Control':'no-store'});
+      res.end(body);
+    });
+  }
   const server = http.createServer((req, res) => {
+    // Never falls through to the media: no range and no origin request.
+    if (req.url === route + '/subtitle-times' && req.method === 'GET') { sendTimes(res); return; }
     if (req.url !== route || !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       res.writeHead(404).end();
       return;

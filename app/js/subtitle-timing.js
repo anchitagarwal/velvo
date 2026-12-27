@@ -58,9 +58,32 @@
   var CC = '<svg class="cc" viewBox="0 0 28 22" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="1" y="2" width="26" height="18" rx="4"/><path d="M12 9a3 3 0 1 0 0 4m10-4a3 3 0 1 0 0 4"/></svg>';
   var RESET = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 8a7 7 0 1 1 1 7M4 2v6h6"/></svg>';
 
+  // What automatic sync answered when it has nothing to preview.
+  var NOTES = {
+    'no-tracks': 'Bu videoda karşılaştırılacak gömülü altyazı yok. Elle ayarla.',
+    unread: 'Bu videonun altyazı kanalları okunamadı. Elle ayarla.',
+    pending: 'Videonun altyazı kanalları hâlâ okunuyor. Birazdan yeniden dene.',
+    'no-times': 'Gömülü altyazı var ama zamanlaması okunamıyor. Elle ayarla.',
+    missing: 'Gömülü altyazı zamanlaması yüklenmedi. Elle ayarla veya bir gömülü altyazıyı açıp buna geri dön.',
+    sparse: 'Karşılaştırmak için çok az altyazı var. Elle ayarla.',
+    weak: 'Net bir eşleşme bulunamadı. Elle ayarla veya başka bir altyazı dene.',
+    changes: 'Fark video boyunca değişiyor: başka bir kurgu veya hız olabilir. Başka bir altyazı dene.',
+    partial: 'Altyazılardan biri videonun yalnızca bir bölümünü kapsıyor. Elle ayarla veya başka bir altyazı dene.',
+    range: 'Fark 120 saniyeden büyük. Başka bir altyazı dene.',
+    conflict: 'Gömülü altyazıların zamanlaması birbiriyle çelişiyor. Elle ayarla.'
+  };
+  // For this long after an answer moved the focus to the slider, OK does
+  // nothing there, so a second press of the OK that asked keeps nothing.
+  var SETTLE = 700;
+
   // Opens the panel in host with a value in tenths. on.preview(tenths) runs
-  // at once for every change, on.keep(tenths) for OK and on.cancel() for
+  // at once for every change, on.keep(tenths, synced) for OK, where synced
+  // means the value is what automatic sync suggested, and on.cancel() for
   // Back. The player closes the panel itself in all cases.
+  // on.sync(cb), when given, offers automatic sync. It calls cb({state,
+  // tenths}) once, with a value for the unshifted captions if state is
+  // 'match', and returns a function that cancels it. on.undo(), when given,
+  // takes back a kept automatic sync at once and returns the value before.
   function open(host, value, on) {
     var F = A.focus, closed = false;
     var direction = value > 0 ? 1 : -1; // for typed seconds, also at zero
@@ -74,6 +97,11 @@
     // the TV keyboard arrives after that, it still dismisses the entry.
     var ended = null;
     var canceled = false; // ignore text the keyboard commits late
+    // Automatic sync: the running comparison, what it said and whether the
+    // value is its suggestion. Any manual change ends the first two. Reset and
+    // a change to another value end the third, until dismissing typed text
+    // restores it.
+    var job = null, note = '', synced = false, settled = 0, missing = false;
 
     var panel = A.h('div', 'subtime nt',
       '<div class="st-row">' + CC + '<span class="st-title">' + A.esc(A.t('Altyazı zamanlaması')) + '</span><span class="st-tools"></span></div>' +
@@ -101,8 +129,14 @@
     choice.appendChild(later);
     choice.appendChild(earlier);
     tools.appendChild(choice);
-    var reset = A.fc(A.h('span', 'st-reset', RESET + A.esc(A.t('Sıfırla'))), 'timing-reset', function () { set(0); F.set(track); });
+    var reset = A.fc(A.h('span', 'st-reset', RESET + A.esc(A.t('Sıfırla'))), 'timing-reset', function () { set(0); synced = false; F.set(track); });
     tools.appendChild(reset);
+    var auto = null, undo = on.undo;
+    if (on.sync) {
+      auto = A.fc(A.h('span', 'st-auto'), 'timing-auto', function () { if (undo) takeBack(); else sync(); });
+      auto.setAttribute('role', 'button');
+      tools.appendChild(auto);
+    }
     var keep = A.fc(A.h('span', 'st-action', '<b>OK</b>' + A.esc(A.t('Uygula'))), 'timing-keep', accept);
     var cancel = A.fc(A.h('span', 'st-action', '<b>' + A.esc(A.t('Geri')) + '</b>' + A.esc(A.t('Vazgeç'))), 'timing-cancel', function () { on.cancel(); });
     actions.appendChild(keep);
@@ -122,7 +156,8 @@
     track.onblurx = function () { hold = null; };
     box.onblurx = leave;
     var hint = A.$('.st-hint', panel);
-    var top = [box, later, earlier, reset], bottom = [keep, cancel];
+    hint.setAttribute('aria-live', 'polite');
+    var top = [box, later, earlier, reset].concat(auto || []), bottom = [keep, cancel];
 
     // Draws the value. The field keeps its text while it is being edited.
     function render() {
@@ -144,9 +179,61 @@
       track.setAttribute('aria-valuetext', describe(value));
     }
 
-    function explain(missing) {
-      var text = missing ? A.t('Henüz yüklenmedi · Uygula ile yüklenir') : '← → \u00a0' + A.t('Bas: 0,1 sn · Basılı tut: hızlan');
+    function explain(lacks) {
+      missing = lacks;
+      var text = note ? A.t(note) : missing ? A.t('Henüz yüklenmedi · Uygula ile yüklenir') : '← → \u00a0' + A.t('Bas: 0,1 sn · Basılı tut: hızlan');
       if (hint.textContent !== text) hint.textContent = text;
+      hint.classList.toggle('note', !!note);
+    }
+
+    // ---- automatic sync
+
+    function drawAuto() {
+      if (!auto) return;
+      auto.textContent = A.t(undo ? 'Eşitlemeyi geri al' : 'Otomatik eşitle');
+      auto.classList.toggle('busy', !!job);
+      auto.setAttribute('aria-disabled', String(!!job));
+    }
+
+    function say(text) { note = text; explain(missing); }
+
+    // The viewer took over, or the panel closes.
+    function endSync() {
+      var running = job;
+      job = null;
+      if (running && running.cancel) running.cancel();
+      if (running) drawAuto();
+      if (note && !closed) say('');
+    }
+
+    function sync() {
+      if (job || closed) return;
+      leave();
+      endSync();
+      var mine = job = {cancel: null};
+      say('Zamanlama karşılaştırılıyor…');
+      drawAuto();
+      var cancel = on.sync(function (result) {
+        if (closed || job !== mine) return;
+        job = null;
+        drawAuto();
+        // No answer leaves the preview, the field and its text alone.
+        if (result.state !== 'match') { say(NOTES[result.state] || NOTES.weak); return; }
+        var same = result.tenths === value;
+        set(result.tenths);
+        synced = true;
+        say(same ? 'Gömülü altyazılarla zaten uyumlu.' : 'Önizleme hazır. Konuşmayla karşılaştır, sonra OK ile uygula.');
+        if (F.cur === auto) { F.set(track); settled = Date.now() + SETTLE; }
+      });
+      if (job === mine) mine.cancel = cancel;
+    }
+
+    function takeBack() {
+      var before = undo();
+      undo = null;
+      set(before);
+      drawAuto();
+      say('Otomatik eşitleme geri alındı.');
     }
 
     function change(tenths) {
@@ -154,11 +241,13 @@
       if (tenths) direction = tenths < 0 ? -1 : 1;
       if (tenths === value) return;
       value = tenths;
+      synced = false;
       on.preview(value);
     }
 
     // A value from any control but the field. It replaces typed text.
     function set(tenths) {
+      endSync();
       leave();
       entry = null;
       canceled = true;
@@ -168,6 +257,7 @@
 
     // With unusable text this only picks the side for its correction.
     function choose(to) {
+      endSync();
       leave();
       direction = to;
       if (!entry) change(Math.abs(value) * to);
@@ -175,7 +265,7 @@
     }
 
     function accept() {
-      if (!entry || !entry.invalid) { on.keep(value); return; }
+      if (!entry || !entry.invalid) { on.keep(value, synced); return; }
       F.set(box);
       render();
     }
@@ -193,7 +283,8 @@
 
     function begin() {
       if (closed) return;
-      entry = {value: value, direction: direction, invalid: false};
+      endSync();
+      entry = {value: value, direction: direction, synced: synced, invalid: false};
       ended = null;
       canceled = false;
       F.set(box);
@@ -205,8 +296,9 @@
       if (!entry) {
         // Dictation and composed text can arrive after the keyboard closed.
         if (canceled) { render(); return; }
-        entry = ended || {value: value, direction: direction};
+        entry = ended || {value: value, direction: direction, synced: synced};
       }
+      endSync();
       var tenths = parse(input.value);
       entry.invalid = tenths == null;
       if (tenths != null) change(tenths * direction);
@@ -230,6 +322,7 @@
       A.closeKeyboard();
       change(from.value);
       direction = from.direction;
+      synced = from.synced;
       render();
       F.set(box);
     }
@@ -331,7 +424,7 @@
           return true;
         }
         if (A.closingPress) { ended = null; A.closeKeyboard(); return true; }
-        if (F.cur === track || !F.cur) accept();
+        if (F.cur === track || !F.cur) { if (Date.now() >= settled) accept(); }
         else if (F.cur.onok) F.cur.onok();
         return true;
       }
@@ -350,6 +443,7 @@
     F.modal = panel;
     explain(false);
     render();
+    drawAuto();
     F.set(track);
 
     return {
@@ -373,6 +467,7 @@
       close: function () {
         if (closed) return;
         closed = true;
+        endSync();
         entry = ended = hold = null;
         dragging = false;
         document.removeEventListener('mousemove', drag, false);
@@ -385,5 +480,5 @@
     };
   }
 
-  A.subtitleTiming = {LIMIT: LIMIT, open: open, parse: parse, describe: describe, toPosition: toPosition, fromPosition: fromPosition};
+  A.subtitleTiming = {LIMIT: LIMIT, NOTES: NOTES, open: open, parse: parse, describe: describe, toPosition: toPosition, fromPosition: fromPosition};
 }(App));

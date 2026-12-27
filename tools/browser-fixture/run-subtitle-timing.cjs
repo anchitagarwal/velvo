@@ -3,7 +3,8 @@
 // Offline check of subtitle timing and layered Back in the player, in
 // headless Chrome: the layout at 1920x1080 in English and Turkish, native
 // focus and blur of the text field, dragging, unusable text, the order of
-// TV keyboard and key events, and hidden controls under the pointer. The video clock is simulated and the network is blocked.
+// TV keyboard and key events, hidden controls under the pointer, and automatic
+// sync with its messages and Undo. The video clock is simulated and the network is blocked.
 // Usage: node tools/browser-fixture/run-subtitle-timing.cjs [screenshot directory]
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -45,10 +46,10 @@ const helpers = `window.__fx = {
   const click = async key => { const r = await at(key); await c.click(r.x, r.y); };
   const type = text => c.evaluate(`(function () { var i = document.querySelector('.st-input'); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event('input', {bubbles: true})); }())`);
   const show = async () => { if (!(await state()).controls) await c.key(UP); };
-  const open = async lang => {
+  const open = async (lang, extra = '') => {
     await c.open('tools/browser-fixture/subtitle-timing.html');
-    if (lang) {
-      const url = pathToFileURL(path.resolve('tools/browser-fixture/subtitle-timing.html')) + '?lang=' + lang;
+    if (lang || extra) {
+      const url = pathToFileURL(path.resolve('tools/browser-fixture/subtitle-timing.html')) + '?lang=' + (lang || 'en') + extra;
       await c.evaluate(`location.href = ${JSON.stringify(url)}`);
       await c.sleep(300);
     }
@@ -178,6 +179,61 @@ const helpers = `window.__fx = {
     assert.deepEqual([(await state()).controls, (await state()).calls], [false, 'pause']);
     await c.key(ESC);
     assert.equal(await c.evaluate('App.router.top().name'), 'before');
+
+    // Automatic sync against synthetic built-in tracks, with real timers.
+    const hint = () => c.evaluate(`document.querySelector('.st-hint').textContent`);
+    const fits = async label => {
+      assert.deepEqual(await c.evaluate('__fx.overflow()'), [], label);
+      const note = await c.evaluate(`(function () { var n = document.querySelector('.st-hint'); return [n.scrollHeight, n.clientHeight, n.scrollWidth, n.clientWidth]; }())`);
+      assert.ok(note[0] <= note[1] && note[2] <= note[3], label + ' is not cut off: ' + note);
+      assert.ok((await box('.st-hint')).right < (await box('.st-actions')).left, label);
+      assert.ok((await box('.st-title')).right <= (await box('.st-box')).left, label);
+      const row = await c.evaluate(`[document.querySelector('.st-title').scrollWidth, document.querySelector('.st-title').clientWidth, document.querySelector('.st-title').offsetHeight]`);
+      assert.ok(row[0] <= row[1] && row[2] < 70, 'the title stays on one line: ' + row);
+    };
+    for (const lang of ['en', 'tr']) {
+      const [before, preview, undone] = lang === 'tr' ? ['Otomatik eşitle', /^Önizleme hazır/, /geri alındı/] : ['Sync automatically', /^Preview ready/, /undone/];
+      await open(lang, '&sync');
+      await show(); await click('p-sub'); await click('sub-timing');
+      assert.equal(await c.evaluate(`__fx.node('timing-auto').textContent`), before);
+      await fits('panel');
+      // The longest texts, all of them, beside the longest value.
+      const count = await c.evaluate(`(function () { window.__notes = App.subtitleTiming.NOTES; return Object.keys(window.__notes).length; }())`);
+      assert.ok(count >= 10);
+      await c.evaluate(`window.__plain = document.querySelector('.st-hint').textContent; document.querySelector('.st-hint').classList.add('note')`);
+      for (let i = 0; i < count; i++) {
+        await c.evaluate(`document.querySelector('.st-hint').textContent = App.t(window.__notes[Object.keys(window.__notes)[${i}]]); document.querySelector('.st-out').textContent = App.subtitleTiming.describe(-1199)`);
+        await fits('note ' + i + ' ' + lang);
+        if (!i) await c.screenshot(path.join(out, 'sync-note-' + lang + '.png'));
+      }
+      await c.evaluate(`document.querySelector('.st-hint').classList.remove('note'); document.querySelector('.st-hint').textContent = window.__plain`);
+      await click('timing-auto');
+      for (let i = 0; i < 50 && !preview.test(await hint()); i++) await c.sleep(100);
+      assert.match(await hint(), preview);
+      let synced = await state();
+      assert.match(synced.out, /^5[.,]0 s(?: earlier|n erken)$/);
+      assert.equal(synced.key, 'timing-slider');
+      await fits('preview');
+      await c.screenshot(path.join(out, 'sync-preview-' + lang + '.png'));
+      await c.sleep(750); await c.key(OK);
+      synced = await state();
+      assert.deepEqual([synced.panel, synced.calls], [false, '']);
+      await show(); await click('p-sub'); await click('sub-timing');
+      await fits('undo');
+      await c.screenshot(path.join(out, 'sync-undo-' + lang + '.png'));
+      await click('timing-auto');
+      assert.match(await hint(), undone);
+      assert.match((await state()).out, /^(?:In sync|Eşzamanlı)$/);
+      await c.key(BACK);
+    }
+    // No built-in subtitles, and labels without timing, are told apart.
+    for (const [extra, text] of [['&sync&none', /no built-in subtitles/], ['&sync&labels', /timing cannot be read/]]) {
+      await open('en', extra);
+      await show(); await click('p-sub'); await click('sub-timing'); await click('timing-auto');
+      await c.sleep(200);
+      assert.match(await hint(), text);
+      assert.equal((await state()).out, 'In sync');
+    }
     assert.equal(c.externalCount(), 0);
     assert.equal(await c.evaluate('window.__fixtureBlocked.requests'), 0);
     console.log('Subtitle timing checks passed with no requests. Screenshots: ' + out);

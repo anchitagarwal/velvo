@@ -134,6 +134,7 @@ app/
   js/core.js        helpers, Xtream + M3U adapter, storage, profiles, focus engine, router
   js/i18n.js        interface translations
   js/mp4.js         bounded MP4 track metadata reader
+  js/subtitle-*.js  subtitle drawing, timing panel and automatic sync
   js/player.js      container detection, MKV track detection, language preferences, player screen
   js/screens.js     home, detail, browse, live TV, search, settings, login
   lib/webOSTV.js    LG webOSTV.js library (Apache-2.0)
@@ -179,6 +180,12 @@ Pause briefly on a movie or episode card to check for embedded subtitles. A seri
 If a movie or episode needs subtitles, open **Subtitles → Find subtitles online** during playback. Enter an [OpenSubtitles application API key](https://www.opensubtitles.com/consumers) once, then Velvo loads the highest-ranked result. A file fingerprint can identify an exact match for MP4 sources that support byte ranges. Otherwise Velvo prefers a matching edition when the title names one. If the captions run early or late, open **Subtitles → Subtitle timing**. Use **Choose another result** if they belong to a different cut.
 
 **Subtitle timing** moves captions by up to 120 seconds in 0.1-second steps while the video plays. Left shows them later and right shows them earlier. Hold the button to move faster, or select the number to type the seconds. OK keeps the change and Back cancels it. The change applies to the current track until you leave the player, change source or start another episode. It works for downloaded subtitles and the embedded tracks Velvo draws itself, not for tracks the TV draws. A preview of an embedded track shows only text that has already loaded. The rest loads after you press OK.
+
+**Sync automatically**, in the same panel, looks for the shift of a downloaded subtitle. It compares when its captions start with the subtitle tracks inside the same video, in any language, and previews the result. Check it against the dialogue, then press OK to keep it or Back to cancel. After you keep the suggested value, **Undo sync** in the panel returns the earlier one until you change the timing or the track. If you adjust the suggestion by hand first, it counts as your own setting and there is no undo. The comparison runs on the TV only when you ask, reads no subtitle text or sound, and opens no connection to your provider. Velvo keeps your current timing if it can’t find a reliable match or detects missing sections or a change in timing. It can miss a short scene that’s out of sync. Check the preview at several points in the video. If the delay varies or lines are missing, try another subtitle.
+
+- MP4: works when the file has timed text tracks Velvo can index.
+- MKV: needs a subtitle index that is already on the TV and lists when each caption ends. An index near the start of the file works however playback began, as long as the video plays through the local relay. An index near the end is there only if the video resumed from a saved place beyond 30 seconds and the relay could load it, so resuming does not guarantee it. The index of a built-in subtitle you turned on earlier in the same playback works too.
+- If the panel says the timing is not loaded, you can turn on a built-in subtitle once, then choose the downloaded one again. That resets the timing to zero and may read from your provider, as any switch to a built-in subtitle can.
 
 **Automatically find English subtitles** is on by default in **Settings → Language and subtitles**. With English preferred, Velvo uses an embedded or saved English track even with English audio. If neither is available and an API key is configured, Velvo looks up one matching English subtitle in the background after playback starts. Automatic episode results must match the series' IMDb ID. A movie copy needs reliable identity and edition information for automatic lookup and reuse. Your subtitle selection and a series' saved subtitle preference, including Off, take precedence.
 

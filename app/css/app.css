@@ -372,7 +372,7 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .st-dir.on { background: #fff; color: #101116; font-weight: 600; }
 .st-reset { height: 86px; line-height: 84px; padding: 0 27px; border: 1px solid rgba(255,255,255,.3); border-radius: 58px; background: rgba(255,255,255,.06); }
 .st-reset svg { width: 35px; height: 35px; margin: -6px 10px 0 0; }
-.st-box.focus, .st-dir.focus, .st-reset.focus, .st-action.focus { box-shadow: 0 0 0 5px #0a0b0f, 0 0 0 10px #fff; }
+.st-box.focus, .st-dir.focus, .st-reset.focus, .st-auto.focus, .st-action.focus { box-shadow: 0 0 0 5px #0a0b0f, 0 0 0 10px #fff; }
 .st-dial { display: flex; align-items: center; justify-content: space-between; margin-top: 30px; }
 .st-end { width: 134px; font-weight: 500; }
 .st-end:last-child { text-align: right; }
@@ -391,6 +391,9 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .st-mark::before { content: ''; position: absolute; left: 50%; bottom: 100%; width: 4px; height: 24px; margin: 0 0 10px -2px; background: #aaa; }
 .st-foot { display: flex; align-items: center; height: 66px; margin-top: 18px; color: #c0c2ca; }
 .st-hint { white-space: nowrap; }
+.st-hint.note { flex: 0 1 auto; max-width: 960px; max-height: 68px; overflow: hidden; white-space: normal; font-size: 28px; line-height: 34px; color: #fff; }
+.st-auto { height: 86px; line-height: 84px; padding: 0 27px; margin-left: 27px; border: 1px solid rgba(255,255,255,.3); border-radius: 58px; background: rgba(255,255,255,.06); white-space: nowrap; }
+.st-auto.busy { color: #8f95a0; }
 .st-actions { margin-left: 40px; white-space: nowrap; }
 .st-action { display: inline-block; height: 58px; line-height: 58px; padding: 0 20px; margin-right: 18px; border-radius: 29px; }
 .st-action b { margin-right: 12px; color: #fff; }
