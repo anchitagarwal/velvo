@@ -73,6 +73,15 @@ function anchored(menu) {
 const center = rect => [Math.round((rect.left + rect.right) / 2), Math.round((rect.top + rect.bottom) / 2)];
 const same = (a, b) => ['left', 'top', 'right', 'bottom'].every(side => Math.abs(a[side] - b[side]) <= 1);
 
+// The first Back hides the player's controls, the next one leaves.
+async function leavePlayer(b) {
+  assert.equal(await b.evaluate("!!document.querySelector('.posd.bottom:not(.off)')"), true);
+  await b.key(BACK);
+  assert.equal(await b.evaluate("__fx.route().name === 'player' && !!document.querySelector('.posd.bottom.off')"), true);
+  await b.key(BACK);
+  await b.waitFor("__fx.route().name === 'detail' && !!App.focus.byKey('d-play')");
+}
+
 async function main() {
   fs.mkdirSync(out, {recursive: true});
   const b = await launch();
@@ -151,8 +160,7 @@ async function main() {
     assert.deepEqual(await b.evaluate('__fx.player()'),
       {name: 'player', kind: 'series', id: '8032', seriesId: 803, resume: true, picked: false, queue: ['8031', '8032'], qi: 1});
     await b.sleep(300);
-    await b.key(BACK);
-    await b.waitFor("__fx.route().name === 'detail' && !!App.focus.byKey('d-play')");
+    await leavePlayer(b);
     const progress = await b.evaluate("App.progress.continueList().map(function (c) { return [c.key, String(c.epId), c.t]; })");
     assert.deepEqual(progress, [['s803', '8032', 600]]);
     step('Resume opens the saved episode of this listing with its own queue; Back returns; Continue Watching keeps s803 at 10:00');
@@ -167,8 +175,7 @@ async function main() {
     await b.evaluate('__fx.advance()');
     assert.ok(await b.evaluate('App.seriesWorkedOrder({id: 803})') > 0);
     assert.equal(await b.evaluate('App.movieWorkedOrder({id: 803}) + App.movieWorkedOrder({id: 8031}) + App.seriesWorkedOrder({id: 8031})'), 0);
-    await b.key(BACK);
-    await b.waitFor("__fx.route().name === 'detail' && !!App.focus.byKey('d-play')");
+    await leavePlayer(b);
     step('an episode whose clock advances marks its listing for this session only');
 
     await b.key(BACK);

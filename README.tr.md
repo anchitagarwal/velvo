@@ -136,6 +136,10 @@ Velvo, [GNU Genel Kamu Lisansı v3.0](LICENSE) ile lisanslanmıştır. Kullanabi
 
 Velvo hiçbir veri toplamaz. Liste bilgilerin ve tercihlerin TV'nde kalır. [Gizlilik politikasını](PRIVACY.md) oku (çevrim içi: [ftanborn.github.io/velvo/privacy.html](https://ftanborn.github.io/velvo/privacy.html)).
 
+### Altyazı zamanlaması
+
+Altyazı erken veya geç geliyorsa film ya da bölüm oynarken **Altyazı → Altyazı zamanlaması** bölümünü aç. Altyazıyı 0,1 saniyelik adımlarla en çok 120 saniye kaydırabilirsin: sol daha geç, sağ daha erken gösterir. Hızlanmak için tuşu basılı tut veya sayıyı seçip saniyeyi yaz. OK uygular, Geri vazgeçer. Ayar, oynatıcıdan çıkana, kaynağı değiştirene veya başka bir bölüme geçene kadar o altyazı için geçerlidir. İndirilen altyazılarda ve Velvo'nun kendi çizdiği gömülü altyazılarda çalışır, televizyonun çizdiklerinde çalışmaz. Gömülü altyazının önizlemesi yalnızca yüklenmiş metni gösterir. Kalanı OK'e bastıktan sonra yüklenir.
+
 ### İngilizce altyazıları otomatik bulma
 
 **Ayarlar → Dil ve altyazı** bölümündeki **İngilizce altyazıları otomatik bul** seçeneği varsayılan olarak açıktır. Tercih edilen altyazı dili İngilizce ise, ses de İngilizce olsa bile Velvo önce gömülü, ardından kayıtlı altyazıyı kullanır. İkisi de yoksa ve OpenSubtitles API anahtarı kayıtlıysa, oynatma başladıktan sonra arka planda eşleşen bir İngilizce altyazı arar. Bölümlerde dizinin IMDb kimliği eşleşmelidir. Bir film kopyasında otomatik arama ve kayıtlı altyazıyı yeniden kullanma, güvenilir kimlik ve sürüm bilgisi gerektirir. Elle yaptığın altyazı seçimi ve bir dizi için kaydettiğin altyazı tercihi (**Kapalı** dahil) önceliklidir. Anahtarı oynatma sırasında **Altyazı → İnternette altyazı bul** menüsünden kaydedebilirsin.

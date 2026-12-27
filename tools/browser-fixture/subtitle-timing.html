@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Offline fixture for subtitle timing and layered Back in the player. It runs the real app scripts on a video element with a simulated clock and a synthetic saved subtitle. See run-subtitle-timing.cjs. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo subtitle timing fixture</title>
+<link rel="stylesheet" href="../../app/css/app.css">
+</head>
+<body>
+<div id="screens"></div>
+<nav id="rail" class="rail-zone hidden"></nav>
+<div id="toast" class="toast"></div>
+<script>
+window.FIXTURE = {
+  seed: {
+    iptv_creds: {type: 'xtream', base: 'http://fixture.invalid', user: 'fixture', pass: 'fixture'},
+    sahne_profiles: [{id: 'p1', name: 'Fixture', color: 0}],
+    sahne_active: 'p1',
+    sahne_prefs_p1: {uiLang: /lang=tr/.test(location.search) ? 'tr' : 'en', sub: 'en', audio: 'en'}
+  },
+  api: function () { return []; }
+};
+</script>
+<script src="offline-env.js"></script>
+<script src="../../app/js/core.js"></script>
+<script src="../../app/js/i18n.js"></script>
+<script src="../../app/js/mp4.js"></script>
+<script src="../../app/js/mkv-subtitles.js"></script>
+<script src="../../app/js/subtitle-overlay.js"></script>
+<script src="../../app/js/subtitle-timing.js"></script>
+<script src="../../app/js/external-subtitles.js"></script>
+<script src="../../app/js/scrub.js"></script>
+<script src="../../app/js/player.js"></script>
+<script src="../../app/js/discovery.js"></script>
+<script>
+(function () {
+  'use strict';
+  var A = App, item = {kind: 'movie', id: 1, title: 'Fixture Harbor', year: '2020', ext: 'mp4'};
+  function stamp(s) { return new Date(s * 1000).toISOString().slice(11, 19) + ',000'; }
+  var lines = [];
+  for (var i = 0; i < 600; i++) lines.push((i + 1) + '\n' + stamp(i) + ' --> ' + stamp(i + 1) + '\nCaption for second ' + i + (i % 2 ? '' : '\nand its second line'));
+  A.externalSubtitle.save(item, {language: 'en', release: 'fixture'}, lines.join('\n\n'));
+  A.luna = function (uri, params, cb) { if (cb) cb(null, {}); };
+  A.probe = function (url, ext, cb) {
+    setTimeout(function () { cb({status: 'tamam', audio: [], subs: [{lang: 'tur', type: 'altyazı'}]}); }, 0);
+    return function () {};
+  };
+  A.screens.before = {render: function (el) { el.appendChild(A.fc(A.h('div', 'btn', 'Before'), 'before-1', function () {})); }};
+  A.router.go('before');
+  A.router.go('player', {item: item});
+  // A simulated clock: nothing is decoded and nothing is requested.
+  var v = document.querySelector('#video'), state = window.__video = {time: 200.5, paused: false, calls: []};
+  Object.defineProperties(v, {
+    currentTime: {get: function () { return state.time; }, set: function (t) { state.calls.push('seek'); state.time = t; }},
+    duration: {value: 6000}, readyState: {value: 4}, seeking: {value: false}, error: {value: null},
+    paused: {get: function () { return state.paused; }}
+  });
+  v.mediaId = 'fixture';
+  v.play = function () { state.calls.push('play'); state.paused = false; v.dispatchEvent(new Event('play')); v.dispatchEvent(new Event('playing')); };
+  v.pause = function () { state.calls.push('pause'); if (!state.paused) { state.paused = true; v.dispatchEvent(new Event('pause')); } };
+  v.style.background = 'linear-gradient(#1b2a44, #8f6a6a 55%, #101a28)';
+  setTimeout(function () {
+    v.dispatchEvent(new Event('loadedmetadata'));
+    v.dispatchEvent(new Event('playing'));
+    state.calls = [];
+    window.__ready = true;
+  }, 50);
+}());
+</script>
+</body>
+</html>

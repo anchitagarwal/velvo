@@ -365,7 +365,7 @@ function resumeSetup({storage={},profileId='p1',creds={...testAccount},progress=
   store:{get(key,fallback){return storageUnavailable?fallback:Object.hasOwn(store,key)?JSON.parse(JSON.stringify(store[key])):fallback;},set(key,value){if(!storageUnavailable)store[key]=JSON.parse(JSON.stringify(value));}},
   isM3U(){return this.creds?.type==='m3u';},
   h(tag,cls,html){const node={tag,cls,html,children:[],appendChild(child){child.parentNode=this;this.children.push(child);return child;},removeChild(child){this.children.splice(this.children.indexOf(child),1);child.parentNode=null;}};return node;},
-  fc(node,key,fn){choices[key]=fn;return node;},focus:{cur:null,set(){},modal:null},
+  fc(node,key,fn){choices[key]=fn;return node;},focus:{cur:null,set(){},modal:null},closeKeyboard(){},
   openVodRelay(url,container,ready,fastStart,resumeAt,invalid){
    relays.push({url,ready,resumeAt,invalid});return ()=>calls.push(['cancelRelay']);
   }};

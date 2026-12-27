@@ -52,7 +52,7 @@ var App = (function () {
   };
   window.__sahneLogs = logs;
   window.onerror = function (msg, src, line) {
-    var file = /(?:^|\/)((?:core|screens|player|i18n|external-subtitles|mkv-subtitles|movie-ratings|mp4|scrub|startup-stats|subtitle-overlay|vod-relay|webOSTV)\.js)(?:[?#]|$)/.exec(String(src || ''));
+    var file = /(?:^|\/)((?:core|screens|player|i18n|external-subtitles|mkv-subtitles|movie-ratings|mp4|scrub|startup-stats|subtitle-overlay|subtitle-timing|vod-relay|webOSTV)\.js)(?:[?#]|$)/.exec(String(src || ''));
     A.log('HATA @' + (file ? file[1] : 'script') + ':' + (typeof line === 'number' && isFinite(line) ? line : 0));
   };
 
@@ -1120,16 +1120,51 @@ var App = (function () {
     PLAY: 415, PAUSE: 19, PLAYPAUSE: 10252, STOP: 413, FF: 417, RW: 412,
     RED: 403, GREEN: 404, YELLOW: 405, BLUE: 406, CH_UP: 33, CH_DOWN: 34
   };
-  var keyboardOpen = false;
+  // The press of Back or OK that closes the TV keyboard can reach the page
+  // before the keyboard reports closing, just after it, or not at all. The
+  // keyboard can also keep the keydown and pass on only the release.
+  // closedAt is when the keyboard closed by itself. Any release, other key or
+  // pointer press clears it. Until closerUntil, a close event belongs to a
+  // press the page already saw, so closerSeen: no keydown is still to come.
+  // A.closingPress tells the screen whether the current Back or OK belongs to
+  // the keyboard.
+  var LATE_PRESS = 400, LATE_RELEASE = 3000; // a held key is released later
+  var keyboardOpen = false, closedAt = 0, closerUntil = 0, closerSeen = false, clickedAway = false;
+  function editing() { return !!document.activeElement && document.activeElement.tagName === 'INPUT'; }
+  function blurInput() { if (editing()) document.activeElement.blur(); }
+  // A pointer press beside the field closes the keyboard without a key.
+  function pointerClosed() { return clickedAway && !editing(); }
   document.addEventListener('keyboardStateChange', function (e) {
+    var wasOpen = keyboardOpen, now = Date.now();
     keyboardOpen = !!(e.detail && e.detail.visibility);
-    if (!keyboardOpen && document.activeElement && document.activeElement.tagName === 'INPUT') document.activeElement.blur();
+    if (keyboardOpen) {
+      if (!wasOpen) { closedAt = closerUntil = 0; clickedAway = false; }
+      return;
+    }
+    if (wasOpen) {
+      closedAt = pointerClosed() ? 0 : now;
+      closerSeen = now < closerUntil;
+    }
+    blurInput();
   }, false);
+  // Lets the keyboard go when the page ends an entry or removes its field.
+  // Its own close event may follow or be missing. Neither matters then.
+  A.closeKeyboard = function () {
+    keyboardOpen = false;
+    closedAt = 0;
+    blurInput();
+  };
+  document.addEventListener('mousedown', function (e) {
+    closedAt = 0;
+    if (keyboardOpen) clickedAway = !(e.target && e.target.tagName === 'INPUT');
+  }, true);
 
   function handleKey(k, e) {
     var top = R.top();
     var def = top && A.screens[top.name];
-    if (def && def.onKey && def.onKey(k, e, top) === true) { e.preventDefault(); return; }
+    var handled = def && def.onKey && def.onKey(k, e, top);
+    if (handled === true) { e.preventDefault(); return; }
+    if (handled === 'native') return; // left to the text field being edited
     if (k === KEY.BACK || k === KEY.ESC) { e.preventDefault(); R.back(); return; }
     var dir = { 37: 'left', 38: 'up', 39: 'right', 40: 'down' }[k];
     if (dir) { e.preventDefault(); F.move(dir); return; }
@@ -1139,8 +1174,49 @@ var App = (function () {
       if (c && c.onok) { e.preventDefault(); c.onok(); }
     }
   }
+
+  // One physical press can send many keydowns, not always marked as repeats.
+  // A keydown for the same key within HOLD_GAP of the last one, with no
+  // keyup between them, belongs to the same press. A.keyHeld tells the
+  // screen whether the current keydown is such a repeat.
+  var HOLD_GAP = 750, presses = Object.create(null);
+  A.keyHeld = A.closingPress = false;
   document.addEventListener('keydown', function (e) {
-    if (!keyboardOpen) handleKey(e.keyCode, e);
+    var k = e.keyCode, now = Date.now(), press = presses[k];
+    var top = R.top(), def = top && A.screens[top.name];
+    var closes = k === KEY.BACK || k === KEY.ESC || k === KEY.ENTER;
+    A.keyHeld = !!e.repeat || !!press && now - press.at < HOLD_GAP;
+    if (!A.keyHeld || !press) {
+      press = presses[k] = {once: false, closing: closes &&
+        (keyboardOpen ? !pointerClosed() : !!closedAt && !closerSeen && now - closedAt < LATE_PRESS)};
+      // The keyboard may have kept the first keydown of its press to itself.
+      if (press.closing) A.keyHeld = false;
+      closedAt = 0;
+    }
+    press.at = now;
+    A.closingPress = press.closing;
+    if (press.closing && keyboardOpen) closerUntil = now + HOLD_GAP;
+    if (k === KEY.BACK || k === KEY.ESC) {
+      // On a screen with layers, a press of Back dismisses one of them. Its
+      // repeats do nothing, even after that press has left the screen.
+      if (def && def.backOnce) press.once = true;
+      if (A.keyHeld && press.once) { e.preventDefault(); return; }
+    }
+    if (!keyboardOpen || def && def.keysWithKeyboard && def.keysWithKeyboard(k)) handleKey(k, e);
+  }, false);
+  document.addEventListener('keyup', function (e) {
+    var k = e.keyCode, now = Date.now(), press = presses[k], back = k === KEY.BACK || k === KEY.ESC;
+    // A release whose keydown the page never saw, from the open or just
+    // closed keyboard. Back dismissed the text entry, which only the screen
+    // can undo. OK may have typed a character or closed the keyboard.
+    var kept = (back || k === KEY.ENTER) && (!press || now - press.at >= HOLD_GAP) &&
+      (keyboardOpen ? !pointerClosed() : !!closedAt && now - closedAt < LATE_RELEASE);
+    var top = R.top(), def = top && A.screens[top.name];
+    delete presses[k];
+    closedAt = 0;
+    if (!kept) return;
+    if (keyboardOpen) closerUntil = now + LATE_PRESS;
+    if (back && def && def.onKeyboardBack) def.onKeyboardBack();
   }, false);
 
   // Magic Remote tekerleği: yukarı/aşağı yön tuşu gibi davranır
@@ -1151,19 +1227,27 @@ var App = (function () {
     e.preventDefault();
     if (!dy || now - wheelAt < 150) return;
     wheelAt = now;
+    A.keyHeld = A.closingPress = false;
     handleKey(dy > 0 ? KEY.DOWN : KEY.UP, e);
   }, false);
+
+  // A screen can keep the pointer from controls that are hidden or beneath an
+  // open layer.
+  function pointerAllowed(el, type) {
+    var top = R.top(), def = top && A.screens[top.name];
+    return !(def && def.onPointer && def.onPointer(el, type) === false);
+  }
 
   // Magic Remote imleci: üzerine gelince odakla, tıklayınca seç
   document.addEventListener('mouseover', function (e) {
     var el = e.target;
     while (el && el !== document.body && !(el.classList && el.classList.contains('fc'))) el = el.parentNode;
-    if (el && el !== document.body && el !== F.cur) F.set(el, { noScroll: true });
+    if (el && el !== document.body && el !== F.cur && pointerAllowed(el, 'hover')) F.set(el, { noScroll: true });
   }, false);
   document.addEventListener('click', function (e) {
     var el = e.target;
     while (el && el !== document.body && !(el.classList && el.classList.contains('fc'))) el = el.parentNode;
-    if (el && el !== document.body && el.onok) el.onok();
+    if (el && el !== document.body && el.onok && pointerAllowed(el, 'click')) el.onok();
   }, false);
 
   // Odaklanabilir öğe kısayolu
