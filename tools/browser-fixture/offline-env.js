@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 // Offline environment for browser fixtures. Load it before the app scripts.
-// The page declares window.FIXTURE = {seed: {localStorage values}, api(params)}.
+// The page declares window.FIXTURE = {seed: {localStorage values}, api(params)},
+// optionally with latency (ms) and delay(params, latency) to hold one reply longer.
 // Storage lives in memory only, seeded from the fixture, so the page never
 // reads or clears the origin's real storage. Provider API calls are answered
 // from the synthetic data. Every other request fails immediately and is only
@@ -48,7 +49,7 @@
   OfflineRequest.prototype.abort = function () { this.aborted = true; };
   OfflineRequest.prototype.addEventListener = function (name, fn) { this['on' + name] = fn; };
   OfflineRequest.prototype.send = function () {
-    var request = this, match = /\/player_api\.php\?(.*)$/.exec(this.url), body = null;
+    var request = this, match = /\/player_api\.php\?(.*)$/.exec(this.url), body = null, wait = fixture.latency || 5;
     if (match && fixture.api) {
       var params = {};
       match[1].split('&').forEach(function (pair) {
@@ -56,6 +57,7 @@
         params[decodeURIComponent(parts[0])] = decodeURIComponent(parts.slice(1).join('=') || '');
       });
       body = fixture.api(params);
+      if (fixture.delay) wait = fixture.delay(params, wait);
       if (body != null) served.push(params.action || '');
     }
     setTimeout(function () {
@@ -69,7 +71,7 @@
       request.status = 200;
       request.responseText = request.response = JSON.stringify(body);
       if (request.onload) request.onload({});
-    }, fixture.latency || 5);
+    }, wait);
   };
   window.XMLHttpRequest = OfflineRequest;
   window.fetch = function () {

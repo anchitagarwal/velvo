@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo fixture: search versions</title>
+<link rel="stylesheet" href="../../app/css/app.css">
+</head>
+<body>
+<div id="screens"></div>
+<nav id="rail" class="rail-zone hidden"></nav>
+<div id="toast" class="toast"></div>
+<script>
+// Synthetic catalog only: invented titles, a placeholder account on a
+// reserved domain and the repository's demo posters.
+(function () {
+  var posters = ['../../docs/demo/poster-sintel.jpg', '../../docs/demo/poster-tos.jpg', '../../docs/demo/poster-blender.jpg'];
+  var streams = [], next = 1, latest = new Date().getFullYear();
+  function add(name, fields) {
+    var id = fields && fields.stream_id || next++;
+    var record = {stream_id: id, name: name, container_extension: 'mp4', category_id: '1', rating: '6.0', added: 1700000000 + id,
+      stream_icon: posters[id % posters.length]};
+    Object.keys(fields || {}).forEach(function (key) { record[key] = fields[key]; });
+    streams.push(record);
+  }
+  var i;
+  // Catalog order decides order within each match tier of Search.
+  for (i = 0; i < 6; i++) add('Fixture Lead ' + (i + 1) + ' (2020)');
+  add('Fixture Summit (2025) | 1080p | Hindi', {stream_id: 901});
+  add('Fixture Summit (1999)', {stream_id: 905});
+  add('Fixture Summit (2025) | 4K | HDR', {stream_id: 902});
+  add('Harbor Lights (2010)', {stream_id: 960});
+  add('Fixture Harbor', {stream_id: 911, imdb_id: 'tt1000001', year: '2023', container_extension: 'mkv'});
+  add('Fixture Summit (2025) | CAM', {stream_id: 903});
+  add('Fixture Harbor 4K HDR', {stream_id: 912, imdb_id: 'tt1000001', year: '2023'});
+  add('Fixture Summit (2025) | 720p', {stream_id: 904});
+  add('Fixture Harbor (2023) | Extended Version', {stream_id: 913});
+  // Filed under Drama, and a localized copy whose title matches no query:
+  // both still join the Harbor card.
+  add('Fixture Harbor (2023) [1080p]', {stream_id: 914, category_id: '2'});
+  add('Localized Port', {stream_id: 916, imdb_id: 'tt1000001', year: '2023', category_id: '2'});
+  add('Fixture Twin (2020)', {stream_id: 921, imdb_id: 'tt2000001'});
+  add('Fixture Twin (2020)', {stream_id: 922, imdb_id: 'tt2000002'});
+  add('Fixture Future (' + (latest + 1) + ')', {stream_id: 931});
+  add('Fixture Future (' + (latest + 1) + ') | 4K', {stream_id: 932});
+  add('Seaharbor (2011)', {stream_id: 961});
+  for (i = 0; i < 30; i++) add('Fixture Single ' + (i + 1) + ' (2019)', {stream_id: 1001 + i});
+  // A copy whose title starts with "Harbor": the Harbor card moves to the
+  // first tier for that query, at this copy.
+  add('Harbor Fixture Cut (2023)', {stream_id: 915, imdb_id: 'tt1000001'});
+  var shows = [{series_id: 801, name: 'Fixture Saga (2019) | 1080p', category_id: '1', cover: posters[0], last_modified: '1700000001'},
+    {series_id: 802, name: 'Fixture Saga (2019) | 4K', category_id: '1', cover: posters[1], last_modified: '1700000002'}];
+  var channels = [{stream_id: 701, name: 'Fixture Channel', category_id: '1', stream_icon: posters[2]}];
+  function byId(id) { return streams.filter(function (s) { return String(s.stream_id) === String(id); })[0]; }
+  window.FIXTURE = {
+    seed: {
+      iptv_creds: {type: 'xtream', base: 'http://fixture.invalid', user: 'fixture', pass: 'fixture'},
+      sahne_profiles: [{id: 'p1', name: 'Fixture', color: 0}],
+      sahne_active: 'p1'
+    },
+    // The runner can hold the next series catalog reply, so Movies arrive
+    // first on a cold search and Series lead once every catalog has loaded.
+    delay: function (params, latency) {
+      var held = window.__fixtureHoldSeries;
+      if (params.action !== 'get_series' || !held) return latency;
+      window.__fixtureHoldSeries = 0;
+      return held;
+    },
+    api: function (params) {
+      switch (params.action) {
+        case 'get_vod_categories': return [{category_id: '1', category_name: 'Action Movies'}, {category_id: '2', category_name: 'Drama Movies'}];
+        case 'get_vod_streams': return params.category_id ? streams.filter(function (s) { return s.category_id === params.category_id; }) : streams;
+        case 'get_series_categories': return [{category_id: '1', category_name: 'Drama Series'}];
+        case 'get_series': return shows;
+        case 'get_live_categories': return [{category_id: '1', category_name: 'Fixture Live'}];
+        case 'get_live_streams': return channels;
+        case 'get_vod_info':
+          var s = byId(params.vod_id);
+          return s ? {info: {name: s.name, plot: 'Synthetic plot for an offline fixture.', genre: 'Action', duration_secs: 5400,
+            cover_big: s.stream_icon}, movie_data: {stream_id: s.stream_id, name: s.name,
+            container_extension: s.container_extension, category_id: s.category_id}} : null;
+        default: return [];
+      }
+    }
+  };
+}());
+</script>
+<script src="offline-env.js"></script>
+<script src="../../app/js/core.js"></script>
+<script src="../../app/js/i18n.js"></script>
+<script src="../../app/js/mp4.js"></script>
+<script src="../../app/js/mkv-subtitles.js"></script>
+<script src="../../app/js/subtitle-overlay.js"></script>
+<script src="../../app/js/external-subtitles.js"></script>
+<script src="../../app/js/vod-relay.js"></script>
+<script src="../../app/js/scrub.js"></script>
+<script src="../../app/js/startup-stats.js"></script>
+<script src="../../app/js/player.js"></script>
+<script src="../../app/js/movie-ratings.js"></script>
+<script src="../../app/js/discovery.js"></script>
+<script src="../../app/js/screens.js"></script>
+</body>
+</html>

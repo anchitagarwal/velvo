@@ -1421,8 +1421,89 @@
     return found == null || conflict ? null : {id:found, recent:false};
   }
 
+  // The version menu of grouped results, shared by genre pages and Search.
+  // decorate(card, result) adds the version count to a card with several
+  // copies, and OK or a click opens the menu anchored to it. Choosing a
+  // copy opens that exact copy's Details. state keeps the choice per card
+  // (versionChoice) and the card whose menu opened Details (versionMenu),
+  // so Back can reopen it.
+  function versionPicker(type, el, state) {
+    var movies = type === 'movie', menu = null;
+
+    function decorate(card, result) {
+      card.versionGroup = result;
+      card.classList.add('has-versions');
+      card.setAttribute('aria-haspopup', 'listbox');
+      A.$('.im', card).appendChild(h('span', 'versions-chip nt', esc(result.copies.length + ' versions ▾')));
+      card.onok = function () { open(card); };
+      return card;
+    }
+
+    function close(focusCard) {
+      if (!menu) return false;
+      var shown = menu;
+      menu = null;
+      if (shown.overlay.parentNode) shown.overlay.parentNode.removeChild(shown.overlay);
+      shown.card.classList.remove('versions-open');
+      F.modal = null;
+      state.versionMenu = null;
+      if (focusCard && el.contains(shown.card)) F.set(shown.card);
+      A.lazy();
+      return true;
+    }
+
+    // A chosen movie copy plays as chosen. A chosen series listing opens
+    // its own ordinary Details, episodes and saved progress.
+    function choose(key, copy) {
+      (state.versionChoice || (state.versionChoice = {}))[key] = copy.id;
+      state.versionMenu = key;
+      if (movies) R.go('detail', { type: 'movie', id: copy.id, item: copy, pickedCopy: true });
+      else R.go('detail', { type: 'series', id: copy.id, item: copy });
+    }
+
+    function open(card) {
+      close(false);
+      var group = card.versionGroup, key = card.getAttribute('data-key');
+      var options = A.discovery.versionOptions(group.copies, versionMark(group.copies, type), type);
+      var overlay = h('div', 'version-ov'), panel = h('div', 'version-menu'), list = h('div', 'version-list');
+      panel.setAttribute('role', 'listbox');
+      panel.setAttribute('aria-label', options.length + ' versions of ' + group.item.title);
+      panel.appendChild(h('div', 'version-head', '<div class="version-title nt">' + esc(group.item.title) + '</div>' +
+        '<div class="version-count nt">' + esc(options.length + ' versions') + '</div>'));
+      var buttons = options.map(function (option, i) {
+        var button = A.fc(h('div', 'version-opt' + (option.tag ? ' last' : '') + (option.prerelease ? ' camera' : ''),
+          '<span class="version-label nt">' + esc(option.label) + '</span>' +
+          (option.tag ? '<span class="version-tag nt">' + esc(option.tag) + '</span>' : '')),
+          'version-' + option.item.id, function () { choose(key, option.item); });
+        button.setAttribute('role', 'option');
+        button.onnav = function (dir) {
+          var next = dir === 'up' ? buttons[i - 1] : dir === 'down' ? buttons[i + 1] : null;
+          if (next) F.set(next);
+          return true;
+        };
+        button.onfocusx = function () { keepVersionVisible(list, button); };
+        list.appendChild(button);
+        return button;
+      });
+      panel.appendChild(list);
+      overlay.appendChild(panel);
+      // Pointer: a click outside the menu dismisses it.
+      overlay.addEventListener('click', function (e) { if (e.target === overlay) close(true); }, false);
+      el.appendChild(overlay);
+      card.classList.add('versions-open');
+      placeVersions(panel, list, card, buttons.length);
+      menu = {overlay:overlay, card:card};
+      state.versionMenu = key;
+      F.modal = panel;
+      var chosen = (state.versionChoice || {})[key], target = buttons[0];
+      options.forEach(function (option, i) { if (chosen != null && String(option.item.id) === String(chosen)) target = buttons[i]; });
+      F.set(target);
+    }
+
+    return {decorate:decorate, open:open, close:close, card:function () { return menu ? menu.card : null; }};
+  }
+
   function discoveryGenre(type, railKey) {
-    var movies = type === 'movie';
     return {
       rail: true, railKey: railKey, rowNavigation: true,
       render: function (el, p, entry, restore) {
@@ -1432,84 +1513,17 @@
         el.innerHTML = '<div class="vs discovery-vs" data-toppad="60"><div class="vtrack discovery-track genre-results">' +
           '<div class="genre-results-head"><h2>' + (type === 'movie' ? 'Filmler' : 'Diziler') + '</h2><h1 class="t-xl nt">' + esc(p.genre) + '</h1></div>' +
           '<div class="rows"></div><div class="genre-status">Yükleniyor…</div></div></div>';
-        var rows = A.$('.rows', el), status = A.$('.genre-status', el), vtrack = A.$('.vtrack', el), items = [], shown = 0, moreRow, menu = null;
+        var rows = A.$('.rows', el), status = A.$('.genre-status', el), vtrack = A.$('.vtrack', el), items = [], shown = 0, moreRow;
         function alive() { return A.alive(entry) && entry.el === el; }
 
         // One card per film or show. Its first copy keeps the ranked
         // position and artwork; OK on a card with copies opens the menu.
+        var picker = versionPicker(type, el, state);
         function resultCard(result) {
           var card = posterCard(result.item, 'genre-item-' + result.item.id, true);
-          if (result.copies.length > 1) {
-            card.versionGroup = result;
-            card.classList.add('has-versions');
-            card.setAttribute('aria-haspopup', 'listbox');
-            A.$('.im', card).appendChild(h('span', 'versions-chip nt', esc(result.copies.length + ' versions ▾')));
-            card.onok = function () { openVersions(card); };
-          }
-          return card;
+          return result.copies.length > 1 ? picker.decorate(card, result) : card;
         }
-
-        function closeVersions(focusCard) {
-          if (!menu) return false;
-          var open = menu;
-          menu = null;
-          if (open.overlay.parentNode) open.overlay.parentNode.removeChild(open.overlay);
-          open.card.classList.remove('versions-open');
-          F.modal = null;
-          state.versionMenu = null;
-          if (focusCard && el.contains(open.card)) F.set(open.card);
-          A.lazy();
-          return true;
-        }
-        entry.closeVersions = function () { return closeVersions(true); };
-
-        // A chosen movie copy plays as chosen. A chosen series listing opens
-        // its own ordinary Details, episodes and saved progress.
-        function chooseVersion(key, copy) {
-          (state.versionChoice || (state.versionChoice = {}))[key] = copy.id;
-          state.versionMenu = key;
-          if (movies) R.go('detail', { type: 'movie', id: copy.id, item: copy, pickedCopy: true });
-          else R.go('detail', { type: 'series', id: copy.id, item: copy });
-        }
-
-        function openVersions(card) {
-          closeVersions(false);
-          var group = card.versionGroup, key = card.getAttribute('data-key');
-          var options = A.discovery.versionOptions(group.copies, versionMark(group.copies, type), type);
-          var overlay = h('div', 'version-ov'), panel = h('div', 'version-menu'), list = h('div', 'version-list');
-          panel.setAttribute('role', 'listbox');
-          panel.setAttribute('aria-label', options.length + ' versions of ' + group.item.title);
-          panel.appendChild(h('div', 'version-head', '<div class="version-title nt">' + esc(group.item.title) + '</div>' +
-            '<div class="version-count nt">' + esc(options.length + ' versions') + '</div>'));
-          var buttons = options.map(function (option, i) {
-            var button = A.fc(h('div', 'version-opt' + (option.tag ? ' last' : '') + (option.prerelease ? ' camera' : ''),
-              '<span class="version-label nt">' + esc(option.label) + '</span>' +
-              (option.tag ? '<span class="version-tag nt">' + esc(option.tag) + '</span>' : '')),
-              'version-' + option.item.id, function () { chooseVersion(key, option.item); });
-            button.setAttribute('role', 'option');
-            button.onnav = function (dir) {
-              var next = dir === 'up' ? buttons[i - 1] : dir === 'down' ? buttons[i + 1] : null;
-              if (next) F.set(next);
-              return true;
-            };
-            button.onfocusx = function () { keepVersionVisible(list, button); };
-            list.appendChild(button);
-            return button;
-          });
-          panel.appendChild(list);
-          overlay.appendChild(panel);
-          // Pointer: a click outside the menu dismisses it.
-          overlay.addEventListener('click', function (e) { if (e.target === overlay) closeVersions(true); }, false);
-          el.appendChild(overlay);
-          card.classList.add('versions-open');
-          placeVersions(panel, list, card, buttons.length);
-          menu = {overlay:overlay, card:card};
-          state.versionMenu = key;
-          F.modal = panel;
-          var chosen = (state.versionChoice || {})[key], target = buttons[0];
-          options.forEach(function (option, i) { if (chosen != null && String(option.item.id) === String(chosen)) target = buttons[i]; });
-          F.set(target);
-        }
+        entry.closeVersions = function () { return picker.close(true); };
 
         // Return to the same scroll position, without animating, then to
         // the open menu and chosen version if Details was opened from it.
@@ -1527,7 +1541,7 @@
           var card = state.versionMenu && F.byKey(state.versionMenu);
           if (card && card.versionGroup) {
             F.set(card, { noScroll: kept });
-            openVersions(card);
+            picker.open(card);
             return;
           }
           state.versionMenu = null;
@@ -1671,25 +1685,47 @@
     })();
   }
 
+  // Where a title matches the query: 0 at its start, 1 at the start of a
+  // later word, 2 inside a word, -1 nowhere.
+  function searchRank(item, q) {
+    var n = item.searchName || A.norm(item.title), p = n.indexOf(q);
+    return p < 0 ? -1 : p === 0 ? 0 : n.charAt(p - 1) === ' ' ? 1 : 2;
+  }
+
   function searchIn(list, q) {
     var starts = [], words = [], contains = [];
     for (var i = 0; i < list.length; i++) {
-      var item = list[i], n = item.searchName || A.norm(item.title), p = n.indexOf(q);
-      if (p < 0) continue;
-      if (p === 0) starts.push(item);
-      else if (n.charAt(p - 1) === ' ') { if (words.length < 30) words.push(item); }
+      var item = list[i], rank = searchRank(item, q);
+      if (rank < 0) continue;
+      if (rank === 0) starts.push(item);
+      else if (rank === 1) { if (words.length < 30) words.push(item); }
       else if (contains.length < 30) contains.push(item);
       if (starts.length >= 30) break;
     }
     return starts.concat(words, contains).slice(0, 30);
   }
 
+  // Movie hits as whole films, grouped before the 30-result limit with the
+  // index genre pages use, in the same relevance and catalog order. The
+  // last grouping's timings and card count, numbers only, stay in
+  // window.__velvoSearchGrouping for diagnosis.
+  function searchMovies(catalog, q) {
+    if (!A.discovery.searchVersions) return searchIn(catalog.items, q).map(function (item) { return {item:item, copies:[item]}; });
+    var timing = {}, results = A.discovery.searchVersions(catalog, 'movie', function (item) { return searchRank(item, q); }, 30, timing);
+    if (typeof window !== 'undefined') window.__velvoSearchGrouping = {versionIndexMs:timing.indexMs == null ? null : Math.round(timing.indexMs * 10) / 10,
+      groupMs:Math.round(timing.groupMs * 10) / 10, cards:results.length};
+    return results;
+  }
+
   A.screens.search = {
     rail: true,
     render: function (el, p, entry, restore) {
       entry.state = entry.state || { q: '' };
-      var restoreResults = restore !== false && /^r-/.test(entry.focusKey || '') && entry.state.q.trim().length >= 2;
+      var state = entry.state;
+      // Details opened from a version menu leaves that menu's card to restore.
+      var restoreResults = restore !== false && (/^r-/.test(entry.focusKey || '') || !!state.versionMenu) && state.q.trim().length >= 2;
       if (restoreResults) entry.waitFocus = true;
+      else state.versionMenu = null;
       el.innerHTML = '<div class="kbdpanel"><div class="sfield">' +
         '<div class="search-display"></div><input class="search-native hidden nt" type="text" maxlength="160" autocomplete="off">' +
         '</div><div class="search-voice"></div><div class="keys"></div>' +
@@ -1697,7 +1733,8 @@
         '<div class="vs" style="left:840px; top:0; width:1080px; height:1080px;" data-toppad="40"><div class="vtrack" style="padding-left:20px"><div class="results" style="padding-top:64px"></div></div></div>';
       var field = A.$('.search-display', el), input = A.$('.search-native', el);
       var keys = A.$('.keys', el), results = A.$('.results', el), timer = null, composing = false;
-      var editing = false;
+      var editing = false, picker = versionPicker('movie', el, state);
+      entry.closeVersions = function () { return picker.close(true); };
       input.placeholder = A.t('Ara');
       input.setAttribute('aria-label', A.t('Ara'));
 
@@ -1708,10 +1745,11 @@
         query = query.slice(0, 160);
         if (query === entry.state.q) return;
         entry.state.q = query;
+        state.versionMenu = null;
         if (input.value !== query) input.value = query;
         drawField();
         clearTimeout(timer);
-        timer = setTimeout(run, 250);
+        timer = setTimeout(refresh, 250);
       }
       function type(ch) {
         if (editing) input.blur();
@@ -1750,9 +1788,78 @@
         if (e.keyCode === A.KEY.ENTER && !composing) {
           e.preventDefault(); e.stopPropagation(); input.blur();
           clearTimeout(timer);
-          run();
+          refresh();
         }
       });
+      // Where the focused result sits on screen, kept when Details opens.
+      // Rows may come back in another order once every catalog has loaded,
+      // so the card's own position is kept rather than the scroll offsets.
+      // Back draws the query as it stands, so a pending refresh is dropped.
+      entry.saveView = function () {
+        clearTimeout(timer);
+        var card = picker.card() || (F.cur && el.contains(F.cur) && /^r-/.test(F.cur.getAttribute('data-key') || '') ? F.cur : null);
+        var vtrack = A.$('.vtrack', el), track = card && A.parentWith(card, 'track');
+        state.view = card && track ? {key:card.getAttribute('data-key'),
+          top:distance(vtrack, A.parentWith(card, 'row') || card, 'top') + (vtrack._off || 0),
+          left:distance(track, card, 'left') + (track._off || 0)} : null;
+      };
+      // Distance from a track's own origin, whatever its scroll or animation.
+      function distance(track, node, side) {
+        return node.getBoundingClientRect()[side] - track.getBoundingClientRect()[side];
+      }
+      function placeAt(track, offset, axis) {
+        offset = Math.min(0, offset);
+        var transition = track.style.transition;
+        track.style.transition = 'none';
+        track._off = offset;
+        track.style.transform = (axis === 'y' ? 'translateY(' : 'translateX(') + offset + 'px)';
+        track.getBoundingClientRect();
+        track.style.transition = transition || '';
+      }
+      // The card a version menu opened Details from, or, if results now
+      // have another card first, the card holding the chosen copy.
+      function menuCard(key) {
+        var card = F.byKey(key), chosen = (state.versionChoice || {})[key];
+        if (card && card.versionGroup) return card;
+        if (chosen == null) return null;
+        card = A.$$('.pc.has-versions', results).filter(function (c) {
+          return c.versionGroup.copies.some(function (copy) { return String(copy.id) === String(chosen); });
+        })[0] || null;
+        if (card) state.versionChoice[card.getAttribute('data-key')] = chosen;
+        return card;
+      }
+      // Back from Details: the same card at the same place on screen, and
+      // its version menu on the chosen copy when Details came from it.
+      function restoreView() {
+        var key = state.versionMenu, card = key ? menuCard(key) : null, view = state.view;
+        state.versionMenu = null;
+        if (!card) card = F.byKey(entry.focusKey);
+        var kept = !!(card && view && (view.key === key || view.key === card.getAttribute('data-key')));
+        var track = kept && A.parentWith(card, 'track'), vtrack = A.$('.vtrack', el);
+        kept = !!track;
+        if (kept) {
+          placeAt(vtrack, view.top - distance(vtrack, A.parentWith(card, 'row') || card, 'top'), 'y');
+          placeAt(track, view.left - distance(track, card, 'left'), 'x');
+        }
+        if (card && card.versionGroup && key) {
+          F.set(card, { noScroll: kept });
+          picker.open(card);
+        } else if (kept) F.set(card, { noScroll: true });
+        else A.restoreFocus(entry, true);
+      }
+
+      // Results for a new query start at the top. They replace every card, so
+      // an open version menu closes and focus on a card or in that menu moves
+      // to the keyboard. A view still waiting to be restored is out of date.
+      function refresh() {
+        if (!A.alive(entry) || entry.el !== el) return;
+        restoreResults = entry.waitFocus = false;
+        var closed = picker.close(false);
+        if (!F.cur || results.contains(F.cur) || closed && !el.contains(F.cur)) F.first();
+        placeAt(A.$('.vtrack', el), 0, 'y');
+        run();
+      }
+
       var querySerial = 0;
       function run() {
         var serial = ++querySerial;
@@ -1784,10 +1891,15 @@
             var type = g[0];
             if (!ix[type] || drawn[type]) return;
             drawn[type] = true;
-            var matches = searchIn(type === 'live' ? ix.live : ix[type].items, q);
+            var movies = type === 'movie';
+            var matches = movies ? searchMovies(ix.movie, q) : searchIn(type === 'live' ? ix.live : ix[type].items, q);
             if (!matches.length) return;
             any = true;
             var row = rowEl(g[1] + ' · ' + matches.length, matches.map(function (it) {
+              if (movies) {
+                var card = posterCard(it.item, 'r-movie' + it.item.id, true);
+                return it.copies.length > 1 ? picker.decorate(card, it) : card;
+              }
               if (it.type === 'live') {
                 var c = h('div', 'pc sm', '<div class="im" style="background-size:contain; background-color:#1b1d23"' + (A.img(it.poster, 'w185') ? ' data-bg="' + esc(it.poster) + '"' : '') + '></div><div class="pt nt">' + esc(it.title) + '</div><div class="pm nt">' + esc(it.catName) + '</div>');
                 return A.fc(c, 'r-' + it.type + it.id, function () { A.playLive(it); });
@@ -1802,7 +1914,7 @@
           if (loading && (any || !pending)) { results.removeChild(loading); loading = null; }
           if (!pending && !any && !failed) results.innerHTML = '<div class="empty">"' + esc(entry.state.q) + '" için sonuç yok.</div>';
           if (!pending && failed) results.appendChild(h('div', 'empty', 'Bazı sonuçlar yüklenemedi.'));
-          if (restoreResults && (!pending || F.byKey(entry.focusKey))) { restoreResults = false; entry.waitFocus = false; A.restoreFocus(entry, true); }
+          if (restoreResults && (!pending || F.byKey(state.versionMenu || entry.focusKey))) { restoreResults = false; entry.waitFocus = false; restoreView(); }
           A.lazy();
         });
       }
@@ -1814,12 +1926,17 @@
       loadIndex(function () { }); // arşivi arka planda hazırla
     },
     onKey: function (k, e, entry) {
+      // Back and Escape close an open version menu first.
+      if ((k === A.KEY.BACK || k === A.KEY.ESC) && entry.closeVersions && entry.closeVersions()) return true;
       // kumandadaki geri tuşu harf siler, alan boşsa ekrandan çıkar
       if ((k === A.KEY.BACK || k === A.KEY.BACKSPACE) && entry.state.q && F.cur && A.parentWith(F.cur, 'kbdpanel')) {
         F.byKey('k-del').onok();
         return true;
       }
       return false;
+    },
+    leave: function (entry) {
+      if (entry.saveView) entry.saveView();
     }
   };
 
