@@ -403,6 +403,8 @@ function autoSubtitleSetup({prefs={}, subs=[], saved, status='tamam', key='confi
  const {App,P,v}=s, searches=[], downloads=[], selections=[], overlays=[], saves=[];
  const cues=[{start:1,end:2,text:'Fixture cue'}];
  const row={id:10,language:'en'};
+ vm.runInNewContext(fs.readFileSync('app/js/subtitle-picker.js','utf8'),{App,setTimeout(){return 1;},clearTimeout(){}});
+ const spent=[];
  App.pk=name=>name+'_'+App.profileId;
  App.KEY={BLUE:406};
  App.parseSubtitleFile=text=>text==='invalid'?[]:cues;
@@ -412,7 +414,9 @@ function autoSubtitleSetup({prefs={}, subs=[], saved, status='tamam', key='confi
  };
  App.externalSubtitle={
    get(item,englishOnly){return !englishOnly || saved?.language==='en' ? saved : undefined;},
-   key(){return key;},
+   key(){return key;},keyVersion(){return 0;},automatic(){},
+   MAX_CHECKS:10,checked(){return spent.slice();},reserve(item,row){spent.push(row.id);return true;},
+   refund(){},heldUntil(){return 0;},order(a,b){return a.id-b.id;},
    search(item,lang,url,size,reply,automatic){
      const request={item,lang,url,size,reply,automatic};searches.push(request);
      return ()=>{request.canceled=true;};

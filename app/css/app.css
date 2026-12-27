@@ -353,6 +353,7 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .opt.noted { height: auto; padding-bottom: 14px; }
 .opt-note { margin: -8px 0 0 50px; font-size: 21px; line-height: 1.35; white-space: normal; color: #aeb3bd; }
 .opt.focus .opt-note { color: #3a3f48; }
+.opt.pick-note { height: auto; padding: 8px 22px 10px 72px; font-size: 22px; line-height: 1.35; white-space: normal; color: #aeb3bd; }
 /* Subtitle timing: a full-width panel over the running video. */
 #player.timing .posd, #player.timing .ppause { visibility: hidden; }
 #player.timing .vsub-overlay { bottom: 42% !important; }

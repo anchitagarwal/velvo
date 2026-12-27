@@ -5,6 +5,11 @@
   var KEY_NAME = 'velvo_opensubtitles_key';
   var MAX_TEXT = 200000;
   var HASH_BLOCK = 65536;
+  var QUOTA_NAME = 'velvo_subtitle_quota', CHECKS_NAME = 'velvo_subtitle_checks';
+  // Files the picker may download for one copy, all plays together, and the
+  // number of copies and accounts whose downloads are remembered.
+  var MAX_CHECKS = 10, MAX_CHECKED_COPIES = 300, MAX_CHECKED_ACCOUNTS = 4;
+  var HOUR = 3600000;
 
   function timestamp(value) {
     var fields = value.replace(',', '.').split(':');
@@ -87,7 +92,7 @@
 
   function request(url, key, body, cb) {
     var xhr = new XMLHttpRequest(), done = false;
-    function finish(err, value) { if (!done) { done = true; cb(err, value); } }
+    function finish(err, value) { if (!done) { done = true; cb(err, value, xhr); } }
     function fail() { finish(xhr.status ? 'HTTP ' + xhr.status : 'Bağlantı hatası'); }
     try {
       xhr.open(body ? 'POST' : 'GET', url, true);
@@ -113,6 +118,72 @@
     return function () { done = true; xhr.abort(); };
   }
 
+  // ---- download allowance of the API key
+  // After the service says none is left, or to slow down, the picker asks for
+  // nothing until the time it gave. A search by hand is still sent. What this
+  // session has heard counts, whether or not storage took it.
+  //
+  // Each key entered is saved in one write with a new random code, and a hold
+  // names the key it belongs to by that code. A hold that storage kept against
+  // our will is therefore not taken for one of a later key after a restart.
+  // Earlier versions saved the key as text and the hold without a code.
+  var keyVersion = 0; // counts the changes of the key
+  var heard;          // {until, id}, null for no hold, undefined before any answer
+  function savedKey() {
+    var saved = A.store.get(KEY_NAME, ''), record = saved && typeof saved === 'object' ? saved : {key: saved};
+    return {key: typeof record.key === 'string' ? record.key : '', id: typeof record.id === 'string' ? record.id : ''};
+  }
+  function downloadHold() {
+    if (heard !== undefined) return heard;
+    var hold = A.store.get(QUOTA_NAME, null);
+    return hold && (hold.id || '') === savedKey().id ? hold : null;
+  }
+  function holdDownloads(until) {
+    var id = until ? savedKey().id : '';
+    heard = until ? (id ? {until: until, id: id} : {until: until}) : null;
+    A.store.set(QUOTA_NAME, heard);
+  }
+  function heldUntil() {
+    var hold = downloadHold(), until = hold && hold.until, now = Date.now();
+    // A TV clock that was wrong must not block downloads for longer than a day.
+    return typeof until === 'number' && until > now && until - now <= 25 * HOUR ? until : 0;
+  }
+
+  // The seconds a reply asks to wait, given as such or as a date, or 0. The
+  // date is compared with the reply's own when it has one: a TV clock can be off.
+  function retryAfter(xhr, now) {
+    function header(name) { try { return xhr.getResponseHeader(name) || ''; } catch (e) { return ''; } }
+    var value = String(header('Retry-After')).trim(), date;
+    if (!value) return 0;
+    if (isFinite(value)) return +value;
+    date = Date.parse(value);
+    return isNaN(date) ? 0 : (date - (Date.parse(header('Date')) || now)) / 1000;
+  }
+
+  // What the answer to a download request says about the allowance.
+  // refused: nothing was handed out. limited: ask for no further file now.
+  // An answer to a request from before the key was changed, even if the same
+  // key is back, holds and frees nothing.
+  function allowance(xhr, body, version) {
+    var status = xhr.status, remaining = null, now = Date.now(), until = 0;
+    if (!body) try { body = JSON.parse(xhr.responseText); } catch (e) { /* no details */ }
+    if (body && body.remaining != null && isFinite(body.remaining)) remaining = +body.remaining;
+    var rate = status === 429;
+    // 406 also answers a file that cannot be had while downloads remain.
+    var limited = rate || (status === 406 && !(remaining > 0)) || (remaining !== null && remaining <= 0);
+    if (rate) {
+      var wait = retryAfter(xhr, now);
+      until = now + Math.min(HOUR, wait > 0 ? Math.max(5, wait) * 1000 : 60000);
+    } else if (limited) {
+      var reset = Date.parse((body && body.reset_time_utc) || '');
+      until = reset > now ? Math.min(reset, now + 24 * HOUR) : now + HOUR;
+    }
+    if (version !== keyVersion) { /* another allowance */ }
+    else if (limited) holdDownloads(until);
+    else if (remaining > 0 && downloadHold()) holdDownloads(0);
+    return {status: status, remaining: remaining, limited: limited, refused: limited && status >= 400 || status === 401 || status === 403 || status === 406};
+  }
+
   function releaseEdition(name) {
     var words = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ');
     if (/\b(?:extended|uzun versiyon)\b/.test(words)) return 'extended';
@@ -130,19 +201,192 @@
   function subtitleKey(item) {
     return JSON.stringify([item.kind, String(item.id), item.ext || '', item.title, item.season || 0, item.epNum || 0]);
   }
-  function library() { return A.store.get(A.pk('velvo_external_subtitles'), {}); }
 
   function english(lang) { return /^(en|eng)(-|$)/i.test(lang || ''); }
 
-  function automaticLibrary(create) {
-    var scope = A.accountStoreScope && A.accountStoreScope(create);
-    if (!scope) return null;
-    var record = A.store.get(A.pk('velvo_auto_subtitles'), null);
-    return record && record.scope === scope && record.entries ? record : {scope: scope, entries: {}};
+  // Automatic subtitles belong to the active profile and saved account.
+  // Without a saved account or storage they last for this session.
+  var session = {};
+  function scopedRecord(name, create) {
+    var scope = A.accountStoreScope && A.accountStoreScope(create, true);
+    if (!scope) {
+      if (session.creds !== A.creds || session.profile !== A.profileId) session = {creds: A.creds, profile: A.profileId};
+      return session[name] || (session[name] = {scope: null, entries: {}});
+    }
+    var record = A.store.get(A.pk(name), null);
+    return record && record.scope === scope && record.entries && typeof record.entries === 'object' ? record : {scope: scope, entries: {}};
+  }
+  function automaticLibrary(create) { return scopedRecord('velvo_auto_subtitles', create); }
+
+  // ---- subtitles saved by hand
+  // They belong to the active profile and saved account too. In a profile's
+  // record a scope of the account stands before the key of the video, see
+  // A.accountFiles. Keys without one are from versions that kept no account:
+  // those subtitles belong to the account that was saved then. Nothing of
+  // another account is shown, changed or removed for that.
+  var MANUAL_NAME = 'velvo_external_subtitles';
+  function library() {
+    var data = A.store.get(A.pk(MANUAL_NAME), null);
+    return plainObject(data) ? data : {};
+  }
+  function accountFiles(create) {
+    return A.accountFiles ? A.accountFiles(create) : {scope: A.accountStoreScope ? A.accountStoreScope(create, true) : null, old: false};
+  }
+  function savedAccount() { return !!A.accountSaved && A.accountSaved(); }
+  // Without a scope they last for this session.
+  function savedByHand(item) {
+    var key = subtitleKey(item), data = library(), files = accountFiles(Object.keys(data).length > 0);
+    return (files.scope ? data[files.scope + key] : scopedRecord('manual').entries[key]) || (files.old ? data[key] : undefined);
+  }
+
+  // Whether two keys of automaticTarget name the same copy of the same film
+  // or episode. A year or IMDb ID known to only one of them, as before and
+  // after Details loaded, is no contradiction. Another cut is another copy.
+  function sameCopy(a, b) {
+    var fixed = [0, 1, 2, 6, 7, 8, 9], loose = [4, 5];
+    return fixed.every(function (i) { return a[i] === b[i]; }) && loose.every(function (i) { return !a[i] || !b[i] || a[i] === b[i]; }) &&
+      (a[3] === b[3] || !!a[5] && a[5] === b[5]);
+  }
+  function keyOf(entries, key) {
+    if (Object.prototype.hasOwnProperty.call(entries, key)) return key;
+    var wanted = JSON.parse(key);
+    return Object.keys(entries).filter(function (other) {
+      try { return sameCopy(JSON.parse(other), wanted); } catch (e) { return false; }
+    })[0] || '';
+  }
+  // The key for writing keeps what either one knows.
+  function moveEntry(entries, key) {
+    var old = keyOf(entries, key), entry = old && entries[old], next = JSON.parse(key);
+    if (old && old !== key) {
+      var before = JSON.parse(old);
+      next[4] = next[4] || before[4];
+      next[5] = next[5] || before[5];
+      delete entries[old];
+      entries[JSON.stringify(next)] = entry;
+    }
+    return JSON.stringify(next);
+  }
+
+  function checkedFiles(entry) { return entry && Array.isArray(entry.ids) ? entry.ids : []; }
+
+  // ---- downloads spent, by account
+  // An account must be known again after another one was used, or its files
+  // would be downloaded twice. Each profile's record holds a random salt and
+  // an account is a short code made with it from the server, the username and,
+  // for a list, the usual choices of format. That works for the usual
+  // addresses only: a server without a path, or its get.php with a username,
+  // a password and nothing unknown. Any other part may be a secret, and even a
+  // code would let someone test a guess at it, so '' is the name of those.
+  function accountName(creds) {
+    creds = creds || {};
+    var list = creds.type === 'm3u', address = String((list ? creds.url : creds.base) || '').trim(), fields = {}, known = true;
+    var parts = (list ? /^(https?):\/\/([^\/?#@:\s]+)(?::(\d+))?\/get\.php\?([^?#;\s]+)$/i : /^(?:(https?):\/\/)?([^\/?#@:\s]+)(?::(\d+))?\/*$/i).exec(address);
+    if (!parts) return '';
+    if (list) parts[4].split('&').forEach(function (field) {
+      var pair = /^(username|password|type|output)=([^=]+)$/i.exec(field), name = pair && pair[1].toLowerCase();
+      if (!pair || Object.prototype.hasOwnProperty.call(fields, name) ||
+          name === 'type' && !/^m3u(?:_plus)?$/.test(pair[2]) || name === 'output' && !/^(?:ts|mpegts|hls|m3u8|rtmp)$/.test(pair[2])) known = false;
+      else fields[name] = pair[2];
+    });
+    var scheme = (parts[1] || 'http').toLowerCase(), user = String((list ? fields.password && fields.username : creds.user) || '');
+    return known && user ? JSON.stringify([list ? 'm3u' : 'xtream', scheme, parts[2].toLowerCase(), parts[3] || (scheme === 'https' ? '443' : '80'), user,
+      fields.type || '', fields.output || '']) : '';
+  }
+  // Those go by a random scope of the saved account, which only a new
+  // password outlives, or by their place among those of this session.
+  var sessionLists = [];
+  function listName(saved) {
+    if (saved) return 'list ' + (accountFiles(false).scope || '');
+    var creds = A.creds || {}, address = JSON.stringify([creds.type, creds.url, creds.base, creds.user, creds.pass]);
+    if (sessionLists.indexOf(address) < 0) sessionLists.push(address);
+    return 'list ' + sessionLists.indexOf(address);
+  }
+  function accountCode(salt, name) {
+    var text = salt + name + salt, h = 2166136261;
+    for (var i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = (h + (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24)) >>> 0;
+    }
+    return 'a' + ((h ^ h >>> 15) >>> 0).toString(36);
+  }
+  function plainObject(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
+
+  // The active account's part of the active profile's record. Without a saved
+  // account it lasts for this session.
+  var sessionChecks = {};
+  function spending() {
+    var saved = !!A.accountSaved && A.accountSaved();
+    var record = saved ? A.store.get(A.pk(CHECKS_NAME), null) : sessionChecks[A.profileId];
+    if (!plainObject(record) || typeof record.salt !== 'string' || !record.salt || !plainObject(record.accounts)) {
+      record = {salt: Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2), accounts: {}};
+    }
+    var name = accountName(A.creds), code = accountCode(record.salt, name || listName(saved)), account = record.accounts[code];
+    if (!plainObject(account) || !plainObject(account.entries)) account = {at: 0, entries: {}};
+    if (!name) account.anonymous = true;
+    return {saved: saved, record: record, code: code, account: account, entries: account.entries};
+  }
+
+  // Drops the oldest members of a record beyond a limit, but not one of them.
+  function bound(all, limit, kept) {
+    var keys = Object.keys(all);
+    if (keys.length > limit) keys.filter(function (key) { return key !== kept; })
+      .sort(function (a, b) { return ((all[a] && all[a].at) || 0) - ((all[b] && all[b].at) || 0); })
+      .slice(0, keys.length - limit).forEach(function (key) { delete all[key]; });
+  }
+
+  // Records a download before it is asked for, so one that was cut short
+  // still counts. False when it may not or could not be recorded.
+  function changeChecks(item, row, add) {
+    var target = automaticTarget(item);
+    if (!target || row.automaticKey !== target.key) return false;
+    // A saved account outlives this session, so its downloads must as well,
+    // and there must be room to keep the winner.
+    if (A.accountSaved && A.accountSaved() ? !A.accountStoreScope(true, true) : A.store.get('iptv_creds', null)) return false;
+    var spent = spending(), entries = spent.entries, accounts = spent.record.accounts;
+    var key = moveEntry(entries, target.key), before = checkedFiles(entries[key]);
+    var ids = before.filter(function (id) { return id !== row.id; });
+    if (add) {
+      if (ids.length !== before.length || ids.length >= MAX_CHECKS) return false;
+      ids.push(row.id);
+    }
+    if (ids.length) entries[key] = {ids: ids, at: Date.now()}; else delete entries[key];
+    bound(entries, MAX_CHECKED_COPIES, key);
+    spent.account.at = Date.now();
+    accounts[spent.code] = spent.account;
+    // Lists of earlier sign-ins cannot come back.
+    if (spent.saved) Object.keys(accounts).forEach(function (code) {
+      if (code !== spent.code && accounts[code] && accounts[code].anonymous) delete accounts[code];
+    });
+    bound(accounts, MAX_CHECKED_ACCOUNTS, spent.code);
+    if (!spent.saved) { sessionChecks[A.profileId] = spent.record; return true; }
+    A.store.set(A.pk(CHECKS_NAME), spent.record);
+    return (checkedFiles(spending().entries[key]).indexOf(row.id) >= 0) === add;
+  }
+
+  // Whether the search says a result covers only a part of the video: one
+  // file of several, or only the lines in a foreign language. A disc number
+  // counts in the release or file name, but not within the title.
+  function partial(attrs, title) {
+    var file = attrs.files[0];
+    function words(text) { return ' ' + String(text || '').toLowerCase().replace(/['’‘]/g, '').replace(/[\u0000-\u002f\u003a-\u0060\u007b-\u00bf]+/g, ' ').trim() + ' '; }
+    function disc(text) { return / cd ?[1-9](?: ?of ?[2-9])? /.test(words(text).replace(words(title), '  ')); }
+    return attrs.files.length > 1 || +attrs.nb_cd > 1 || +file.cd_number > 1 || attrs.foreign_parts_only === true ||
+      disc(attrs.release) || disc(file.file_name);
+  }
+
+  // The order in which files are tried, from what the search says about them.
+  function order(a, b) {
+    return Number(b.match) - Number(a.match) || b.edition - a.edition || (a.doubt || 0) - (b.doubt || 0) ||
+      Number(a.hearingImpaired) - Number(b.hearingImpaired) || b.downloads - a.downloads || a.id - b.id;
+  }
+  // One row for each file, the first of any repeated ones.
+  function distinctRows(rows) {
+    var seen = {};
+    return rows.filter(function (row) { var first = !seen[row.id]; seen[row.id] = true; return first; });
   }
 
   function saveEntry(data, key, row, raw) {
-    data[key] = { text: raw, language: row.language, release: row.release, added: Date.now() };
+    data[key] = { text: raw, language: row.language, release: row.release, id: row.id, added: Date.now() };
     var bytes = 0;
     Object.keys(data).sort(function (a, b) { return data[b].added - data[a].added; }).forEach(function (k) {
       bytes += data[k].text.length;
@@ -254,8 +498,15 @@
   }
 
   A.externalSubtitle = {
-    key: function () { return A.store.get(KEY_NAME, ''); },
-    saveKey: function (key) { A.store.set(KEY_NAME, key); },
+    key: function () { return savedKey().key; },
+    saveKey: function (key) {
+      if (key === savedKey().key) return;
+      var id = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+      A.store.set(KEY_NAME, {key: key, id: id});
+      // The allowance goes with the key. One that storage refused changes nothing.
+      if (savedKey().id === id) { keyVersion++; holdDownloads(0); }
+    },
+    keyVersion: function () { return keyVersion; },
     canMatch: function (item) { return !!automaticTarget(item); },
     favoriteEvidence: function (item) {
       var source = A.extend({}, item, {kind:item.type});
@@ -274,29 +525,50 @@
         {scope:scope, imdb:target.imdb, year:target.year, cut:target.cut, listedImdb:target.listedImdb};
     },
     get: function (item, englishOnly, automaticSource) {
-      var manual = library()[subtitleKey(item)];
+      var manual = savedByHand(item);
       if (manual && (!englishOnly || english(manual.language))) return manual;
-      var record = automaticLibrary(false);
-      var target = record && automaticTarget(automaticSource || item);
-      return target ? record.entries[target.key] : undefined;
+      return this.automatic(automaticSource || item);
     },
+    // The subtitle Velvo found by itself for this copy.
+    automatic: function (item) {
+      var target = automaticTarget(item), entries = target && automaticLibrary(false).entries;
+      var key = target && keyOf(entries, target.key);
+      return key ? A.extend({}, entries[key], {automatic: true}) : undefined;
+    },
+    // The files downloaded so far to pick a subtitle for this copy.
+    MAX_CHECKS: MAX_CHECKS,
+    checked: function (item) {
+      var target = automaticTarget(item), entries = target && spending().entries;
+      return target ? checkedFiles(entries[keyOf(entries, target.key)]).slice() : [];
+    },
+    reserve: function (item, row) { return changeChecks(item, row, true); },
+    // For a download the service refused, which therefore cost nothing.
+    refund: function (item, row) { changeChecks(item, row, false); },
+    // When downloads may go on, or 0 if nothing holds them.
+    heldUntil: heldUntil,
+    order: order,
     save: function (item, row, raw) {
-      var key = subtitleKey(item), data = library();
-      saveEntry(data, key, row, raw);
-      A.store.set(A.pk('velvo_external_subtitles'), data);
-      var saved = library()[key];
+      var files = accountFiles(true), scope = files.scope;
+      if (!scope && savedAccount()) return false; // storage refuses it
+      var key = subtitleKey(item), data = scope ? library() : scopedRecord('manual').entries;
+      if (scope && files.old) delete data[key]; // replaced
+      saveEntry(data, (scope || '') + key, row, raw);
+      if (scope) A.store.set(A.pk(MANUAL_NAME), data);
+      var saved = savedByHand(item);
       return !!(saved && saved.text === raw && saved.language === row.language);
     },
     saveAutomatic: function (item, row, raw) {
       var target = automaticTarget(item);
-      if (!target || row.automaticKey !== target.key || !english(row.language)) return;
-      var record = automaticLibrary(true);
-      if (!record) return;
-      saveEntry(record.entries, target.key, {language:row.language}, raw);
+      if (!target || row.automaticKey !== target.key || !english(row.language)) return false;
+      var record = automaticLibrary(true), key = moveEntry(record.entries, target.key);
+      saveEntry(record.entries, key, {language:row.language, id:row.id}, raw);
+      if (!record.scope) return true;
       A.store.set(A.pk('velvo_auto_subtitles'), record);
+      var saved = automaticLibrary(false).entries[key];
+      return !!saved && saved.text === raw;
     },
     search: function (item, lang, url, size, cb, automatic) {
-      var key = this.key(), pending, stopped = false;
+      var key = this.key(), version = keyVersion, pending, stopped = false;
       if (!key) { cb('API anahtarı gerekli'); return function () {}; }
       var target = automatic && automaticTarget(item);
       if (automatic && !target) {
@@ -316,46 +588,57 @@
           '&type=movie' + (year ? '&year=' + year : ''));
       function search(hash) {
         if (stopped) return;
-        pending = request(API + '/subtitles' + query + (hash ? '&moviehash=' + hash : ''), key, null, function (err, json) {
+        pending = request(API + '/subtitles' + query + (hash ? '&moviehash=' + hash : ''), key, null, function (err, json, xhr) {
           if (stopped) return;
-          if (err) { cb(err); return; }
+          if (err) { if (xhr.status === 429) allowance(xhr, null, version); cb(err); return; }
           var rows = (json && Array.isArray(json.data) ? json.data : []).map(function (result) {
             var x = (result && result.attributes) || {}, file = x.files && x.files[0];
-            if (!file || !/^[1-9]\d{0,12}$/.test(String(file.file_id)) || (target && !automaticMatch(item, target, x, file))) return null;
+            if (!file || !/^[1-9]\d{0,12}$/.test(String(file.file_id)) || (target && (partial(x, target.title) || !automaticMatch(item, target, x, file)))) return null;
             var row = {
               id: +file.file_id, language: String(x.language || lang).slice(0, 16),
               release: String(x.release || file.file_name || '').slice(0, 140),
               match: !automatic && x.moviehash_match === true, hearingImpaired: x.hearing_impaired === true, downloads: +x.download_count || 0
             };
-            if (target) row.automaticKey = target.key;
+            row.edition = editionScore(edition, row.release);
+            if (target) {
+              row.automaticKey = target.key;
+              // Machine translations are tried last.
+              row.doubt = x.machine_translated === true || x.ai_translated === true ? 1 : 0;
+            }
             return row;
           }).filter(Boolean);
-          rows.sort(function (a, b) {
-            return Number(b.match) - Number(a.match) ||
-              editionScore(edition, b.release) - editionScore(edition, a.release) ||
-              Number(a.hearingImpaired) - Number(b.hearingImpaired) ||
-              b.downloads - a.downloads || a.id - b.id;
-          });
-          cb(null, rows.slice(0, 10));
+          // Enough for the picker to skip every file it has had before.
+          cb(null, distinctRows(rows.sort(order)).slice(0, target ? 2 * MAX_CHECKS : 10));
         });
       }
       var cancelHash = getHash(automatic ? null : url, size, search);
       return function () { stopped = true; cancelHash(); if (pending) pending(); };
     },
-    download: function (row, cb) {
-      var fileRequest;
-      var lookup = request(API + '/download', this.key(), { file_id: row.id, sub_format: 'srt' }, function (err, result) {
-        if (err) { cb(err); return; }
+    // cb(error, text, cues, answer): answer is what allowance() makes of the
+    // reply. granted means the service handed out the file, whatever became
+    // of it afterwards. The file itself is fetched when gate(fetch), if given,
+    // calls fetch.
+    download: function (row, cb, gate) {
+      var fileRequest, stopped = false, version = keyVersion;
+      var lookup = request(API + '/download', this.key(), { file_id: row.id, sub_format: 'srt' }, function (err, result, xhr) {
+        var answer = allowance(xhr, result, version);
+        if (err) { cb(err, null, null, answer); return; }
+        answer.granted = true;
         var link = String((result && result.link) || '');
-        if (!/^https:\/\/(?:[a-z0-9-]+\.)*opensubtitles\.(?:com|org)\//i.test(link)) { cb('İndirme adresi geçersiz'); return; }
-        fileRequest = request(link, '', null, function (error, text) {
-          if (error) { cb(error); return; }
-          var cues = A.parseSubtitleFile(text);
-          if (!cues.length) { cb('Altyazılar okunamadı'); return; }
-          cb(null, text, cues);
-        });
+        if (!/^https:\/\/(?:[a-z0-9-]+\.)*opensubtitles\.(?:com|org)\//i.test(link)) { cb('İndirme adresi geçersiz', null, null, answer); return; }
+        function fetchFile() {
+          if (stopped || fileRequest) return;
+          fileRequest = request(link, '', null, function (error, text, file) {
+            answer.status = file.status;
+            if (error) { cb(error, null, null, answer); return; }
+            var cues = A.parseSubtitleFile(text);
+            if (!cues.length) { cb('Altyazılar okunamadı', null, null, answer); return; }
+            cb(null, text, cues, answer);
+          });
+        }
+        if (gate) gate(fetchFile); else fetchFile();
       });
-      return function () { lookup(); if (fileRequest) fileRequest(); };
+      return function () { stopped = true; lookup(); if (fileRequest) fileRequest(); };
     }
   };
 

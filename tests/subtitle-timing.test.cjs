@@ -7,7 +7,7 @@ const {Node, loadApp} = require('./fake-dom.cjs');
 const {script, render} = require('./subtitle-sync-fixture.cjs');
 
 const LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, OK = 13, BACK = 461, ESC = 27, STOP = 413;
-const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitles', 'scrub', 'subtitle-sync', 'subtitle-timing', 'vod-relay', 'player', 'discovery'];
+const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitles', 'scrub', 'subtitle-sync', 'subtitle-timing', 'subtitle-picker', 'vod-relay', 'player', 'discovery'];
 const account = {type:'xtream', base:'fixture-provider', user:'fixture-user', pass:'fixture-password'};
 
 for (const name of ['load', 'removeAttribute']) if (!Node.prototype[name]) Node.prototype[name] = function () {};
@@ -1444,7 +1444,8 @@ test('only downloaded captions offer it, for movies and episodes, manual or auto
   s.A.externalSubtitle.saveKey('fixture-key');
   s.A.externalSubtitle.search = (it, lang, url, size, cb) => { cb(null, [{id:row, language:'en', release:'r'}]); return () => {}; };
   s.A.externalSubtitle.download = (r, cb) => { cb(null, text, s.A.parseSubtitleFile(text)); return () => {}; };
-  s.at(100); s.at(100.5); s.at(101);
+  s.A.externalSubtitle.reserve = () => true;
+  s.at(100); s.at(100.5); s.at(101); s.wait(3000);
   s.timing(); auto(s); assert.equal(s.out, '5.0 s earlier'); s.wait(800); s.tap(OK);
   text = spoken(-3); row = 8;
   s.menu(); s.select('sub-online'); if (s.node('sub-online-result-0')) s.select('sub-online-result-0');
@@ -1772,9 +1773,10 @@ test('conversions work for automatic downloads, and for a search result on MKV t
     s.A.externalSubtitle.saveKey('fixture-key');
     s.A.externalSubtitle.search = (it, lang, url, size, cb) => { cb(null, [{id:7, language:'en', release:'r'}]); return () => {}; };
     s.A.externalSubtitle.download = (r, cb) => { cb(null, spoken(0), s.A.parseSubtitleFile(spoken(0))); return () => {}; };
+    s.A.externalSubtitle.reserve = () => true;
   };
   serveText(found);
-  found.at(100); found.at(100.5); found.at(101);
+  found.at(100); found.at(100.5); found.at(101); found.wait(3000);
   keep(found); inStep(found, 0.2, 'automatic');
 
   const RELAY = 'http://127.0.0.1:5/' + 'c'.repeat(48);
