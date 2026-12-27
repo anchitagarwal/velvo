@@ -190,7 +190,7 @@ var App = (function () {
     remove: function (id) {
       this.save(this.list().filter(function (p) { return p.id !== id; }));
       if (A.clearResumeProfile) A.clearResumeProfile(id);
-      ['sahne_prefs_', 'sahne_progress_', 'sahne_fav_', 'sahne_trackmem_'].forEach(function (k) { try { localStorage.removeItem(k + id); } catch (e) { /* yoksay */ } });
+      ['sahne_prefs_', 'sahne_progress_', 'sahne_fav_', 'sahne_trackmem_', 'velvo_auto_subtitles_'].forEach(function (k) { try { localStorage.removeItem(k + id); } catch (e) { /* yoksay */ } });
     }
   };
 
@@ -212,7 +212,7 @@ var App = (function () {
 
   // TV'nin dili (ör. 'tr', 'de'); ses ve altyazı tercihinin varsayılanı
   A.homeLang = String(navigator.language || 'en').toLowerCase().split('-')[0] || 'en';
-  var PREF_DEFAULTS = { uiLang: 'auto', audio: A.homeLang, sub: A.homeLang, subOffWithTrAudio: true, subSize: 2, subColor: 2, subBg: 'none', subPos: 0 };
+  var PREF_DEFAULTS = { uiLang: 'auto', audio: A.homeLang, sub: A.homeLang, autoEnglishSubtitles: true, subOffWithTrAudio: true, subSize: 2, subColor: 2, subBg: 'none', subPos: 0 };
   A.useProfile = function (id) {
     if (!A.profiles.get(id)) id = (A.profiles.list()[0] || {}).id;
     A.profileId = id;

@@ -355,13 +355,13 @@ test('changing media cancels a pending relay fallback and ignores its stale read
 });
 
 const testAccount={type:'xtream',base:'fixture-provider',user:'fixture-user',pass:'fixture-password'};
-function resumeSetup({storage={},profileId='p1',creds={...testAccount},progress={t:120,dur:600},storageUnavailable=false}={}) {
+function resumeSetup({storage={},profileId='p1',creds={...testAccount},progress={t:120,dur:600},storageUnavailable=false,prefs,applyTrackPrefs=false}={}) {
  const writes=[],calls=[],toasts=[],relays=[],events={},callbacks=new Map(),choices={},store=storage;
  if(!Object.hasOwn(store,'iptv_creds')) store.iptv_creds={...creds};
  let saved=progress;
  let clock=0;
  const App={screens:{},creds,profileId,log(){},toast(message){toasts.push(message);},esc(x){return x;},
-  streamUrl(kind,id){return 'stream-'+id;},prefs:{},progress:{get(){return saved;},put(key,value){writes.push([key,value.t]);saved={...saved,...value};}},
+  streamUrl(kind,id){return 'stream-'+id;},prefs:prefs || {},progress:{get(){return saved;},put(key,value){writes.push([key,value.t]);saved={...saved,...value};}},
   store:{get(key,fallback){return storageUnavailable?fallback:Object.hasOwn(store,key)?JSON.parse(JSON.stringify(store[key])):fallback;},set(key,value){if(!storageUnavailable)store[key]=JSON.parse(JSON.stringify(value));}},
   isM3U(){return this.creds?.type==='m3u';},
   h(tag,cls,html){const node={tag,cls,html,children:[],appendChild(child){child.parentNode=this;this.children.push(child);return child;},removeChild(child){this.children.splice(this.children.indexOf(child),1);child.parentNode=null;}};return node;},
@@ -370,7 +370,9 @@ function resumeSetup({storage={},profileId='p1',creds={...testAccount},progress=
    relays.push({url,ready,resumeAt,invalid});return ()=>calls.push(['cancelRelay']);
   }};
  const code=fs.readFileSync('app/js/player.js','utf8').replace('}(App));',
-  'updateBar=labels=armHide=showControls=applyPrefs=function(){};App.__test={load:load,bindVideo:bindVideo,saveProgress:saveProgress,togglePlay:togglePlay,openPop:openPop,P:P};}(App));');
+  'updateBar=labels=armHide=showControls=function(){};' + (applyTrackPrefs ? '' : 'applyPrefs=function(){};') +
+  'App.__test={load:load,bindVideo:bindVideo,saveProgress:saveProgress,togglePlay:togglePlay,openPop:openPop,' +
+  'playQueue:playQueue,restart:restartFromBeginning,seekBy:seekBy,rememberTracks:rememberTracks,P:P};}(App));');
  vm.runInNewContext(code,{App,window:{},document:{removeEventListener(){}},Uint8Array,
   setTimeout(fn){callbacks.set(++clock,fn);return clock;},clearTimeout(id){callbacks.delete(id);},clearInterval(){}});
  App.probe=(url,ext,cb,prepare)=>{prepare('mp4',()=>{});return ()=>calls.push(['cancelProbe']);};
@@ -394,6 +396,268 @@ test('saved resume survives startup events and exit when the native clock never 
  s.fire('seeked');s.fire('playing');s.fire('timeupdate');s.save(false);
  s.v.currentTime=0;s.fire('timeupdate');s.App.screens.player.leave();
  assert.deepEqual(s.writes,[]);
+});
+
+function autoSubtitleSetup({prefs={}, subs=[], saved, status='tamam', key='configured', mkv, storage}={}) {
+ const s=resumeSetup({storage,applyTrackPrefs:true,prefs:{sub:'en',autoEnglishSubtitles:true,subOffWithTrAudio:true,...prefs}});
+ const {App,P,v}=s, searches=[], downloads=[], selections=[], overlays=[], saves=[];
+ const cues=[{start:1,end:2,text:'Fixture cue'}];
+ const row={id:10,language:'en'};
+ App.pk=name=>name+'_'+App.profileId;
+ App.KEY={BLUE:406};
+ App.parseSubtitleFile=text=>text==='invalid'?[]:cues;
+ App.probe=(url,ext,cb,prepare)=>{
+   prepare(mkv ? 'mkv' : 'mp4',()=>cb({status, audio:[], subs, mkv}));
+   return ()=>{};
+ };
+ App.externalSubtitle={
+   get(item,englishOnly){return !englishOnly || saved?.language==='en' ? saved : undefined;},
+   key(){return key;},
+   search(item,lang,url,size,reply,automatic){
+     const request={item,lang,url,size,reply,automatic};searches.push(request);
+     return ()=>{request.canceled=true;};
+   },
+   download(result,reply){
+     const request={result,reply};downloads.push(request);
+     return ()=>{request.canceled=true;};
+   },
+   saveAutomatic(item,result,text){saves.push({item,result,text});}
+ };
+ App.externalSubtitleOverlay=(video,layer,lines)=>{overlays.push(lines);return ()=>{};};
+ App.luna=(uri,params,reply)=>{
+   if(reply)selections.push({method:uri.split('/').pop(),params,reply});
+ };
+ v.audioTracks=[{language:'eng',enabled:true}];
+ P.overlay={style:{}};
+ const tick=time=>{v.currentTime=time;s.fire('timeupdate');};
+ const advance=(at=120)=>{tick(at);tick(at+0.5);tick(at+1);};
+ const ready=()=>{s.ready();s.fire('loadedmetadata');s.fire('playing');};
+ const load=(item)=>{App.__test.load(item);ready();};
+ const start=()=>{s.start();ready();};
+ return {...s,searches,downloads,selections,overlays,saves,row,cues,tick,advance,load,start};
+}
+
+test('automatic indexed MKV subtitles issue their first Range only after verified clock motion',()=>{
+ for(const enabled of [true,false]){
+   const s=autoSubtitleSetup({prefs:{autoEnglishSubtitles:enabled},
+     subs:[{lang:'eng',number:2,codec:'S_TEXT/UTF8'}],mkv:{cuesOffset:800,segmentStart:32,secondsPerTick:0.001}});
+   const requests=[];
+   class XHR {
+     constructor(){requests.push(this);}
+     open(){}
+     setRequestHeader(name,value){if(name==='Range')this.range=value;}
+     send(){}
+     abort(){this.aborted=true;}
+   }
+   vm.runInNewContext(fs.readFileSync('app/js/mkv-subtitles.js','utf8'),{App:s.App,XMLHttpRequest:XHR});
+   s.App.__test.load({kind:'movie',id:1,title:'Fixture',ext:'mkv',resume:true});
+   s.ready();
+   s.fire('loadedmetadata');
+   s.fire('playing');
+   s.fire('seeked');
+   s.tick(120);
+   assert.deepEqual(requests,[]);
+   s.advance();
+   assert.deepEqual(requests.map(request=>request.range),enabled?['bytes=800-815']:[]);
+   assert.equal(s.searches.length,0);
+   if(enabled){
+     s.App.screens.player.onKey(s.App.KEY.BLUE);
+     assert.equal(requests[0].aborted,true);
+     assert.equal(requests.length,2); // The manual choice may read immediately.
+   }
+ }
+});
+
+test('an unavailable remembered series subtitle language prevents English auto selection',()=>{
+ for(const subs of [[],[{lang:'eng'}]]){
+   const s=autoSubtitleSetup({subs,saved:{language:'en',text:'saved'}});
+   s.store.sahne_trackmem_p1={5:{sub:'tr'}};
+   s.load({kind:'series',id:20,seriesId:5,season:1,epNum:1,title:'Fixture series',ext:'mp4'});
+   s.advance(0);
+   assert.deepEqual(s.selections,[]);
+   assert.deepEqual(s.searches,[]);
+ }
+});
+
+test('remembered English series subtitles wait for forward motion, retain SDH and allow manual Off',()=>{
+ for(const choice of ['sdh','off','manual-off','disabled']){
+   const s=autoSubtitleSetup({prefs:{autoEnglishSubtitles:choice!=='disabled'},
+     subs:[{lang:'eng',number:2,codec:'S_TEXT/UTF8'},{lang:'eng',name:'English SDH',number:3,codec:'S_TEXT/UTF8'}],
+     mkv:{cuesOffset:800,segmentStart:32,secondsPerTick:0.001}});
+   s.store.sahne_trackmem_p1={5:{sub:choice==='off'?'off':'en',sdh:true}};
+   const reads=[];
+   s.App.supportsMkvText=()=>true;
+   s.App.loadMkvTextIndex=(_url,info,cb)=>{
+     const request={info,cb};
+     reads.push(request);
+     return ()=>{request.canceled=true;};
+   };
+   s.App.__test.load({kind:'series',id:20,seriesId:5,season:1,epNum:1,title:'Fixture series',ext:'mkv'});
+   s.ready();s.fire('loadedmetadata');
+   assert.deepEqual(reads.map(read=>read.info.track),choice==='disabled'?[3]:[]);
+   s.fire('playing');s.tick(0);s.tick(0);
+   assert.equal(reads.length,choice==='disabled'?1:0);
+   s.advance(0);
+   assert.deepEqual(reads.map(read=>read.info.track),choice==='off'?[]:[3]);
+   if(choice==='manual-off'){
+     // With embedded selection still pending, the quick menu can make an
+     // explicit Off choice after cycling to the second embedded track.
+     for(let i=0;i<2;i++){
+       s.App.screens.player.onKey(s.App.KEY.BLUE);
+       const latest=reads.at(-1);
+       latest.cb('fixture index unavailable');
+       s.selections.at(-1).reply(null);
+       s.selections.at(-1).reply(null);
+     }
+     s.App.screens.player.onKey(s.App.KEY.BLUE);
+     s.selections.at(-1).reply(null);
+     assert.equal(reads[0].canceled,true);
+     assert.equal(s.P.subSel,-1);
+     assert.equal(s.store.sahne_trackmem_p1[5].sub,'off');
+     s.advance(5);
+     assert.equal(reads.length,3);
+   }
+   assert.equal(s.searches.length,0);
+ }
+});
+
+test('English auto subtitles wait for forward playback and fetch once in the background with English audio',()=>{
+ const s=autoSubtitleSetup();
+ s.start();
+ s.fire('seeked');
+ s.tick(120);s.tick(120);
+ assert.equal(s.searches.length,0);
+ s.tick(120.5);
+ assert.equal(s.searches.length,0);
+ s.tick(121);
+ assert.equal(s.searches.length,1);
+ const request=s.searches[0], callsBefore=s.calls.slice();
+ assert.deepEqual([request.item.id,request.lang,request.url,request.size,request.automatic],[1,'en',null,0,true]);
+ request.reply(null,[s.row,{id:11,language:'en'}]);
+ assert.deepEqual(s.downloads.map(x=>x.result),[s.row]);
+ s.downloads[0].reply(null,'download',s.cues);
+ assert.equal(s.overlays.length,0);
+ assert.equal(s.saves.length,0);
+ s.selections[0].reply(null);
+ assert.equal(s.P.subSel,-2);
+ assert.deepEqual(s.overlays,[s.cues]);
+ assert.deepEqual(s.saves.map(x=>[x.item.id,x.text]),[[1,'download']]);
+ s.advance(122);
+ assert.equal(s.searches.length,1);
+ assert.deepEqual(s.calls,callsBefore);
+ assert.deepEqual(s.toasts,[]);
+});
+
+test('automatic English uses embedded, then saved, with legacy behavior when disabled',()=>{
+ const embedded=autoSubtitleSetup({subs:[{lang:'eng'}],saved:{language:'en',text:'saved'}});
+ embedded.start();embedded.advance();embedded.selections[0].reply(null);embedded.selections[1].reply(null);
+ assert.equal(embedded.P.subSel,0);
+ assert.equal(embedded.searches.length,0);
+ const saved=autoSubtitleSetup({subs:[{lang:'tr'}],saved:{language:'en',text:'saved'}});
+ saved.start();saved.selections[0].reply(null);saved.advance();
+ assert.deepEqual(saved.overlays,[saved.cues]);
+ assert.equal(saved.searches.length,0);
+ const disabled=autoSubtitleSetup({prefs:{autoEnglishSubtitles:false},subs:[{lang:'eng'}]});
+ disabled.start();disabled.advance();
+ assert.deepEqual(disabled.selections,[]);
+ assert.equal(disabled.searches.length,0);
+});
+
+test('automatic English stays idle without track evidence, a key, English preference or with explicit Off',()=>{
+ for(const options of [{status:'hata'},{status:'yok'},{key:''},{prefs:{sub:'off'}},{prefs:{sub:'tr'}}]){
+   const s=autoSubtitleSetup(options);
+   s.start();s.advance();
+   assert.equal(s.searches.length,0,JSON.stringify(options));
+ }
+ const live=autoSubtitleSetup();
+ live.App.__test.load({kind:'live',id:8,title:'Live fixture'});
+ live.v.readyState=4;live.fire('loadedmetadata');live.advance(0);
+ assert.equal(live.searches.length,0);
+ const series=autoSubtitleSetup();
+ series.store.sahne_trackmem_p1={5:{sub:'off'}};
+ series.load({kind:'series',id:20,seriesId:5,season:1,epNum:1,title:'Fixture series',ext:'mp4'});
+ series.advance(0);
+ assert.equal(series.searches.length,0);
+});
+
+test('manual track selection and Off cancel automatic subtitle work before late replies',()=>{
+ for(const subs of [[],[{lang:'tr'}]]){
+   const s=autoSubtitleSetup({subs});
+   s.start();s.advance();
+   s.searches[0].reply(null,[s.row]);
+   s.App.screens.player.onKey(s.App.KEY.BLUE);
+   assert.equal(s.downloads[0].canceled,true);
+   s.downloads[0].reply(null,'download',s.cues);
+   assert.equal(s.selections.length,1);
+   s.selections[0].reply(null);
+   if (subs.length) s.selections[1].reply(null);
+   assert.equal(s.P.subSel,subs.length ? 0 : -1);
+   s.advance(122);
+   assert.equal(s.searches.length,1);
+   assert.deepEqual(s.saves,[]);
+ }
+});
+
+test('scrub, restart and exit discard automatic subtitle work without a retry on the same load',()=>{
+ const actions={
+   scrub(s){s.P.scrub={pending:()=>false,step(){}};s.App.__test.seekBy(10);},
+   restart(s){s.App.__test.restart();},
+   exit(s){s.App.screens.player.leave();}
+ };
+ for(const [label,action] of Object.entries(actions)){
+   const s=autoSubtitleSetup();
+   s.start();s.advance();
+   action(s);
+   assert.equal(s.searches[0].canceled,true,label);
+   s.searches[0].reply(null,[s.row]);
+   s.advance(label==='restart'?0:122);
+   assert.equal(s.searches.length,1,label);
+   assert.deepEqual(s.downloads,[],label);
+ }
+});
+
+test('late automatic subtitle selection is discarded on a source, profile, account or route change',()=>{
+ const changes={
+   source(s){s.App.__test.load({kind:'movie',id:2,title:'Another',ext:'mp4'});},
+   profile(s){s.App.profileId='p2';},
+   account(s){s.App.creds={...s.App.creds};},
+   route(s){s.App.alive=()=>false;}
+ };
+ for(const [label,change] of Object.entries(changes)){
+   const s=autoSubtitleSetup();
+   s.P.entry={};s.App.alive=()=>true;
+   s.start();s.advance();
+   s.searches[0].reply(null,[s.row]);s.downloads[0].reply(null,'download',s.cues);
+   change(s);
+   s.selections[0].reply(null);
+   assert.equal(s.P.subSel,-1,label);
+   assert.deepEqual(s.overlays,[],label);
+   assert.deepEqual(s.saves,[],label);
+ }
+});
+
+test('automatic lookup uses the actual alternate movie and the current queued episode',()=>{
+ const alternate=autoSubtitleSetup();
+ alternate.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true},
+   null,{id:2,title:'Fixture [Extended]',year:'2020',ext:'mkv'});
+ alternate.ready();alternate.fire('loadedmetadata');alternate.advance();
+ assert.equal(alternate.searches[0].item.id,2);
+ assert.equal(alternate.searches[0].item.title,'Fixture [Extended]');
+ alternate.start();alternate.advance();
+ assert.equal(alternate.searches[1].item.title,'Fixture [Extended]');
+
+ const s=autoSubtitleSetup();
+ s.P.queue=[{id:21,num:1,season:1,ext:'mp4',title:'First'},{id:22,num:2,season:1,ext:'mp4',title:'Second'}];
+ s.load({kind:'series',id:21,seriesId:5,season:1,epNum:1,title:'Fixture series',ext:'mp4',subtitleDetailsImdb:'tt0001234'});
+ s.App.__test.rememberTracks(0);
+ assert.equal(s.store.sahne_trackmem_p1[5].sub,null);
+ s.advance(0);
+ s.App.__test.playQueue(1);s.ready();s.fire('loadedmetadata');s.advance();
+ assert.equal(s.searches[0].canceled,true);
+ s.searches[0].reply(null,[s.row]);
+ assert.equal(s.downloads.length,0);
+ assert.deepEqual(s.searches.map(x=>[x.item.id,x.item.season,x.item.epNum]),[[21,1,1],[22,1,2]]);
+ assert.equal(s.searches[1].item.subtitleDetailsImdb,'tt0001234');
 });
 
 test('resume starts saving progress once native timeupdates show genuine forward playback near the saved target',()=>{
@@ -571,6 +835,67 @@ test('a verified alternate is persisted separately from progress and restored as
  assert.equal(restored.P.sourceItem.title,'Fixture');
  restored.ready();restored.fire('loadedmetadata');advanceAlternate(restored);restored.save(false);
  assert.deepEqual(restored.writes,[['m1',124]]);
+});
+
+test('a restored alternate without its original release evidence cannot start automatic lookup',()=>{
+ const selected=resumeSetup();
+ chooseAlternate(selected);advanceAlternate(selected);
+ const restored=autoSubtitleSetup({storage:selected.store});
+ restored.start();restored.advance();
+ assert.equal(restored.relays[0].url,'stream-2');
+ assert.deepEqual(restored.searches,[]);
+});
+
+test('verified alternate subtitles retain their own cut in the session and never replace original history evidence',()=>{
+ const {A}=require('./fake-dom.cjs').loadApp({scripts:['discovery']});
+ const s=autoSubtitleSetup(), requests=[];
+ class XHR {
+   constructor(){requests.push(this);}
+   open(){}
+   setRequestHeader(){}
+   send(body){this.body=body;}
+   abort(){}
+   reply(text){this.status=200;this.responseText=text;this.onload();}
+ }
+ function installProvider(player){
+   for(const name of ['clean','norm','imdbKey','extend','subtitleRelease']) player.App[name]=A[name];
+   const overlay=player.App.externalSubtitleOverlay;
+   vm.runInNewContext(fs.readFileSync('app/js/external-subtitles.js','utf8'),{App:player.App,XMLHttpRequest:XHR});
+   player.App.externalSubtitleOverlay=overlay;
+   player.App.externalSubtitle.saveKey('fixture-key');
+ }
+ installProvider(s);
+ const original={kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:true,subtitleDetailsTitles:['Fixture Extended']};
+ const alternate={id:2,title:'Fixture Theatrical',year:'2020',ext:'mp4'};
+ s.App.__test.load(original,null,alternate);
+ s.ready();s.fire('loadedmetadata');s.advance();
+ const provider=s.App.externalSubtitle;
+ assert.equal(requests.length,1);
+ requests[0].reply(JSON.stringify({data:['Extended','Theatrical'].map((release,i)=>({
+   attributes:{language:'en',release,feature_details:{title:'Fixture',year:2020},files:[{file_id:i+1}]}
+ }))}));
+ assert.equal(JSON.parse(requests[1].body).file_id,2);
+ requests[1].reply(JSON.stringify({link:'https://opensubtitles.com/fixture'}));
+ requests[2].reply('1\n00:00:00,000 --> 00:00:01,000\nFixture');
+ s.selections.at(-1).reply(null);
+ s.save(false);
+ const saved=s.App.progress.get();
+ assert.equal(saved.id,1);
+ assert.equal(saved.subtitleHistory.cut,'Extended');
+ const history={...original,subtitleDetailsTitles:undefined,subtitleHistory:saved.subtitleHistory};
+ assert.equal(provider.get(history,true),undefined);
+ const before=requests.length;
+ s.load(history);s.advance();
+ s.selections.at(-1).reply(null);
+ assert.equal(s.P.sourceItem.id,2);
+ assert.equal(s.overlays.length,2);
+ assert.equal(requests.length,before);
+ const restored=autoSubtitleSetup({storage:s.store});
+ installProvider(restored);
+ restored.load(history);restored.advance();
+ assert.equal(restored.P.sourceItem.id,2);
+ assert.deepEqual(restored.overlays,[]);
+ assert.equal(requests.length,before);
 });
 
 test('persisted sources are scoped to the saved account and profile and survive a temporary failed login',()=>{

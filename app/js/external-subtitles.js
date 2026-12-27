@@ -132,25 +132,146 @@
   }
   function library() { return A.store.get(A.pk('velvo_external_subtitles'), {}); }
 
+  function english(lang) { return /^(en|eng)(-|$)/i.test(lang || ''); }
+
+  function automaticLibrary(create) {
+    var scope = A.accountStoreScope && A.accountStoreScope(create);
+    if (!scope) return null;
+    var record = A.store.get(A.pk('velvo_auto_subtitles'), null);
+    return record && record.scope === scope && record.entries ? record : {scope: scope, entries: {}};
+  }
+
+  function saveEntry(data, key, row, raw) {
+    data[key] = { text: raw, language: row.language, release: row.release, added: Date.now() };
+    var bytes = 0;
+    Object.keys(data).sort(function (a, b) { return data[b].added - data[a].added; }).forEach(function (k) {
+      bytes += data[k].text.length;
+      if (bytes > 900000 && k !== key) delete data[k];
+    });
+  }
+
+  function imdbNumber(id) {
+    var digits = /^(?:tt)?0*([1-9]\d{0,11})$/i.exec(A.imdbKey(id) || String(id || '').trim());
+    return digits ? digits[1] : '';
+  }
+
+  function titleKey(title) {
+    return String(title || '').toLowerCase().replace(/['’‘]/g, '').replace(/[\s:;.,!?_/"“”()[\]\-–—]+/g, ' ').trim();
+  }
+
+  function movieYear(value) {
+    var match = /^(?:18|19|20|21)\d\d$/.exec(String(value || ''));
+    return match ? +match[0] : 0;
+  }
+
+  function movieName(raw) {
+    var clean = A.clean(raw);
+    var title = A.subtitleRelease.title(clean.title);
+    var edition = /\s+[-(]?\s*(?:extended|uzun versiyon|theatrical|director['’]?s (?:cut|edition)|cinema cut|unrated|uncut|unabridged|final cut|ultimate cut|alternate cut|international cut|special edition|collectors? edition|anniversary edition|roadshow)(?:\s+(?:cut|edition|version))?\)?$/i;
+    title = title.replace(edition, '');
+    var date = /(?:\s*\(\s*((?:18|19|20|21)\d\d)\s*\)|\s+[-–—]\s*((?:18|19|20|21)\d\d))\s*$/.exec(title);
+    var year = movieYear(date && (date[1] || date[2])), cleanedYear = movieYear(clean.year);
+    if (date) title = title.slice(0, date.index).replace(edition, '');
+    return {title:title.trim(), name:titleKey(title), year:year || cleanedYear,
+      conflict:clean.yearConflict || !!(cleanedYear && year && cleanedYear !== year)};
+  }
+
+  function automaticTarget(item) {
+    var listing = item.listing || {}, series = item.kind === 'series';
+    if (item.subtitleUnverified || item.detailsConflict || item.subtitleDetailsConflict ||
+        item.imdbConflict || item.yearConflict || listing.imdbConflict || listing.yearConflict) return null;
+    // Continue Watching has already lost the original provider records.
+    // Legacy, conflicting or out-of-account history cannot supply them.
+    var history = item.subtitleHistory;
+    if (history !== undefined && (!history || !history.scope || !A.accountStoreScope ||
+        history.scope !== A.accountStoreScope(false))) return null;
+    var ids = [item.subtitleDetailsImdb, listing.versionImdb, listing.imdbId, history && history.imdb];
+    if (!series) ids.push(item.versionImdb, item.imdbId);
+    ids = ids.map(imdbNumber).filter(Boolean);
+    var imdb = ids[0] || '';
+    if (ids.some(function (id) { return id !== imdb; })) return null;
+    if (series && (listing.seriesPart || !imdb || item.season == null || !(+item.season >= 0) || !(+item.epNum > 0))) return null;
+    var primary = series ? {title:String(item.title || '').trim(), name:titleKey(item.title)} : movieName(item.title);
+    var title = primary.title, name = primary.name;
+    var detailsNames = item.subtitleDetailsTitles || [];
+    var cuts = [A.subtitleRelease.cut(item), A.subtitleRelease.cut(listing), history && history.cut];
+    detailsNames.forEach(function (text) { cuts.push(A.subtitleRelease.cut({title:text})); });
+    var cut = A.subtitleRelease.agreedCut(cuts);
+    if (cut === null || !name || /:\/\/|^www\.|\\/i.test(title)) return null;
+    var years = [];
+    if (!series) {
+      var names = [primary, movieName(listing.title)].concat(detailsNames.map(movieName));
+      var listedId = imdbNumber(listing.versionImdb) || imdbNumber(listing.imdbId);
+      // A different title needs independent ID evidence from both sides.
+      var matchingIds = listedId && listedId === imdbNumber(item.subtitleDetailsImdb === undefined ? item.imdbId : item.subtitleDetailsImdb);
+      if (names.some(function (entry) { return entry.conflict || (entry.name && entry.name !== name && !matchingIds); })) return null;
+      years = [item.year, listing.year, history && history.year].concat(names.map(function (entry) { return entry.year; }))
+        .map(movieYear).filter(Boolean);
+    }
+    var year = years[0] || 0;
+    if ((!imdb && !year) || years.some(function (value) { return value !== year; })) return null;
+    var key = JSON.stringify([item.kind, String(item.id), item.ext || '', name, year, imdb, cut,
+      series ? String(item.seriesId || '') : '', series ? +item.season : 0, series ? +item.epNum : 0]);
+    return {key:key, imdb:imdb, title:title, name:name, year:year, cut:cut};
+  }
+
+  // The metadata search uses feature identity and named cuts because it
+  // does not read the media file for a fingerprint.
+  function automaticMatch(item, target, attrs, file) {
+    if (!english(attrs.language)) return false;
+    var feature = attrs.feature_details || {}, series = item.kind === 'series';
+    var actualId = imdbNumber(series ? feature.parent_imdb_id : feature.imdb_id);
+    if (series) {
+      if (target.imdb !== actualId || feature.season_number == null ||
+          +feature.season_number !== +item.season || +feature.episode_number !== +item.epNum) return false;
+    } else {
+      if (target.imdb && actualId && target.imdb !== actualId) return false;
+      if (target.year && feature.year && target.year !== +feature.year) return false;
+      if (!(target.imdb && target.imdb === actualId) &&
+          !(target.year && target.year === +feature.year && target.name === movieName(feature.title || feature.movie_name).name)) return false;
+    }
+    return target.cut === A.subtitleRelease.cut({badges:[attrs.release, file.file_name]});
+  }
+
   A.externalSubtitle = {
     key: function () { return A.store.get(KEY_NAME, ''); },
     saveKey: function (key) { A.store.set(KEY_NAME, key); },
-    get: function (item) { return library()[subtitleKey(item)]; },
+    canMatch: function (item) { return !!automaticTarget(item); },
+    historyEvidence: function (item) {
+      // Episode release evidence belongs to the episode loaded from Details.
+      var target = automaticTarget(item.kind === 'series' ? A.extend({}, item, {epTitle:''}) : item);
+      var scope = target && A.accountStoreScope && A.accountStoreScope(true);
+      return scope ? {scope:scope, imdb:target.imdb, year:target.year, cut:item.kind === 'movie' ? target.cut : ''} : null;
+    },
+    get: function (item, englishOnly, automaticSource) {
+      var manual = library()[subtitleKey(item)];
+      if (manual && (!englishOnly || english(manual.language))) return manual;
+      var record = automaticLibrary(false);
+      var target = record && automaticTarget(automaticSource || item);
+      return target ? record.entries[target.key] : undefined;
+    },
     save: function (item, row, raw) {
       var key = subtitleKey(item), data = library();
-      data[key] = { text: raw, language: row.language, release: row.release, added: Date.now() };
-      var bytes = 0;
-      Object.keys(data).sort(function (a, b) { return data[b].added - data[a].added; }).forEach(function (k) {
-        bytes += data[k].text.length;
-        if (bytes > 900000 && k !== key) delete data[k];
-      });
+      saveEntry(data, key, row, raw);
       A.store.set(A.pk('velvo_external_subtitles'), data);
       var saved = library()[key];
       return !!(saved && saved.text === raw && saved.language === row.language);
     },
-    search: function (item, lang, url, size, cb) {
+    saveAutomatic: function (item, row, raw) {
+      var target = automaticTarget(item);
+      if (!target || row.automaticKey !== target.key || !english(row.language)) return;
+      var record = automaticLibrary(true);
+      if (!record) return;
+      saveEntry(record.entries, target.key, {language:row.language}, raw);
+      A.store.set(A.pk('velvo_auto_subtitles'), record);
+    },
+    search: function (item, lang, url, size, cb, automatic) {
       var key = this.key(), pending, stopped = false;
       if (!key) { cb('API anahtarı gerekli'); return function () {}; }
+      var target = automatic && automaticTarget(item);
+      if (automatic && !target) {
+        cb(null, []); return function () {};
+      }
       var edition = releaseEdition(item.title) || releaseEdition((item.badges || []).join(' '));
       var title = item.title.replace(/\s*[-(]\s*(?:19|20)\d\d\)?\s*$/, '').trim();
       if (edition && item.kind === 'movie') {
@@ -159,6 +280,7 @@
       var year = String(item.year || '').match(/^(?:19|20)\d\d$/);
       var titleYear = /(?:^|\D)((?:19|20)\d\d)\)?\s*$/.exec(item.title);
       year = year ? year[0] : titleYear && titleYear[1];
+      if (target) { title = target.title; year = target.year; }
       var query = '?languages=' + encodeURIComponent(lang) + '&query=' + encodeURIComponent(title) +
         (item.kind === 'series' ? '&type=episode&season_number=' + item.season + '&episode_number=' + item.epNum :
           '&type=movie' + (year ? '&year=' + year : ''));
@@ -167,13 +289,16 @@
         pending = request(API + '/subtitles' + query + (hash ? '&moviehash=' + hash : ''), key, null, function (err, json) {
           if (stopped) return;
           if (err) { cb(err); return; }
-          var rows = (Array.isArray(json.data) ? json.data : []).map(function (result) {
-            var x = result.attributes || {}, file = x.files && x.files[0];
-            return file && /^[1-9]\d{0,12}$/.test(String(file.file_id)) ? {
+          var rows = (json && Array.isArray(json.data) ? json.data : []).map(function (result) {
+            var x = (result && result.attributes) || {}, file = x.files && x.files[0];
+            if (!file || !/^[1-9]\d{0,12}$/.test(String(file.file_id)) || (target && !automaticMatch(item, target, x, file))) return null;
+            var row = {
               id: +file.file_id, language: String(x.language || lang).slice(0, 16),
               release: String(x.release || file.file_name || '').slice(0, 140),
-              match: x.moviehash_match === true, hearingImpaired: x.hearing_impaired === true, downloads: +x.download_count || 0
-            } : null;
+              match: !automatic && x.moviehash_match === true, hearingImpaired: x.hearing_impaired === true, downloads: +x.download_count || 0
+            };
+            if (target) row.automaticKey = target.key;
+            return row;
           }).filter(Boolean);
           rows.sort(function (a, b) {
             return Number(b.match) - Number(a.match) ||
@@ -184,14 +309,14 @@
           cb(null, rows.slice(0, 10));
         });
       }
-      var cancelHash = getHash(url, size, search);
+      var cancelHash = getHash(automatic ? null : url, size, search);
       return function () { stopped = true; cancelHash(); if (pending) pending(); };
     },
     download: function (row, cb) {
       var fileRequest;
       var lookup = request(API + '/download', this.key(), { file_id: row.id, sub_format: 'srt' }, function (err, result) {
         if (err) { cb(err); return; }
-        var link = String(result.link || '');
+        var link = String((result && result.link) || '');
         if (!/^https:\/\/(?:[a-z0-9-]+\.)*opensubtitles\.(?:com|org)\//i.test(link)) { cb('İndirme adresi geçersiz'); return; }
         fileRequest = request(link, '', null, function (error, text) {
           if (error) { cb(error); return; }

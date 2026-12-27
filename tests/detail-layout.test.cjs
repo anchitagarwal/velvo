@@ -1,13 +1,14 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const vm = require('node:vm');
 const {Node, loadApp} = require('./fake-dom.cjs');
 
 // Synthetic details only: no provider data or stream addresses.
 const longText = 'Synthetic words '.repeat(60);
 
-function setupDetail({type = 'movie', ratings = false} = {}) {
-  const s = loadApp(), A = s.A, probes = [];
+function setupDetail({ratings = false, lang, movieInfo = {}} = {}) {
+  const s = loadApp({scripts: lang ? ['i18n'] : []}), A = s.A, probes = [];
   let ratingCallback = null;
   A.streamUrl = () => 'fixture-stream';
   A.probe = (url, ext, cb) => {probes.push(cb); return () => {};};
@@ -22,7 +23,7 @@ function setupDetail({type = 'movie', ratings = false} = {}) {
   A.api = (params, cb) => {
     if (params.action === 'get_vod_info') {
       cb(null, {info:{name:'A synthetic movie title that is long enough to wrap onto two lines', plot:longText,
-        cast:longText, director:'Synthetic Director', genre:'Drama, Mystery', duration_secs:5400, rating:'7.1'},
+        cast:longText, director:'Synthetic Director', genre:'Drama, Mystery', duration_secs:5400, rating:'7.1', ...movieInfo},
         movie_data:{container_extension:'mp4', category_id:'c1'}});
     } else {
       cb(null, {info:{name:'Synthetic series', plot:longText, cast:longText, genre:'Drama'},
@@ -32,9 +33,13 @@ function setupDetail({type = 'movie', ratings = false} = {}) {
   };
   const reveals = [], events = [], reveal = s.F.reveal;
   s.F.reveal = el => {reveals.push(el.getAttribute('data-key')); events.push('reveal ' + el.getAttribute('data-key')); reveal(el);};
-  // Stand-in for the i18n tree walk: record which part was translated and
-  // whether its text was already in place at that moment.
-  A.translateTree = root => events.push('translate ' + (root.classList.contains('dbody') ? 'body' : root.classList.contains('langbox') ? 'langbox:' + root.textContent : 'other'));
+  if (lang) {
+    A.prefs.uiLang = lang;
+    A.applyLang();
+  } else {
+    // Record where translation occurs for the focus-order tests.
+    A.translateTree = root => events.push('translate ' + (root.classList.contains('dbody') ? 'body' : root.classList.contains('langbox') ? 'langbox:' + root.textContent : 'other'));
+  }
   return {...s, probes, reveals, events, rating: value => ratingCallback(value)};
 }
 
@@ -83,6 +88,33 @@ test('late ratings keep the focused control in view', () => {
   assert.match(s.A.$('.meta', el).textContent, /IMDb 7\.4\/10/);
   assert.deepEqual(s.reveals, ['sim-3']);
 });
+
+for (const [lang, hours, minutes] of [['en', '1 h 30 min', '45 min'], ['tr', '1 sa 30 dk', '45 dk']]) {
+  test(`movie Details keep durations in ${lang} when ratings arrive`, () => {
+    const s = setupDetail({ratings:true, lang, movieInfo:{name:'Detaylar', genre:'Türkçe'}});
+    const el = open(s, 'movie');
+    const meta = s.A.$('.meta', el);
+    assert.ok(meta.textContent.includes(hours));
+    assert.ok(meta.textContent.includes('★ 7.1'));
+
+    s.rating({imdb:'7.4', rt:'88%'});
+    assert.ok(meta.textContent.includes(hours), meta.textContent);
+    assert.match(meta.textContent, /IMDb 7\.4\/10.*Rotten Tomatoes 88%/);
+    assert.doesNotMatch(meta.textContent, /★ 7\.1/);
+    assert.ok(meta.textContent.includes('Türkçe'));
+    assert.equal(s.A.$('.t-hero', el).textContent, 'Detaylar');
+  });
+
+  test(`movie Details keep durations in ${lang} when ratings are unavailable`, () => {
+    const s = setupDetail({ratings:true, lang, movieInfo:{duration_secs:0, duration:'00:45:00'}});
+    const meta = s.A.$('.meta', open(s, 'movie'));
+    assert.ok(meta.textContent.includes(minutes));
+
+    s.rating(null);
+    assert.ok(meta.textContent.includes(minutes), meta.textContent);
+    assert.match(meta.textContent, /★ 7\.1.*Ratings unavailable/);
+  });
+}
 
 test('series details put the episode area after the header', () => {
   const s = setupDetail();
@@ -253,4 +285,145 @@ test('Details pass what the listing itself states along with the title and year 
     assert.notEqual(item.title, own.title);
     assert.deepEqual(JSON.parse(JSON.stringify(item.listing)), Object.assign({id:8}, own));
   }
+});
+
+test('automatic matching sees catalog cuts and Details conflicts on ordinary movie Play', () => {
+  for (const conflict of [false, true]) {
+    const {A, R, F} = loadApp({scripts:['discovery', 'movie-ratings']});
+    const requests = [];
+    class XHR {
+      constructor() { requests.push(this); }
+      open() {}
+      setRequestHeader() {}
+      send() {}
+    }
+    vm.runInNewContext(fs.readFileSync('app/js/external-subtitles.js', 'utf8'), {App:A, XMLHttpRequest:XHR});
+    A.externalSubtitle.saveKey('fixture-key');
+    A.streamUrl = () => 'fixture-stream';
+    A.probe = () => () => {};
+    A.api = (params, cb) => cb(null, {info:{name:'Fixture (2020) [4K]', imdb_id:conflict ? 'tt0005678' : 'tt0001234'},
+      movie_data:{container_extension:'mkv'}});
+    A.screens.blank = {render() {}};
+    let item;
+    A.screens.player = {render(el, params) { item = params.item; }};
+    R.root('blank');
+    R.go('detail', {type:'movie', id:8, item:{id:8, title:'Fixture', year:'2020', ext:'mkv', badges:['Extended'], imdbId:'tt0001234'}});
+    F.byKey('d-play').onok();
+    assert.ok(item);
+    assert.equal(item.detailsConflict, undefined); // Ordinary playback keeps its recovery rules.
+    let rows;
+    A.externalSubtitle.search(item, 'en', null, 0, (err, found) => { assert.ifError(err); rows = found; }, true);
+    if (conflict) {
+      assert.equal(requests.length, 0);
+      assert.deepEqual(Array.from(rows), []);
+    } else {
+      assert.equal(requests.length, 1);
+      const request = requests[0];
+      request.status = 200;
+      request.responseText = JSON.stringify({data:['Theatrical', 'Extended'].map((release, index) => ({
+        attributes:{language:'en', release, feature_details:{title:'Fixture', year:2020, imdb_id:1234}, files:[{file_id:index + 1}]}
+      }))});
+      request.onload();
+      assert.deepEqual(Array.from(rows, row => row.id), [2]);
+    }
+  }
+});
+
+test('Continue Watching retains only verified subtitle evidence across fresh searches and repeated cache reuse', () => {
+  for (const scenario of [
+    {info:'Fixture Extended', movie:'Fixture', cut:'Extended'},
+    {info:'Fixture', movie:'Fixture', badges:['Extended'], cut:'Extended'},
+    {info:'Fixture Extended', movie:'Fixture Theatrical'},
+    {info:'Fixture Extended', movie:'Fixture', badges:['Theatrical']},
+    {info:'Fixture', movie:'Fixture', imdb:'tt0005678'},
+    {legacy:true}
+  ]) {
+    const {A, R, F} = loadApp({scripts:['discovery', 'movie-ratings']});
+    const requests = [];
+    let detailsCalls = 0, item, rows;
+    class XHR {
+      constructor() { requests.push(this); }
+      open() {}
+      setRequestHeader() {}
+      send() {}
+    }
+    const player = fs.readFileSync('app/js/player.js', 'utf8').replace('}(App));',
+      'A.testSaveProgress = function (item) { P.item = item; P.v = {duration:600, currentTime:120}; saveProgress(false); }; }(App));');
+    vm.runInNewContext(player, {App:A, window:{}});
+    vm.runInNewContext(fs.readFileSync('app/js/external-subtitles.js', 'utf8'), {App:A, XMLHttpRequest:XHR});
+    A.creds = {type:'xtream', base:'fixture-provider', user:'fixture-user', pass:'fixture-pass'};
+    A.store.set('iptv_creds', A.creds);
+    A.externalSubtitle.saveKey('fixture-key');
+    A.streamUrl = () => 'fixture-stream';
+    A.probe = () => () => {};
+    A.loadCats = (kind, cb) => cb(null, []);
+    A.homeRows = () => [];
+    A.api = (params, cb) => {
+      detailsCalls++;
+      cb(null, {info:{name:scenario.info, imdb_id:scenario.imdb || 'tt0001234'},
+        movie_data:{name:scenario.movie, container_extension:'mkv'}});
+    };
+    A.screens.blank = {render() {}};
+    A.screens.player = {render(el, params) { item = params.item; }};
+    const listing = {type:'movie', id:8, title:'Fixture', year:'2020', ext:'mkv', imdbId:'tt0001234', badges:scenario.badges};
+    const search = () => {
+      const before = requests.length;
+      A.externalSubtitle.search(item, 'en', null, 0, (err, found) => { assert.ifError(err); rows = found; }, true);
+      assert.equal(requests.length - before, scenario.cut ? 1 : 0);
+      if (scenario.cut) {
+        const request = requests.at(-1);
+        request.status = 200;
+        request.responseText = JSON.stringify({data:['', 'Extended'].map((release, index) => ({
+          attributes:{language:'en', release, feature_details:{title:'Fixture', year:2020, imdb_id:1234}, files:[{file_id:index + 1}]}
+        }))});
+        request.onload();
+      }
+      assert.deepEqual(Array.from(rows, row => row.id), scenario.cut ? [2] : []);
+    };
+    if (scenario.legacy) {
+      A.progress.put('m8', {...listing, t:120, dur:600});
+    } else {
+      R.root('blank');
+      R.go('detail', {type:'movie', id:8, item:listing});
+      F.byKey('d-play').onok();
+      search();
+      A.testSaveProgress(item);
+    }
+    const resume = () => {
+      R.root('home');
+      F.byKey('cw-m8').onok();
+      assert.equal(item.resume, true);
+      assert.equal(item.id, 8);
+    };
+    resume();
+    search();
+    const provider = A.externalSubtitle;
+    if (scenario.cut) provider.saveAutomatic(item, rows[0], 'automatic fixture');
+    for (let i = 0; i < 2; i++) {
+      A.testSaveProgress(item);
+      const saved = A.progress.get('m8');
+      assert.equal(saved.subtitleHistory && saved.subtitleHistory.cut, scenario.cut || null);
+      assert.equal(saved.listing, undefined);
+      assert.equal(saved.subtitleDetailsTitles, undefined);
+      resume();
+      assert.equal(provider.get(item, true)?.text, scenario.cut ? 'automatic fixture' : undefined);
+      if (!scenario.cut) search();
+    }
+    assert.equal(detailsCalls, scenario.legacy ? 0 : 1);
+  }
+});
+
+test('series Play carries the parent ID from Details through to the episode', () => {
+  const {A, R} = loadApp({scripts:['discovery', 'movie-ratings']});
+  let item;
+  A.screens.blank = {render() {}};
+  A.screens.player = {render(el, params) { item = params.item; }};
+  const details = {info:{name:'Fixture Show', imdbID:'tt0001234'}, episodes:{
+    1:[{id:21, episode_num:1, title:'Pilot', container_extension:'mkv', info:{imdbID:'tt0005678'}}]
+  }};
+  R.root('blank');
+  A.playSeries({id:5, title:'Fixture Show'}, 21, false, details);
+  assert.equal(item.id, 21);
+  assert.equal(item.subtitleDetailsImdb, 'tt0001234');
+  assert.equal(item.subtitleDetailsConflict, false);
 });

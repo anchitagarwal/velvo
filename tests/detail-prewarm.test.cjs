@@ -294,12 +294,13 @@ test('Details opened without the menu intent never gains a recovery ID',()=>{
  assert.deepEqual(['pickedCopy','detailsConflict','versionImdb'].map(key=>key in s.routes[0].params.item),[false,false,false]);
 });
 
-test('Details opened without the menu intent never carries the conflict flag',()=>{
+test('Details opened without the menu intent carries subtitle conflict evidence only',()=>{
  const s=setup({details:{info:{name:'Fixture (2019)',year:'2020'},movie_data:{container_extension:'mp4'}},
-  overrides:{movieRatings:{fromDetails:()=>({year:'2020'}),enabled:()=>false,detailsConflict:()=>{throw Error('not read');}}}});
+  overrides:{movieRatings:{fromDetails:()=>({year:'2020'}),enabled:()=>false,detailsConflict:()=>true}}});
  s.respond();s.flush();
  s.button('d-play').onok();
  assert.equal('detailsConflict' in s.routes[0].params.item,false);
+ assert.equal(s.routes[0].params.item.subtitleDetailsConflict,true);
 });
 
 test('Start over leaves the saved place to the player, so an early exit still resumes there',()=>{
