@@ -562,19 +562,19 @@ var App = (function () {
   A.imdbKey = imdbKey;
 
   // Version evidence from every IMDb field of one record, read with
-  // imdbKey: the first valid ID in field order, and whether another field
-  // states a different valid one. Placeholders and malformed values are
+  // imdbKey: every valid ID (ids), the first in field order (id), and
+  // whether another field states a different one. Placeholders and malformed values are
   // ignored. Only version grouping and chosen-copy recovery read this; the
   // item's imdbId keeps its usual source.
   function itemImdbEvidence(raw) {
-    var first = '', conflict = false;
+    var ids = [];
     [raw.imdb_id, raw.imdb, raw.imdbId, raw.imdbID].forEach(function (value) {
       var id = imdbKey(value);
-      if (id && first && id !== first) conflict = true;
-      first = first || id;
+      if (id && ids.indexOf(id) < 0) ids.push(id);
     });
-    return {id:first, conflict:conflict};
+    return {id:ids[0] || '', conflict:ids.length > 1, ids:ids};
   }
+  A.imdbEvidence = itemImdbEvidence;
 
   // Grouping-only fields: the first valid IMDb ID as versionImdb, and
   // imdbConflict when the record names two.
@@ -676,26 +676,81 @@ var App = (function () {
     });
   }
 
-  // Resolutions or qualities the listing itself states, kept for version
-  // labels: frame sizes such as 1920x1080, or 2160p, 1080p, 1080i, 720p,
-  // 576p, 480p, 4K, UHD, FHD, HD or SD. Every distinct valid value of the
-  // four fields is kept, comma separated, so version labels can tell when
-  // they disagree. Anything else gives ''.
-  var QUALITY_NAMES = {'4k': '4K', uhd: '4K', '2160p': '4K', fhd: '1080p', 'full hd': '1080p', '1080p': '1080p', '1080i': '1080i',
-    '720p': '720p', hd: 'HD', sd: 'SD', '576p': 'SD', '576i': 'SD', '480p': 'SD', '480i': 'SD'};
-  function itemResolution(raw) {
-    if (raw.resolution == null && raw.video_resolution == null && raw.quality == null && raw.video_quality == null) return '';
-    var values = [raw.resolution, raw.video_resolution, raw.quality, raw.video_quality], found = [];
-    for (var i = 0; i < values.length; i++) {
-      var value = values[i], result = '';
-      if (value == null || value === '') continue;
-      var text = String(value).trim().toLowerCase(), size = /^(\d{3,5})\s*[x×]\s*(\d{3,5})$/.exec(text);
-      if (size && +size[1] >= 160 && +size[1] <= 16384 && +size[2] >= 90 && +size[2] <= 16384) result = +size[1] + 'x' + +size[2];
-      else if (Object.prototype.hasOwnProperty.call(QUALITY_NAMES, text)) result = QUALITY_NAMES[text];
-      if (result && found.indexOf(result) < 0) found.push(result);
+  // Resolutions or qualities a listing, Details or episode record itself
+  // states, for version labels: frame sizes such as 1920x1080, line counts
+  // such as 1080 in a resolution field, or whole values naming 2160p, 1080p,
+  // 1080i, 720p, 576p, 480p, 360p, 4K, UHD, FHD, HD or SD. With frame, a
+  // probed video object's width and height count too, the height as 0 when
+  // absent; a stated zero is invalid. The record then describes one file,
+  // so its file name counts as well (see fileQualities). Every distinct valid value is kept,
+  // comma separated, so version labels can tell when they disagree.
+  // Anything else gives ''.
+  var QUALITY_NAMES = {'4k': '4K', uhd: '4K', 'ultra hd': '4K', '4k uhd': '4K', 'uhd 4k': '4K', '2160p': '4K', fhd: '1080p', fullhd: '1080p',
+    'full hd': '1080p', '1080p': '1080p', '1080i': '1080i', '720p': '720p', hd: 'HD', sd: 'SD', '576p': 'SD', '576i': 'SD',
+    '480p': 'SD', '480i': 'SD', '360p': 'SD', '360i': 'SD'};
+  function frameSize(width, height) {
+    function side(value) { return typeof value === 'number' || typeof value === 'string' ? String(value).trim() : value == null ? '' : 'x'; }
+    width = side(width);
+    height = side(height);
+    if (!/^\d{3,5}$/.test(width) || +width < 160 || +width > 16384 || height && (!/^\d{2,5}$/.test(height) || +height < 90 || +height > 16384)) return '';
+    return +width + 'x' + +height;
+  }
+  // Qualities a file name or label states with technical release tokens:
+  // line counts with their scan, frame sizes and 4K (not in "4K remaster").
+  // A token counts only after a title word, and only right after a year,
+  // episode number or another technical token, right before one, or last, so
+  // title words such as "The 1080p Affair" do not. Tokens next to each other
+  // count together, so "1080p.720p" gives both and conflicts. A label made of
+  // nothing but technical tokens, such as "1080p WEB-DL" or "4K HDR", needs
+  // no title; UHD there is 4K unless it names a UHD Blu-ray source.
+  // Directories never count and addresses are not read. Only the canonical
+  // names found are returned.
+  var RELEASE_TOKEN = new RegExp('^(?:blu|ray|bluray|bdrip|brrip|bdremux|remux|web|dl|webdl|webrip|hdtv|dvdrip|uhd|hdr|hdr10|hdr10plus|dovi|dv|sdr|' +
+    'x26[45]|h26[45]|hevc|avc|av1|vp9|xvid|divx|(?:8|10|12)bit|aac|ac3|eac3|ddp|dts|truehd|flac|s\\d{1,2}e\\d{1,4})$');
+  var QUALITY_TOKEN = /^(?:(?:2160|1080|720|576|480|360)p|(?:1080|576|480)i|4k)$/;
+  function fileQualities(value, file) {
+    if (typeof value !== 'string' || value.length > 300 || /:\/\/|^\/\/|[?=#]|%[0-9a-f]{2}/i.test(value) || !file && /[\\\/]/.test(value)) return [];
+    var tokens = value.split(/[\\\/]/).pop().replace(/\.(?:mp4|mkv|m4v|mov|avi|wmv|webm|mpg|mpeg|ts)$/i, '').toLowerCase().replace(/×/g, 'x')
+      .split(/[^a-z0-9\u0080-\uffff]+/).filter(Boolean);
+    var named = tokens.map(function (token, i) {
+      var size = /^(\d{3,5})x(\d{3,5})$/.exec(token);
+      if (size) return frameSize(size[1], size[2]);
+      return QUALITY_TOKEN.test(token) && !(token === '4k' && /^(?:remaster|restor|scan|transfer)/.test(tokens[i + 1] || '')) ? QUALITY_NAMES[token] : '';
+    });
+    if (!file && tokens.every(function (token, i) { return named[i] || RELEASE_TOKEN.test(token); })) {
+      return named.map(function (quality, i) { return tokens[i] === 'uhd' && !/^blu/.test(tokens[i + 1] || '') ? '4K' : quality; });
     }
+    return named.map(function (quality, i) {
+      if (!quality) return '';
+      var first = i, last = i;
+      while (named[first - 1]) first--;
+      while (named[last + 1]) last++;
+      if (!last) return '';
+      var before = tokens[first - 1], after = tokens[last + 1];
+      return !after || RELEASE_TOKEN.test(after) || RELEASE_TOKEN.test(before) || first > 1 && /^(?:19|20)\d\d$/.test(before) ? quality : '';
+    });
+  }
+  function itemResolution(raw, frame) {
+    var video = frame && raw.video && typeof raw.video === 'object' && !Array.isArray(raw.video) ? raw.video : null;
+    if (!video && raw.resolution == null && raw.video_resolution == null && raw.quality == null && raw.video_quality == null &&
+        raw.label == null && (!frame || raw.filename == null && raw.file_name == null)) return '';
+    var values = [raw.resolution, raw.video_resolution, raw.quality, raw.video_quality], found = [];
+    function add(result) { if (result && found.indexOf(result) < 0) found.push(result); }
+    for (var i = 0; i < values.length; i++) {
+      if (typeof values[i] !== 'string' && typeof values[i] !== 'number') continue;
+      var text = String(values[i]).trim().toLowerCase(), size = /^(\d{3,5})\s*[x×]\s*(\d{3,5})$/.exec(text);
+      if (size) add(frameSize(size[1], size[2]));
+      else if (i < 2 && /^(?:2160|1080|720|576|480)$/.test(text)) add(text);
+      else if (Object.prototype.hasOwnProperty.call(QUALITY_NAMES, text)) add(QUALITY_NAMES[text]);
+    }
+    var label = typeof raw.label === 'string' ? raw.label.trim().toLowerCase() : '';
+    if (Object.prototype.hasOwnProperty.call(QUALITY_NAMES, label)) add(QUALITY_NAMES[label]);
+    else if (label) fileQualities(raw.label).forEach(add);
+    if (frame) fileQualities(raw.filename, true).concat(fileQualities(raw.file_name, true)).forEach(add);
+    if (video) add(frameSize(video.width, video.height));
     return found.join(',');
   }
+  A.qualityEvidence = itemResolution;
 
   function itemRating(cleaned, raw) {
     var titleRating = +cleaned.rating, providerRating = +raw.rating, rating = '', playlistRating = 0;
@@ -720,8 +775,9 @@ var App = (function () {
       // reads this flag and keeps a record with contradictory years apart.
       if (itemYearConflict(c, m)) item.yearConflict = true;
       addImdbEvidence(item, m);
-      var resolution = itemResolution(m);
+      var resolution = itemResolution(m, true), audio = A.audioLanguages && A.audioLanguages(m);
       if (resolution) item.resolution = resolution;
+      if (audio) item.audioNames = audio;
       return item;
     },
     series: function (s) {

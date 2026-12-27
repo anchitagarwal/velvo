@@ -552,6 +552,10 @@ function advanceAlternate(s) {
  s.fire('timeupdate');s.v.currentTime=124;s.fire('timeupdate');
 }
 
+function advanceStart(s) {
+ s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('timeupdate');s.v.currentTime=0.5;s.fire('timeupdate');
+}
+
 test('a verified alternate is persisted separately from progress and restored as the source after a restart',()=>{
  const s=resumeSetup();chooseAlternate(s);
  assert.equal(s.store.velvo_resume_sources_p1,undefined);
@@ -633,6 +637,9 @@ test('starting from the beginning and deleting a profile remove the persisted al
  const restarted=resumeSetup({storage:s.store});
  restarted.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:false});
  assert.equal(restarted.relays[0].url,'stream-1');
+ // Only a start that advances gives up the alternate.
+ assert.equal(restarted.store.velvo_resume_sources_p1.entries.m1.id,2);
+ advanceStart(restarted);
  assert.equal(restarted.store.velvo_resume_sources_p1.entries.m1,undefined);
  const second=resumeSetup({storage:s.store});chooseAlternate(second);advanceAlternate(second);
  second.App.clearResumeProfile('p1');
@@ -693,8 +700,12 @@ test('starting a chosen copy from the beginning keeps the alternate verified for
  assert.equal(picked.relays[0].url,'stream-1');
  assert.deepEqual(picked.store.velvo_resume_sources_p1,mapping);
  assert.equal(picked.App.verifiedMovieSourceId({id:1,year:'2020'}),2);
- // A plain start still forgets it, as before.
+ advanceStart(picked);
+ assert.deepEqual(picked.store.velvo_resume_sources_p1,mapping);
+ // A plain start still forgets it, once it advances.
  picked.App.__test.load({kind:'movie',id:1,title:'Fixture',year:'2020',ext:'mp4',resume:false});
+ assert.equal(picked.App.verifiedMovieSourceId({id:1,year:'2020'}),2);
+ advanceStart(picked);
  assert.equal(picked.App.verifiedMovieSourceId({id:1,year:'2020'}),null);
 });
 
@@ -874,4 +885,32 @@ test('a series listing is not marked when its episode never advances, is only se
  s.App.__test.load({...episode(null,9401,false),seriesId:undefined});
  s.ready();s.v.currentTime=0;s.fire('loadedmetadata');s.fire('timeupdate');s.v.currentTime=1;s.fire('timeupdate');
  assert.equal(s.App.seriesWorkedOrder({id:9401}),0);
+});
+
+test('a file header that arrives for a former profile starts no index scan, while another reader of that file still gets its tracks',()=>{
+ for(const shared of [false,true]){
+  const requests=[],scans=[],relays=[],read=[];
+  class XHR{open(method,url){this.url=url;requests.push(this);}send(){}setRequestHeader(){}overrideMimeType(){}abort(){this.aborted=true;}}
+  const App={screens:{},profileId:'p1',log(){},streamUrl(){return 'stream';},esc:x=>x};
+  const code=fs.readFileSync('app/js/player.js','utf8').replace('}(App));','updateBar=labels=showControls=function(){};App.__test={load:load,P:P};}(App));');
+  vm.runInNewContext(code,{App,window:{},Uint8Array,XMLHttpRequest:XHR,clearTimeout});
+  App.frontMoov=()=>({offset:32,size:1e6});
+  App.probeMP4=(url,cb)=>{scans.push(cb);return ()=>{};};
+  App.openVodRelay=(url)=>{relays.push(url);return ()=>{};};
+  const P=App.__test.P;
+  P.title={};P.sub={};P.spin={classList:{remove(){}}};
+  P.v={src:null,pause(){},removeAttribute(){},load(){},play(){}};
+  App.__test.load({kind:'movie',title:'Fixture',ext:'avi'});
+  if(shared) App.probe('stream','avi',tracks=>read.push(tracks));
+  App.profileId='p2';
+  requests[0].status=200;
+  requests[0].responseText=String.fromCharCode(0,0,0,16,102,116,121,112,...Array(24).fill(0));
+  requests[0].onload();
+  assert.deepEqual([requests.length,relays.length,scans.length,P.v.src],[1,0,shared?1:0,null]);
+  if(!shared) continue;
+  scans[0]({status:'tamam',container:'mp4',audio:[],subs:[]});
+  assert.equal(read.length,1);
+  assert.equal(P.probe,null);
+  assert.equal(P.v.src,null);
+ }
 });

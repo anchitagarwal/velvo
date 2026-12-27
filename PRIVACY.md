@@ -1,6 +1,6 @@
 # Velvo Privacy Policy
 
-*Effective date: 3 October 2026* · [Türkçe](#velvo-gizlilik-politikası)
+*Effective date: 27 December 2026* · [Türkçe](#velvo-gizlilik-politikası)
 
 **Velvo has no server or analytics. It stores your settings on your TV.**
 
@@ -14,6 +14,7 @@ The app keeps the following in its own local storage on the TV:
 - Profiles: name and color
 - Your preferences: interface language, preferred audio and subtitle language, subtitle style and home screen rows
 - Watch progress, My List, and the audio/subtitle choice you made for each series
+- For Xtream accounts, the picture size of up to 200 movies and episodes you played, per profile: their ID numbers in your playlist, file container, width and height, and hashes of the title with its year and of the IMDb ID. Velvo uses them to label versions and does not send them anywhere.
 - An optional OMDb API key and cached movie ratings
 - An optional OpenSubtitles API key and downloaded subtitles
 
@@ -41,9 +42,9 @@ Velvo uses webOS system services on the TV to select subtitle and audio tracks a
 
 ## Deleting your data
 
-- **Settings → IPTV account → Sign out** removes your playlist details.
+- **Settings → IPTV account → Sign out** removes your playlist details. Signing out or changing accounts also stops Velvo from using the saved picture sizes, but they stay on the TV until new ones replace them, the profile is deleted or Velvo is uninstalled.
 - **Settings → Movie Ratings → Remove key** removes the OMDb key and clears cached scores.
-- **Deleting a profile** removes that profile's preferences, progress, list and track choices.
+- **Deleting a profile** removes that profile's preferences, progress, list, track choices and saved picture sizes.
 - **Uninstalling Velvo** removes everything it stored.
 
 ## Children
@@ -58,7 +59,7 @@ Changes to this policy are published in this repository with a new effective dat
 
 # Velvo Gizlilik Politikası
 
-*Yürürlük tarihi: 3 Ekim 2026* · [English](#velvo-privacy-policy)
+*Yürürlük tarihi: 27 Aralık 2026* · [English](#velvo-privacy-policy)
 
 **Velvo'nun sunucusu veya analiz hizmeti yoktur. Ayarların TV'nde saklanır.**
 
@@ -72,6 +73,7 @@ Uygulama aşağıdakileri TV'deki kendi yerel depolamasında tutar:
 - Profiller: ad ve renk
 - Tercihlerin: arayüz dili, tercih edilen ses ve altyazı dili, altyazı görünümü ve ana sayfa satırları
 - İzleme ilerlemesi, Listem ve her dizi için yaptığın ses/altyazı seçimi
+- Xtream hesaplarında, her profil için oynattığın en fazla 200 film ve bölümün görüntü boyutu: listendeki kimlik numaraları, dosya türü, genişlik ve yükseklik ile yıl dahil adın ve IMDb kimliğinin karma (hash) değerleri. Velvo bunları sürümleri etiketlemek için kullanır ve hiçbir yere göndermez.
 - İsteğe bağlı OMDb API anahtarı ve önbelleğe alınan film puanları
 - İsteğe bağlı OpenSubtitles API anahtarı ve indirilen altyazılar
 
@@ -99,8 +101,8 @@ Velvo; altyazı ve ses kanalını seçmek ve YouTube uygulamasını açmak için
 
 ## Verilerini silmek
 
-- **Ayarlar → IPTV hesabı → Hesaptan çık**, liste bilgilerini siler.
-- **Bir profili silmek**, o profilin tercihlerini, ilerlemesini, listesini ve kanal seçimlerini siler.
+- **Ayarlar → IPTV hesabı → Hesaptan çık**, liste bilgilerini siler. Hesaptan çıktığında veya hesabı değiştirdiğinde Velvo kayıtlı görüntü boyutlarını da artık kullanmaz; ancak bunlar yenileriyle değiştirilene, profil silinene veya Velvo kaldırılana kadar TV'de kalır.
+- **Bir profili silmek**, o profilin tercihlerini, ilerlemesini, listesini, kanal seçimlerini ve kayıtlı görüntü boyutlarını siler.
 - **Velvo'yu kaldırmak**, uygulamanın sakladığı her şeyi siler.
 
 ## Çocuklar

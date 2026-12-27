@@ -376,3 +376,21 @@ test('a claimed browsing relay replays its attempt with the browsing stamp, then
  assert.equal(calls.at(-1)[2].bytes,4096);
  leave();
 });
+
+for (const change of ['profileId','creds']) for (const outcome of ['ready','timeout','failure']) test('a relay '+outcome+' for a former '+(change==='creds'?'account':'profile')+' is closed, neither retried nor reported',()=>{
+ const {A,url,requests,timers,window,page}=setup();
+ A.creds={};A.profileId='p1';
+ page.entry={name:'player'};
+ startupRecord(window);
+ const leave=A.openVodRelay('movie','mp4',()=>assert.fail('the former owner has no player'),true,100,()=>assert.fail());
+ A[change]=change==='creds'?{}:'p2';
+ if (outcome==='ready') requests[0].onSuccess({url,container:'mp4'});
+ else if (outcome==='failure') requests[0].onFailure({});
+ else {const timer=Array.from(timers).at(-1);timers.delete(timer);timer();}
+ requests[0].onSuccess({event:'invalidResume',resumeAt:100});
+ assert.equal(requests.length,1);
+ assert.equal(requests[0].canceled,true);
+ assert.equal(window.__velvoStartup[0].mp4Relay,undefined);
+ assert.equal(timers.size,0);
+ leave();
+});

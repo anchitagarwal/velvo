@@ -31,8 +31,9 @@ const helpers = `window.__fx = {
     return {panel: __fx.rect(ov.querySelector('.version-menu')), card: card && __fx.rect(card.querySelector('.im')),
       cardKey: card && card.getAttribute('data-key'), focus: __fx.key(), offset: __fx.offset(), listScroll: list.scrollTop,
       options: Array.prototype.map.call(ov.querySelectorAll('.version-opt'), function (o) {
-        var tag = o.querySelector('.version-tag');
-        return {key: o.getAttribute('data-key'), label: o.querySelector('.version-label').textContent, tag: tag ? tag.textContent : '', rect: __fx.rect(o)};
+        var tag = o.querySelector('.version-tag'), detail = o.querySelector('.version-detail'), copy = o.querySelector('.version-copy');
+        return {key: o.getAttribute('data-key'), label: o.querySelector('.version-label').textContent, detail: detail ? detail.textContent : '',
+          detailRect: detail && __fx.rect(detail), copyRect: copy && __fx.rect(copy), tagRect: tag && __fx.rect(tag), tag: tag ? tag.textContent : '', rect: __fx.rect(o)};
       })};
   }
 };`;
@@ -284,7 +285,7 @@ async function main() {
       await b.waitFor('!!__fx.menu()');
       const menu = await b.evaluate('__fx.menu()');
       await b.key(BACK);
-      return Object.fromEntries(menu.options.map(option => [option.key, option.label]));
+      return Object.fromEntries(menu.options.map(option => [option.key, option.detail || option.label]));
     };
     const before = await lowlandLabels();
     assert.equal(before['version-936'], 'Quality unknown');
@@ -296,6 +297,111 @@ async function main() {
     assert.ok(!Object.values(after).includes('Quality unknown'), JSON.stringify(after));
     for (const key of Object.keys(before)) if (key !== 'version-936') assert.equal(after[key], before[key]);
     step('an untagged copy shows the quality its cached Details measure; tagged copies keep their labels');
+
+    // Quality from an earlier launch: the untagged Harbor copy plays until
+    // its clock advances, then the session evidence is dropped, leaving
+    // only the stored size.
+    const harborCopy = async () => {
+      await openGenre('Action');
+      await b.evaluate("App.focus.set(App.focus.byKey('genre-item-911'))");
+      await b.key(OK);
+      await b.waitFor('!!__fx.menu()');
+      const menu = await b.evaluate('__fx.menu()');
+      await b.key(BACK);
+      return menu.options.find(option => option.key === 'version-911');
+    };
+    // Nothing loads; the real player code sees the element's clock move.
+    const playing = (time, width = 1280) => b.evaluate(`(function () {
+      var v = document.getElementById('video'), now = {readyState: 4, paused: false, seeking: false, error: null, duration: 5400,
+        videoWidth: ${width}, videoHeight: ${width && 534}, currentTime: ${time}};
+      Object.keys(now).forEach(function (name) {
+        Object.defineProperty(v, name, {configurable: true, get: function () { return now[name]; }, set: function () {}});
+      });
+      v.dispatchEvent(new Event('timeupdate'));
+    }())`);
+    const playerReady = "__fx.route().name === 'player' && !!document.getElementById('video').src";
+    const unread = await harborCopy();
+    assert.deepEqual([unread.label, unread.detail], ['MKV', 'Quality unknown']);
+    await b.evaluate("App.discovery.load('movie', function (err, catalog) { " +
+      "App.playMovie(catalog.items.filter(function (item) { return item.id === 911; })[0], false, true); })");
+    await b.waitFor(playerReady);
+    await playing(0);
+    await playing(0.5);
+    await b.evaluate('App.router.back()');
+    const sizes = JSON.parse(await b.evaluate("localStorage.getItem('velvo_decoded_sizes_p1')"));
+    assert.deepEqual(Object.keys(sizes.entries), ['m911']);
+    assert.equal((await harborCopy()).tag, 'Last worked');
+    await b.evaluate("App.profileId = 'p2'; App.movieWorkedOrder({id: 911}); App.profileId = 'p1'; undefined");
+    const kept = await harborCopy();
+    assert.match(kept.label, /^720p/);
+    assert.equal(kept.tag, '');
+    step('a size decoded by verified playback still labels its copy without session evidence, and marks nothing');
+
+    // Start over from Details, left before the clock advances.
+    await b.evaluate("App.discovery.load('movie', function (err, catalog) { " +
+      "App.openItem(catalog.items.filter(function (item) { return item.id === 901; })[0]); })");
+    await b.waitFor("__fx.route().name === 'detail' && !!App.focus.byKey('d-restart')");
+    await b.evaluate("App.focus.set(App.focus.byKey('d-restart'))");
+    await b.key(OK);
+    await b.waitFor(playerReady);
+    await playing(0);
+    await b.evaluate('App.router.back()');
+    await b.waitFor("__fx.route().name === 'detail' && !!App.focus.byKey('d-play')");
+    assert.match(await b.evaluate("App.focus.byKey('d-play').textContent"), /10:00/);
+    assert.equal(JSON.stringify(await b.evaluate("localStorage.getItem('velvo_resume_sources_p1')")), sources);
+    step('Start over left before the clock advances keeps the saved place and the verified alternate');
+
+    // Six copies without any quality: each tells what is known of it.
+    const hollow = async () => {
+      await openGenre('Horror');
+      await b.evaluate("App.focus.set(App.focus.byKey('genre-item-961'))");
+      const requests = await b.evaluate('window.__fixtureServed.length + window.__fixtureBlocked.requests');
+      await b.key(OK);
+      await b.waitFor('!!__fx.menu()');
+      await b.sleep(200);
+      const menu = await b.evaluate('__fx.menu()');
+      assert.equal(await b.evaluate('window.__fixtureServed.length + window.__fixtureBlocked.requests'), requests, 'the menu requested something');
+      return menu;
+    };
+    const sparseLabels = {961: 'MP4 · Copy 1', 962: 'MKV · English / Hindi · Copy 1', 963: 'MP4 · Copy 2', 964: 'MP4 · Copy 3',
+      965: 'MKV · English / Hindi · Copy 2', 966: 'MP4 · Copy 4'};
+    const checkSparse = (menu, order) => {
+      assert.deepEqual(menu.options.map(option => option.key), order.map(id => 'version-' + id));
+      for (const option of menu.options) {
+        assert.equal(option.label, sparseLabels[option.key.slice(8)]);
+        assert.equal(option.detail, 'Quality unknown');
+        assert.equal(Math.round(option.rect.bottom - option.rect.top), 64);
+        for (const part of [option.copyRect, option.detailRect]) {
+          assert.ok(part.left >= option.rect.left && part.right <= (option.tagRect ? option.tagRect.left : option.rect.right) &&
+            part.top >= option.rect.top && part.bottom <= option.rect.bottom, 'hidden text in ' + option.label);
+        }
+        assert.ok(option.copyRect.bottom <= option.detailRect.top + 1, 'lines overlap');
+      }
+      anchored(menu);
+    };
+    checkSparse(await hollow(), [961, 962, 963, 964, 965, 966]);
+    await b.screenshot(path.join(out, 'menu-sparse.png'));
+    await b.key(DOWN);
+    assert.equal(await b.evaluate('__fx.key()'), 'version-962');
+    await b.key(BACK);
+    // Details state bitrates without a unit: nothing is shown or guessed.
+    const beforeHollow = await b.evaluate('window.__fixtureServed.length');
+    await b.evaluate("[961, 962, 963, 964, 965, 966].forEach(function (id) { App.api({action: 'get_vod_info', vod_id: id}, function () {}); })");
+    await b.waitFor(`window.__fixtureServed.length >= ${beforeHollow + 6}`);
+    await b.sleep(100);
+    // Copy 965 played at an unreported size: it leads as last worked.
+    await b.evaluate("App.playMovie({id: 965, title: 'Fixture Hollow', year: '2016', ext: 'mkv'}, false, true)");
+    await b.waitFor(playerReady);
+    await playing(0, 0);
+    await playing(0.5, 0);
+    await b.evaluate('App.router.back()');
+    const worked = await hollow();
+    checkSparse(worked, [965, 961, 962, 963, 964, 966]);
+    assert.equal(worked.options[0].tag, 'Last worked');
+    assert.equal(worked.focus, 'version-965');
+    await b.screenshot(path.join(out, 'menu-sparse-worked.png'));
+    await b.key(BACK);
+    step('six copies without quality show container, audio and a visible copy number over “Quality unknown”, also as Last worked, with no requests');
 
     assert.equal(b.externalCount(), 0, 'network requests left the page');
     assert.equal(await b.realStorageCount(), 0, 'the fixture wrote to real storage');

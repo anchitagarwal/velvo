@@ -236,3 +236,21 @@ test('a late season change never replaces focused episodes, including after poin
     assert.equal(s.key(), 'd-play');
   } finally {restore();}
 });
+
+test('Details pass what the listing itself states along with the title and year they show', () => {
+  const s = setupDetail(), played = [];
+  s.A.playSeries = series => played.push(series);
+  s.A.playMovie = movie => played.push(movie);
+  s.A.screens.blank = {render() {}};
+  s.R.root('blank');
+  const own = {title:'Listed name', year:'2020', ext:'mkv', versionImdb:'tt1234567', yearConflict:true};
+  for (const type of ['series', 'movie']) {
+    s.R.go('detail', {type, id:8, item:Object.assign({id:8, type}, own)});
+    s.F.byKey('d-play').onok();
+    s.R.back();
+  }
+  for (const item of played) {
+    assert.notEqual(item.title, own.title);
+    assert.deepEqual(JSON.parse(JSON.stringify(item.listing)), Object.assign({id:8}, own));
+  }
+});

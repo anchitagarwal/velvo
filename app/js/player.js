@@ -386,7 +386,7 @@
   function selectSub(idx, cb, nativeOnly, cues, canApply) {
     cancelSubtitleIndex();
     var v = P.v, id = v.mediaId, token = P.subRequest = (P.subRequest || 0) + 1;
-    function current() { return P.v === v && v.mediaId === id && P.subRequest === token; }
+    function current() { return owned() && P.v === v && v.mediaId === id && P.subRequest === token; }
     function done(err) {
       if (!current()) return;
       if (err) { A.toast('Altyazı seçilemedi'); if (cb) cb(err); return; }
@@ -494,9 +494,14 @@
   // ---- dizi başına seçim hafızası: bir bölümde seçilen ses/altyazı sonraki bölümlerde de uygulanır
   function trackMem() { return A.store.get(A.pk('sahne_trackmem'), {}); }
 
+  // Whether the account and profile that started playback are still active.
+  // Playback belongs to them: afterwards its events, timers and late
+  // replies are ignored, and it saves, credits and forgets nothing.
+  function owned() { return !P.owner || P.owner.creds === A.creds && P.owner.profile === A.profileId; }
+
   function rememberTracks(audioIdx) {
     var it = P.item;
-    if (!it || it.kind !== 'series' || !it.seriesId) return;
+    if (!it || !owned() || it.kind !== 'series' || !it.seriesId) return;
     var auds = audioList(), a = auds[audioIdx != null ? audioIdx : activeAudio()];
     var subs = P.probe ? P.probe.subs : [], s = P.subSel >= 0 ? subs[P.subSel] : null;
     var mem = trackMem(), previous = mem[it.seriesId];
@@ -578,6 +583,7 @@
   // The opaque scope changes only on a successful account change or logout.
   var sourceAccount, sourceProfile, movieSources = {}, workedCopies = {}, workedSeries = {}, workedOrder = 0, scopeUnavailable = false;
   var RESUME_SCOPE = 'velvo_resume_account_scope', RESUME_SOURCES = 'velvo_resume_sources_';
+  var DECODED_SIZES = 'velvo_decoded_sizes_', DECODED_VERSION = 1, DECODED_LIMIT = 200;
 
   function sameResumeAccount(a, b) {
     if (!a || !b) return false;
@@ -603,12 +609,15 @@
     // storage still permits writes. Playback retains its session fallback.
     if (A.profiles) A.profiles.list().forEach(function (profile) {
       A.store.set(RESUME_SOURCES + profile.id, null);
+      A.store.set(DECODED_SIZES + profile.id, null);
     });
   };
 
   A.clearResumeProfile = function (id) {
     if (sourceProfile === id) { movieSources = {}; workedCopies = {}; workedSeries = {}; }
-    if (A.store) A.store.set(RESUME_SOURCES + id, null);
+    if (!A.store) return;
+    A.store.set(RESUME_SOURCES + id, null);
+    A.store.set(DECODED_SIZES + id, null);
   };
 
   function scopedMovieSources() {
@@ -688,20 +697,123 @@
     return found && found.matches && found.source && String(found.source.id) !== String(item.id) ? found.source.id : null;
   };
 
+  function validSize(width, height) {
+    return Math.floor(width) === width && Math.floor(height) === height && width >= 160 && height >= 90 && width <= 16384 && height <= 16384;
+  }
+
   // The frame size the TV reports for the playing source, or null.
   function decodedSize(v) {
     var width = +(v && v.videoWidth) || 0, height = +(v && v.videoHeight) || 0;
-    return width >= 160 && height >= 90 && width <= 16384 && height <= 16384 ? {width:width, height:height} : null;
+    return validSize(width, height) ? {width:width, height:height} : null;
   }
 
-  // Session-only evidence: the order in which copies advanced at the
-  // requested position for this account and profile, and the frame size the
-  // TV decoded for that exact copy at that moment. Nothing is stored.
-  function noteMovieWorked(source, size) {
+  // ---- Decoded frame sizes kept across launches
+  // The size the TV decoded for one exact movie source or series episode
+  // once its clock advanced, per profile within the account scope. An entry
+  // is [width, height, container, hash of title and year, hash of the IMDb
+  // ID or '']. Nothing else is stored: no play order, text or address.
+  // Sources without a full identity, container and numeric ID are skipped.
+  function decodedRecord(create) {
+    var scope = A.profileId ? A.accountStoreScope(create) : null;
+    if (!scope) return null;
+    var record = A.store.get(DECODED_SIZES + A.profileId, null);
+    if (!record || record.v !== DECODED_VERSION || record.scope !== scope || !record.entries || typeof record.entries !== 'object' ||
+        Array.isArray(record.entries)) return create ? {v:DECODED_VERSION, scope:scope, entries:{}} : null;
+    return record;
+  }
+
+  // The catalog listing a played source came from, as far as it is known.
+  function playedListing(item, source) {
+    return item.kind === 'series' ? item.listing || {id:item.seriesId, title:item.title} : source.listing || source;
+  }
+
+  function sizeIdentity(item, type) {
+    return A.sizeIdentity ? A.sizeIdentity(item, type) : {title:'', year:'', imdb:'', ext:'', conflict:false, years:[], imdbs:[], key:'', imdbKey:''};
+  }
+
+  // The container playback opens for a stated extension: MP4 when none is
+  // stated, as in A.streamUrl, and '', which matches nothing, for one that
+  // is not known.
+  function container(ext) {
+    ext = String(ext || 'mp4').toLowerCase();
+    return sourceExt(ext) ? ext : '';
+  }
+
+  // The size the TV decoded this session with the source it belongs to.
+  function sessionSize(item, source, size) {
+    return {width:size.width, height:size.height, from:sizeIdentity(playedListing(item, source), item.kind), ext:container(source.ext)};
+  }
+
+  // Whether that source is still the one a listing names: nothing both of
+  // them state may differ, and neither the listing nor its cached Details
+  // may contradict it or each other in a way playback did not already know.
+  // What either leaves out is no difference, except that a movie listing
+  // must open the same container now: the one movie_data in cached Details
+  // names, else its own, else MP4. An item with an ID alone has none to
+  // compare.
+  function sameListing(size, item, type) {
+    var from = size.from, now = sizeIdentity(item, type), ext = type === 'movie' ? now.ext || item.ext || item.title != null && 'mp4' : '';
+    return !(now.conflict && !from.conflict) && !['title', 'year', 'imdb'].some(function (name) {
+      return now[name] && from[name] && now[name] !== from[name];
+    }) && !['years', 'imdbs'].some(function (name) {
+      return from[name].length ? now[name].some(function (value) { return from[name].indexOf(value) < 0; }) : now[name].length > 1;
+    }) && (!ext || !!size.ext && container(ext) === size.ext);
+  }
+
+  function decodedKey(item, source) {
+    if (item.kind === 'movie') return sourceId(source.id) === null ? '' : 'm' + sourceId(source.id);
+    if (item.kind !== 'series' || sourceId(item.seriesId) === null || sourceId(item.id) === null) return '';
+    return 'e' + sourceId(item.seriesId) + '.' + sourceId(item.id);
+  }
+
+  function rememberDecoded(item, source, size) {
+    var key = decodedKey(item, source), record = key && size.ext && size.from.key && !item.detailsConflict ? decodedRecord(true) : null;
+    if (!record) return;
+    var entry = [size.width, size.height, size.ext, size.from.key, size.from.imdbKey], old = record.entries[key];
+    // Playback that knows no IMDb ID keeps the one known for the same source.
+    if (!entry[4] && Array.isArray(old) && old[2] === entry[2] && old[3] === entry[3] && typeof old[4] === 'string') entry[4] = old[4];
+    if (JSON.stringify(old) === JSON.stringify(entry)) return;
+    delete record.entries[key];
+    record.entries[key] = entry;
+    var keys = Object.keys(record.entries);
+    keys.slice(0, Math.max(0, keys.length - DECODED_LIMIT)).forEach(function (old) { delete record.entries[old]; });
+    A.store.set(DECODED_SIZES + A.profileId, record);
+  }
+
+  function forgetDecoded(item, source) {
+    var record = decodedRecord(false), key = decodedKey(item, source);
+    if (!record || !key || !Object.prototype.hasOwnProperty.call(record.entries, key)) return;
+    delete record.entries[key];
+    A.store.set(DECODED_SIZES + A.profileId, record);
+  }
+
+  // The stored sizes for one version menu, read once from storage so a
+  // switched account, removed profile or damaged record gives nothing.
+  // Returns lookups by movie ID and by series ID; each entry is
+  // {width, height, ext, key, imdb}, to be used only when the listing still
+  // has that container and identity.
+  A.decodedSizes = function () {
+    var record = decodedRecord(false), movies = Object.create(null), series = Object.create(null);
+    if (!record) return null;
+    Object.keys(record.entries).slice(-DECODED_LIMIT).forEach(function (key) {
+      var entry = record.entries[key], match = /^(?:m(\d{1,16})|e(\d{1,16})\.(\d{1,16}))$/.exec(key);
+      if (!match || !Array.isArray(entry) || entry.length !== 5 || typeof entry[0] !== 'number' || typeof entry[1] !== 'number' ||
+          !validSize(entry[0], entry[1]) || !sourceExt(entry[2]) || typeof entry[3] !== 'string' || !entry[3] || typeof entry[4] !== 'string') return;
+      var size = {width:entry[0], height:entry[1], ext:entry[2], key:entry[3], imdb:entry[4]};
+      if (match[1]) movies[match[1]] = size;
+      else (series[match[2]] || (series[match[2]] = Object.create(null)))[match[3]] = size;
+    });
+    return {movies:movies, series:series};
+  };
+
+  // Session evidence: the order in which copies advanced at the requested
+  // position for this account and profile, and the frame size the TV
+  // decoded for that exact copy. Only sizes are also kept across launches.
+  function noteMovieWorked(source) {
     if (!source || source.id == null) return;
     scopedMovieSources();
     var old = workedCopies['m' + source.id];
-    workedCopies['m' + source.id] = {order:++workedOrder, video:size || old && old.video || null};
+    workedCopies['m' + source.id] = {order:++workedOrder, video:old && old.video || null};
   }
 
   A.movieWorkedOrder = function (item) {
@@ -712,31 +824,53 @@
   };
 
   // The decoded frame size of a movie copy that advanced in this session,
-  // or null. Version labels read it on demand.
+  // or null, also when item now names another source under the same ID.
+  // Version labels read it on demand.
   A.movieWorkedVideo = function (item) {
     if (!item || item.id == null) return null;
     scopedMovieSources();
     var entry = workedCopies['m' + item.id];
-    return entry && entry.video ? {width:entry.video.width, height:entry.video.height} : null;
+    return entry && entry.video && sameListing(entry.video, item, 'movie') ? {width:entry.video.width, height:entry.video.height} : null;
   };
 
-  // The same session-only evidence for series listings, kept apart from
-  // movies: an episode whose clock advanced marks the series listing it was
-  // played from, with that episode's decoded size. Nothing is inferred from
-  // clicks or other episodes.
-  function noteWorked(item, source, size) {
-    if (item.kind === 'movie') noteMovieWorked(source || item, size);
+  // The same session evidence for series listings, kept apart from movies:
+  // an episode whose clock advanced marks the series listing it was played
+  // from. Nothing is inferred from clicks or other episodes.
+  function noteWorked(item, source) {
+    if (item.kind === 'movie') noteMovieWorked(source || item);
     else if (item.kind === 'series' && item.seriesId != null) {
       scopedMovieSources();
-      var old = workedSeries['s' + item.seriesId], episodes = old && old.episodes || {};
-      if (size && item.id != null) {
-        delete episodes[String(item.id)];
-        episodes[String(item.id)] = size;
-        var keys = Object.keys(episodes);
-        keys.slice(0, Math.max(0, keys.length - 60)).forEach(function (key) { delete episodes[key]; });
-      }
-      workedSeries['s' + item.seriesId] = {order:++workedOrder, episodes:episodes};
+      var old = workedSeries['s' + item.seriesId];
+      workedSeries['s' + item.seriesId] = {order:++workedOrder, episodes:old && old.episodes || {}};
     }
+  }
+
+  // The decoded size of the exact copy or episode that advanced. It never
+  // changes the order above, so it marks nothing as last worked.
+  function noteDecoded(item, source, size) {
+    source = source || item;
+    if (source.id == null) return;
+    scopedMovieSources();
+    size = sessionSize(item, source, size);
+    if (item.kind === 'movie') {
+      var copy = workedCopies['m' + source.id] || (workedCopies['m' + source.id] = {order:0, video:null});
+      copy.video = size;
+    } else if (item.kind === 'series' && item.seriesId != null) {
+      var show = workedSeries['s' + item.seriesId] || (workedSeries['s' + item.seriesId] = {order:0, episodes:{}});
+      delete show.episodes[String(item.id)];
+      show.episodes[String(item.id)] = size;
+      var keys = Object.keys(show.episodes);
+      keys.slice(0, Math.max(0, keys.length - 60)).forEach(function (key) { delete show.episodes[key]; });
+    } else return;
+    rememberDecoded(item, source, size);
+  }
+
+  // Called once playback is verified and, while the element has not yet
+  // reported a size, again from later readings of advancing playback.
+  function readDecoded(v) {
+    var size = decodedSize(v);
+    P.sizeWanted = !size && P.item.kind !== 'live';
+    if (size) noteDecoded(P.item, P.sourceItem, size);
   }
 
   A.seriesWorkedOrder = function (item) {
@@ -748,12 +882,16 @@
 
   // Decoded sizes of episodes of a series listing that advanced in this
   // session, by episode ID, or null. They are samples of the listing.
-  A.seriesWorkedVideo = function (item) {
+  // containers, when given, are the containers the rows of each episode ID
+  // in Details open: other episodes and other files are left out.
+  A.seriesWorkedVideo = function (item, containers) {
     if (!item || item.id == null) return null;
     scopedMovieSources();
     var entry = workedSeries['s' + item.id], out = null;
     if (entry) Object.keys(entry.episodes).forEach(function (id) {
-      (out || (out = {}))[id] = {width:entry.episodes[id].width, height:entry.episodes[id].height};
+      var size = entry.episodes[id], exts = containers ? containers[id] : [];
+      if (!sameListing(size, item, 'series') || !exts || exts.some(function (ext) { return !ext || ext !== size.ext; })) return;
+      (out || (out = {}))[id] = {width:size.width, height:size.height};
     });
     return out;
   };
@@ -787,9 +925,9 @@
 
   function saveProgress(final) {
     var it = P.item, v = P.v;
-    // A pending resume or restart keeps the saved place until the clock
-    // shows playback where the viewer asked for it.
-    if (!it || it.kind === 'live' || P.recovery || P.resumeAttempt || P.restartAttempt || !v.duration || !isFinite(v.duration)) return;
+    // A pending resume, start or restart keeps the saved place until the
+    // clock shows playback where the viewer asked for it.
+    if (!it || !owned() || it.kind === 'live' || P.recovery || P.resumeAttempt || P.restartAttempt || P.advanceCheck || !v.duration || !isFinite(v.duration)) return;
     if (P.scrub && P.scrub.pending() && !final) return;
     var t = P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime, dur = v.duration, finished = t / dur > 0.95;
     if (it.kind === 'movie') {
@@ -856,6 +994,7 @@
   }
 
   function abandonInvalidResume() {
+    if (!owned()) return;
     P.spin.classList.add('hidden');
     if (P.item.kind === 'movie' && A.findResumeCopies && P.el) {
       offerResumeCopies();
@@ -1042,9 +1181,10 @@
   // pending resume or earlier restart as it was; otherwise it leaves a
   // hold, so playback that goes on where it was saves again only once it
   // is seen to move. A pending resume is abandoned without saving, and a
-  // remembered alternate is neither verified nor forgotten. A copy that
-  // had not yet shown forward playback is credited only by verified
-  // playback. Returns false when nothing was restarted.
+  // remembered alternate is neither verified nor forgotten, unless the
+  // restart took over an unverified plain start, which forgets it once
+  // verified. A copy that had not yet shown forward playback is credited
+  // only by verified playback. Returns false when nothing was restarted.
   function restartFromBeginning() {
     var it = P.item, v = P.v;
     if (!it || it.kind === 'live' || P.suspended || P.leaving) return false;
@@ -1052,12 +1192,13 @@
       !isFinite(v.duration) || !(v.duration > 0);
     var prior = P.restartAttempt, from = isFinite(v.currentTime) ? v.currentTime : null;
     var award = !!P.advanceCheck || !!(prior && prior.award);
+    var forget = !!(P.advanceCheck || prior || {}).forget;
     // Pressed during the next-episode countdown: stay on this episode even
     // if the seek fails.
     clearNextEpisode();
     // The guard is in place before the seek is tried.
     if (!prior && !P.resumeAttempt) {
-      P.restartAttempt = {target:null, from:null, reset:true, observed:null, award:award};
+      P.restartAttempt = {target:null, from:null, reset:true, observed:null, award:award, forget:forget};
       P.advanceCheck = null;
     }
     if (!reloading) {
@@ -1077,7 +1218,7 @@
     }
     // Media that is reloading starts anew; its first position decides.
     var attempt = P.restartAttempt = {target:0, from:reloading ? null : from, reset:!reloading && from === 0, observed:null,
-      active:0, runFrom:null, award:award};
+      active:0, runFrom:null, award:award, forget:forget};
     if (!reloading) restartReset(attempt, v.currentTime);
     // The relay only reports a broken saved position while a resume is
     // pending, so clearing it also ignores that report. Startup timing then
@@ -1100,7 +1241,7 @@
           attempt.observed = null;
           restartSuspend(attempt);
         }
-        if (P.restartAttempt !== attempt || P.v !== v || !v.paused || v.error || P.leaving) return;
+        if (!owned() || P.restartAttempt !== attempt || P.v !== v || !v.paused || v.error || P.leaving) return;
         P.pauseIcon.classList.remove('hidden');
         showControls('p-restart');
         labels();
@@ -1154,7 +1295,7 @@
     var generation = P.onlineGeneration = (P.onlineGeneration || 0) + 1;
     cancelOnlineSubtitle();
     function current() {
-      return P.loadRequest === request && P.onlineGeneration === generation && P.popOpen === 'online';
+      return owned() && P.loadRequest === request && P.onlineGeneration === generation && P.popOpen === 'online';
     }
     function render(text, fill) {
       openPop('online', function (box) {
@@ -1383,6 +1524,7 @@
     }
     scopedMovieSources();
     delete workedCopies['m' + source.id];
+    forgetDecoded(original, source);
     if (!P.failedCopies) P.failedCopies = [original.id];
     if (P.failedCopies.map(String).indexOf(String(source.id)) < 0) P.failedCopies.push(source.id);
     P.suspended = true;
@@ -1429,7 +1571,7 @@
   }
 
   function recoverVideo(v) {
-    if (P.retryTimer) return;
+    if (P.retryTimer || !owned()) return;
     if (P.resumeAttempt && P.resumeAttempt.invalid) { abandonInvalidResume(); return; }
     if (!P.recovery) {
       saveProgress(false);
@@ -1477,6 +1619,7 @@
     P.retryTimer = setTimeout(function () {
       if (P.v !== v || P.loadRequest !== loadRequest || P.recovery !== recovery) return;
       P.retryTimer = null;
+      if (!owned()) return;
       recovery.metadata = false;
       if (P.usingRelay) {
         v.src = P.url;
@@ -1486,7 +1629,7 @@
       v.load();
       var result = v.play();
       if (result && result.catch) result.catch(function () {
-        if (P.recovery === recovery && recovery.active && P.v === v && !P.retryTimer && v.paused && !v.error) {
+        if (owned() && P.recovery === recovery && recovery.active && P.v === v && !P.retryTimer && v.paused && !v.error) {
           endRecoveryFeedback();
           showControls('p-play');
         }
@@ -1537,11 +1680,18 @@
     P.resumeAttempt = resumeAt ? { target: resumeAt, original: resumeAt, savedDuration: Number(saved.dur) } : null;
     // A copy chosen from a version menu plays as chosen, even from the
     // start. The intent lasts for this route only and leaves any remembered
-    // alternate in place.
-    if (item.kind === 'movie' && !resumeAt && !item.pickedCopy) forgetMovieSource(item);
-    P.advanceCheck = (item.kind === 'movie' || item.kind === 'series' && item.seriesId != null) && !resumeAt ? {observed:null} : null;
+    // alternate in place. A plain start forgets it, but like the saved place
+    // only once the clock advances, so an interrupted start loses neither.
+    P.advanceCheck = item.kind !== 'live' && !resumeAt ? {observed:null, forget:item.kind === 'movie' && !item.pickedCopy} : null;
+    P.sizeWanted = false;
+    P.owner = {creds:A.creds, profile:A.profileId};
     var source = item.kind === 'movie' && resumeAt ? alternate || (item.pickedCopy ? item : A.resumeMovieSource(item)) : item;
     P.sourceItem = source === item ? item : {kind:'movie', id:source.id, ext:source.ext, title:item.title, year:source.year || item.year, imdbId:source.imdbId || item.imdbId, badges:source.badges};
+    // An alternate's listing: its own when just chosen, else what is known
+    // of the film it stands in for.
+    var known = alternate || item.listing || item;
+    if (source !== item) P.sourceItem.listing = source.listing || {id:source.id, title:known.title || item.title, year:known.year || item.year,
+      imdbId:known.imdbId || item.imdbId, versionImdb:known.versionImdb};
     P.title.textContent = item.title;
     P.sub.innerHTML = A.esc(item.sub || '') + (item.kind === 'live' ? '<span class="plive">CANLI</span>' : '');
     P.spin.classList.remove('hidden');
@@ -1558,8 +1708,21 @@
     P.v.pause(); P.v.removeAttribute('src'); P.v.load();
     closeVodRelay();
     P.stopStats = A.trackStartup && item.kind !== 'live' ? A.trackStartup(P.v, activation) : null;
+    // Whether a late reply still belongs to this load and its account and
+    // profile. When they changed before any media was attached, the probe
+    // and the relay it was waiting for are closed for good.
+    function current() {
+      if (P.loadRequest !== request) return false;
+      if (owned()) return true;
+      if (P.startingMedia) {
+        if (P.cancelProbe) P.cancelProbe();
+        P.cancelProbe = null;
+        closeVodRelay();
+      }
+      return false;
+    }
     function startVideo(relayUrl) {
-      if (P.loadRequest !== request) return;
+      if (!current()) return;
       P.usingRelay = !!relayUrl;
       if (P.stopStats && P.stopStats.sourceAttached) P.stopStats.sourceAttached(!!relayUrl);
       if (relayUrl) A.log('VOD relay active');
@@ -1570,7 +1733,7 @@
     }
     function invalidResume(time) {
       var attempt = P.resumeAttempt;
-      if (P.loadRequest !== request || P.leaving || !attempt || time !== attempt.original) return;
+      if (!current() || P.leaving || !attempt || time !== attempt.original) return;
       attempt.invalid = true;
       // A preview still belongs to the saved position until the viewer
       // confirms a different destination. Give that action precedence.
@@ -1590,9 +1753,9 @@
       if (P.stopStats && P.stopStats.setResumeTarget) P.stopStats.setResumeTarget(resumeAt);
       var started = false;
       var prepare = function (container, scan) {
-        if (!A.openVodRelay || request !== P.loadRequest) return false;
+        if (!A.openVodRelay || !current()) return false;
         openRelay(container, function (localUrl, hit, kind, frontIndexed) {
-          if (request !== P.loadRequest) return;
+          if (!current()) return;
           if (localUrl) A.log(hit ? 'MP4 index reused' : kind === 'mkv' ? 'MKV initial stream reused' : frontIndexed === false ? 'MP4 regular relay' : 'MP4 initial stream reused');
           started = true;
           P.readTracks = function () {
@@ -1605,7 +1768,7 @@
         return true;
       };
       P.cancelProbe = A.probe(url, source.ext, function (res) {
-        if (P.loadRequest !== request) return;
+        if (!current()) return;
         P.probe = res;
         if (started) {
           if (!P.recovery) applyPrefs();
@@ -1621,13 +1784,14 @@
   }
 
   function playQueue(i) {
+    if (!owned()) return;
     var activation = A.startupNow ? A.startupNow() : null;
     saveProgress(true);
     var ep = P.queue[i], base = P.item;
     P.qi = i;
     closePop(true);
     load({ kind: 'series', id: ep.id, ext: ep.ext, title: base.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
-      seriesId: base.seriesId, season: ep.season, epNum: ep.num, epTitle: ep.title, poster: base.poster, backdrop: base.backdrop, resume: true }, activation);
+      seriesId: base.seriesId, listing: base.listing, season: ep.season, epNum: ep.num, epTitle: ep.title, poster: base.poster, backdrop: base.backdrop, resume: true }, activation);
   }
 
   function zap(d) {
@@ -1638,7 +1802,7 @@
   }
 
   function bindVideo(v) {
-    function active() { return P.v === v && !P.leaving && !P.suspended && !P.startingMedia; }
+    function active() { return owned() && P.v === v && !P.leaving && !P.suspended && !P.startingMedia; }
 
     v.addEventListener('loadedmetadata', function () {
       if (!active()) return;
@@ -1747,18 +1911,22 @@
       // decoder has a usable frame. Confirm forward clock movement instead.
       if (attempt && attempt.startedAt != null && clockAdvanced(attempt, v)) {
         P.resumeAttempt = null;
-        noteWorked(P.item, P.sourceItem, decodedSize(v));
+        noteWorked(P.item, P.sourceItem);
+        readDecoded(v);
         if (P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item) {
           rememberMovieSource(P.item, P.sourceItem);
         }
       }
       // A restart or hold lets saving resume only once verified (see
       // restartVerified). It remembers no alternate, and credits the copy
-      // only when it took over a pending first-playback check.
+      // only when it took over a pending first-playback check. The decoded
+      // size belongs to the source either way.
       var restart = P.restartAttempt;
       if (restart && restartVerified(restart, v)) {
         P.restartAttempt = null;
-        if (restart.award) noteWorked(P.item, P.sourceItem, decodedSize(v));
+        if (restart.award) noteWorked(P.item, P.sourceItem);
+        if (restart.forget) forgetMovieSource(P.item);
+        readDecoded(v);
       }
       // A movie or episode started from the beginning counts as working once
       // its clock moves forward, not on play or playing alone.
@@ -1770,9 +1938,13 @@
         } else if (check.observed == null || now < check.observed) check.observed = now;
         else if (now - check.observed >= 0.25) {
           P.advanceCheck = null;
-          noteWorked(P.item, P.sourceItem, decodedSize(v));
+          noteWorked(P.item, P.sourceItem);
+          if (check.forget) forgetMovieSource(P.item);
+          readDecoded(v);
         }
       }
+      // Some media reports its size only after the clock has advanced.
+      if (P.sizeWanted && !P.resumeAttempt && !P.restartAttempt && !P.advanceCheck && restartPlayable(v)) readDecoded(v);
       if (v.paused || v.seeking || v.error || P.recovery || !P.retryCount) return;
       if (P.retryHealthySince == null) P.retryHealthySince = v.currentTime;
       if (v.currentTime - P.retryHealthySince >= 30) P.retryCount = 0;
@@ -1797,7 +1969,8 @@
       A.toast('Video açılamadı (hata ' + code + ')');
     }, false);
     v.addEventListener('ended', function () {
-      if (!active() || P.resumeAttempt || P.restartAttempt) return;
+      // Playback that was never verified ends nothing.
+      if (!active() || P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;
       saveProgress(true);
       var next = P.queue && P.queue[P.qi + 1];
       if (next) {
