@@ -114,6 +114,39 @@ function waitForDrain(response) {
   });
 }
 
+// ---- Watching what native playback receives (see speech-capture.js)
+// A watcher sees bytes after playback got them. Whatever it does or throws,
+// delivery and teardown go on as without it, so its first failure ends it.
+
+// Ends one watcher and lets another be installed. A watcher that ended
+// before never takes a newer one with it.
+function unwatch(media, watcher) {
+  if (media.watcher === watcher) media.watcher = null;
+  if (watcher.over) return;
+  watcher.over = true;
+  try { if (watcher.capture) watcher.capture.stop(); } catch (_) { /* it is gone either way */ }
+}
+
+function show(media, from, bytes) {
+  const watcher = media.watcher;
+  try { watcher.capture.observe(from, bytes); } catch (_) { unwatch(media, watcher); }
+}
+
+// Parts of the file already in memory that may say where its media data lies:
+// the first bytes of a prepared range right after an MP4 index, and what
+// holds the Cues of a Matroska file. These are views, for use at once.
+function heldPieces(media, mp4) {
+  const pieces = [], index = media.index, ahead = media.ahead, tail = media.tail;
+  if (mp4) {
+    const end = index ? index.bytes.length : 0;
+    if (end && ahead && ahead.start === end) pieces.push({start:end, bytes:ahead.bytes.subarray(0, Math.min(64, ahead.next - end))});
+  } else {
+    if (index) pieces.push({start:0, bytes:index.bytes});
+    if (tail && tail.done && !tail.closed) pieces.push({start:tail.start, bytes:tail.bytes.subarray(0, tail.next - tail.start)});
+  }
+  return pieces;
+}
+
 // Read exactly the sniff window, leaving the rest of the authorized response
 // paused until the native player requests it. Never download a second probe
 // in parallel with the initial stream.
@@ -505,6 +538,10 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     if (!draining) return waitForDrain(res);
     return waitForDrain(res).then(() => { leave(draining, 'drain', state); });
   }
+  // Bytes at from went to native playback.
+  function observe(from, bytes) {
+    if (media.watcher && state.native && !state.closed && (writer === res || writer.accepted)) show(media, from, bytes);
+  }
   // [from, to) was written and any backpressure has drained.
   function sent(from, to, upstream) {
     if (state.closed) return;
@@ -531,6 +568,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       state.preparedEnd = null;
       throw error;
     }
+    if (bytes) observe(from, bytes);
   }
   // The cache contains only initialized bytes through the end of moov.
   // It also covers short native header probes such as bytes=0-1.
@@ -551,6 +589,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     next = stop;
     if (!writer.write(bytes)) await drain(from);
     sent(from, stop, false);
+    observe(from, bytes);
   }
   if (state.closed) return;
   const tail = media.tail;
@@ -588,6 +627,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       settleHit();
       if (!flushed) await drain(from);
       sent(from, stop, false);
+      observe(from, bytes);
       deadline = Date.now() + 1200;
     }
     // Open native demand leaving the prepared range before its end falls
@@ -674,6 +714,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         settleHit();
         if (!flushed) await drain(from);
         sent(from, next, true);
+        observe(from, bytes);
         if (next > range.end) break;
         waiting = enter(meters(media, state, next), 'wait', state);
       }
@@ -960,8 +1001,32 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     indexInitialBytes,
     mediaTotalBytes: media.total,
     url: 'http://' + LOOPBACK + ':' + server.address().port + route,
+    // For tests and measurement only: the service never calls this. create
+    // receives what this relay holds and returns {observe, stop}. It has to
+    // call detach once it ends by itself, so that another can follow. One at
+    // a time: null when one is installed, or when this one was refused.
+    watch(create) {
+      if (probe.closed || media.watcher) return null;
+      const index = media.index, mp4 = type === 'video/mp4', whole = index && (!mp4 || index.next === index.bytes.length);
+      const watcher = media.watcher = {capture:null, over:false};
+      let capture = null, sound = false;
+      try {
+        capture = create({container:mp4 ? 'mp4' : 'mkv', header:whole ? index.bytes : null, total:media.total,
+          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4), detach:() => unwatch(media, watcher)});
+        // Looking at what it returned may throw as well.
+        sound = !!capture && typeof capture.observe === 'function' && !watcher.over;
+      } catch (_) { /* refused below */ }
+      if (sound) {
+        watcher.capture = capture;
+        return capture;
+      }
+      unwatch(media, watcher);
+      try { if (capture) capture.stop(); } catch (_) { /* it was never installed */ }
+      return null;
+    },
     close() {
       probe.closed = true;
+      if (media.watcher) unwatch(media, media.watcher);
       discardInitial(media);
       cancelAhead(media);
       if (media.tail) {

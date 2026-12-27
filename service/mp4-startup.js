@@ -7,6 +7,11 @@ const PREFIX_SIZE = 65536;
 const MAX_INDEX_SIZE = 16 * 1024 * 1024;
 const RETAIN_LARGE_INDEX = 1024 * 1024;
 const CACHE_TTL = 5 * 60 * 1000;
+const FOLLOWING = 64;                    // bytes looked at right after an index, none of them kept
+const FILLER = ['free', 'skip', 'wide', 'uuid']; // boxes that may come before the media data
+// The least size of a box whose header takes so many bytes: a uuid box also
+// has to hold its 16-byte user type.
+const leastSize = (type, header) => type === 'uuid' ? header + 16 : header;
 
 let cached = null;
 let expiration = null;
@@ -52,6 +57,7 @@ function remember(identity, index, owner, expires) {
   if (!complete && index.next <= PREFIX_SIZE) return; // revalidation already downloads this prefix
   if (cached && cached.owner === owner) {
     cached.next = index.next;
+    cached.mediaData = index.mediaData;
     return;
   }
   // A short browse should not evict a substantial index from an earlier
@@ -59,9 +65,31 @@ function remember(identity, index, owner, expires) {
   if (cached && cached.key !== identity.key && index.next < RETAIN_LARGE_INDEX &&
       (!complete || cached.next > PREFIX_SIZE)) return;
   evict();
-  const entry = cached = {...identity, bytes: index.bytes, next: index.next, owner, expires};
+  const entry = cached = {...identity, bytes: index.bytes, next: index.next, mediaData: index.mediaData, owner, expires};
   expiration = setTimeout(() => { if (cached === entry) evict(); }, Math.max(0, expires - Date.now()));
   expiration.unref();
+}
+
+// Where the media data box after an index lies: {start, end} of its content,
+// or null. bytes are what followed the index, which ends at from. These two
+// numbers are all that is kept, checked against the size of the file, so
+// neither the content of a box in between nor a view of bytes survives.
+function mediaPlace(bytes, from, total) {
+  const seen = Math.min(bytes.length, FOLLOWING);
+  for (let at = 0; at + 8 <= seen;) {
+    const type = bytes.toString('latin1', at + 4, at + 8), left = total - from - at;
+    let size = bytes.readUInt32BE(at), head = 8;
+    if (size === 1) {
+      head = 16;
+      if (at + head > seen) return null;
+      size = bytes.readUInt32BE(at + 8) * 4294967296 + bytes.readUInt32BE(at + 12);
+    } else if (size === 0 && type === 'mdat') size = left; // up to the end of the file
+    if (!Number.isSafeInteger(size) || size < leastSize(type, head) || size > left) return null;
+    if (type === 'mdat') return {start:from + at + head, end:from + at + size};
+    if (!FILLER.includes(type)) return null;
+    at += size;
+  }
+  return null;
 }
 
 function newIndex(end, identity, owner, retained) {
@@ -74,12 +102,16 @@ function newIndex(end, identity, owner, retained) {
     next: retained ? retained.next : 0,
     hit: complete,
     partialHit: !!retained && !complete,
+    // Known when the bytes that completed the index went on that far. Only
+    // speech-capture.js reads it.
+    mediaData: retained ? retained.mediaData : null,
     append(offset, chunk) {
       if (owner !== generation || !Number.isSafeInteger(offset) || offset < 0 || offset > index.next ||
           !Buffer.isBuffer(chunk) || offset + chunk.length <= index.next || index.next === end) return;
       const overlap = index.next - offset;
       if (overlap && !chunk.subarray(0, overlap).equals(index.bytes.subarray(offset, index.next))) return;
       index.next += chunk.copy(index.bytes, index.next, index.next - offset);
+      if (index.next === end && offset + chunk.length > end) index.mediaData = mediaPlace(chunk.subarray(end - offset), end, identity.total);
       remember(identity, index, owner, expires);
     }
   };
@@ -124,4 +156,4 @@ function startupIndex(originURL, media, prefix) {
   return index;
 }
 
-module.exports = {startupIndex};
+module.exports = {startupIndex, FILLER, leastSize};
