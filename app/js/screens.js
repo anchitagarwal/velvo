@@ -1475,7 +1475,7 @@
         function openVersions(card) {
           closeVersions(false);
           var group = card.versionGroup, key = card.getAttribute('data-key');
-          var options = A.discovery.versionOptions(group.copies, versionMark(group.copies, type));
+          var options = A.discovery.versionOptions(group.copies, versionMark(group.copies, type), type);
           var overlay = h('div', 'version-ov'), panel = h('div', 'version-menu'), list = h('div', 'version-list');
           panel.setAttribute('role', 'listbox');
           panel.setAttribute('aria-label', options.length + ' versions of ' + group.item.title);

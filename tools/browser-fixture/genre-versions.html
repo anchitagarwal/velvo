@@ -45,6 +45,20 @@
       container_extension: j === 1 ? 'mkv' : 'mp4'});
   });
 
+  // Science Fiction: an older film tagged by its category, and a newer one
+  // whose listing has no genre and which only its Details name.
+  add('Fixture Nebula (2021)', {stream_id: 951, rating: '7.1', category_id: '3'});
+  add('Fixture Orbit (2024)', {stream_id: 952, rating: '7.4', category_id: '2', genre: ''});
+
+  // Details report frame sizes that agree with each copy's tags. The
+  // untagged Lowland copy is measured 1920x800; other untagged copies
+  // report none.
+  function video(s) {
+    if (s.stream_id === 936) return {width: 1920, height: 800};
+    var name = s.name;
+    return /\b4K\b/.test(name) ? {width: 3840, height: 2160} : /1080p/.test(name) ? {width: 1920, height: 1080} :
+      /720p/.test(name) ? {width: 1280, height: 720} : /\|\s*SD\b/.test(name) ? {width: 720, height: 576} : [];
+  }
   function byId(id) { return streams.filter(function (s) { return String(s.stream_id) === String(id); })[0]; }
   window.FIXTURE = {
     seed: {
@@ -60,13 +74,15 @@
     },
     api: function (params) {
       switch (params.action) {
-        case 'get_vod_categories': return [{category_id: '1', category_name: 'Action Movies'}, {category_id: '2', category_name: 'Drama Movies'}];
+        case 'get_vod_categories': return [{category_id: '1', category_name: 'Action Movies'}, {category_id: '2', category_name: 'Drama Movies'},
+          {category_id: '3', category_name: 'Sci-Fi Movies'}];
         case 'get_vod_streams': return params.category_id ? streams.filter(function (s) { return s.category_id === params.category_id; }) : streams;
         case 'get_vod_info':
           var s = byId(params.vod_id);
-          return s ? {info: {name: s.name, plot: 'Synthetic plot for an offline fixture.', genre: 'Action', duration_secs: 5400,
-            cover_big: s.stream_icon, video: {width: 1920}}, movie_data: {stream_id: s.stream_id, name: s.name,
-            container_extension: s.container_extension, category_id: '1'}} : null;
+          return s ? {info: {name: s.name, plot: 'Synthetic plot for an offline fixture.',
+            genre: s.stream_id === 952 ? 'Drama, Science Fiction' : s.category_id === '3' ? 'Science Fiction' : 'Action', duration_secs: 5400,
+            cover_big: s.stream_icon, video: video(s)}, movie_data: {stream_id: s.stream_id, name: s.name,
+            container_extension: s.container_extension, category_id: s.category_id}} : null;
         default: return [];
       }
     }

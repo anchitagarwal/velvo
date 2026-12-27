@@ -73,7 +73,7 @@ class Node {
       for (let n = this.parentNode; n; n = n.parentNode) if (n.matches(parent)) return true;
       return false;
     }
-    if (selector.startsWith('.')) return this.classes.has(selector.slice(1));
+    if (selector.startsWith('.')) return selector.slice(1).split('.').every(name => this.classes.has(name));
     if (selector.startsWith('#')) return this.attrs.id === selector.slice(1);
     if (selector.startsWith('[')) return this.hasAttribute(selector.slice(1, -1));
     return this.tagName.toLowerCase() === selector;

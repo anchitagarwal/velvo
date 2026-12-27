@@ -594,6 +594,7 @@
 
   A.resumeAccountChanged = function (old, next) {
     if (sameResumeAccount(old, next)) return;
+    if (A.forgetGenreEvidence) A.forgetGenreEvidence();
     movieSources = {};
     workedCopies = {};
     workedSeries = {};
@@ -621,11 +622,19 @@
     return movieSources;
   }
 
-  function storedMovieSources(create) {
-    if (!A.store || !A.profileId || !A.creds || A.creds.type === 'm3u' ||
-        !sameResumeAccount(A.creds, A.store.get('iptv_creds', null))) return null;
+  // The token that ties data kept across launches to the saved Xtream
+  // account, or null for M3U lists, an unsaved account or unavailable
+  // storage. A new account gets a new token.
+  A.accountStoreScope = function (create) {
+    if (!A.store || !A.creds || A.creds.type === 'm3u' || !sameResumeAccount(A.creds, A.store.get('iptv_creds', null))) return null;
     var scope = scopeUnavailable ? null : A.store.get(RESUME_SCOPE, null);
     if (typeof scope !== 'string' || !/^[a-z0-9-]{10,80}$/.test(scope)) scope = create ? newResumeScope() : null;
+    return scope || null;
+  };
+
+  // Playback evidence is kept per profile within the account scope.
+  function storedMovieSources(create) {
+    var scope = A.profileId ? A.accountStoreScope(create) : null;
     if (!scope) return null;
     var record = A.store.get(RESUME_SOURCES + A.profileId, null);
     if (!record || record.scope !== scope || !record.entries || typeof record.entries !== 'object' || Array.isArray(record.entries)) {
@@ -679,35 +688,74 @@
     return found && found.matches && found.source && String(found.source.id) !== String(item.id) ? found.source.id : null;
   };
 
+  // The frame size the TV reports for the playing source, or null.
+  function decodedSize(v) {
+    var width = +(v && v.videoWidth) || 0, height = +(v && v.videoHeight) || 0;
+    return width >= 160 && height >= 90 && width <= 16384 && height <= 16384 ? {width:width, height:height} : null;
+  }
+
   // Session-only evidence: the order in which copies advanced at the
-  // requested position for this account and profile. Nothing is stored.
-  function noteMovieWorked(source) {
+  // requested position for this account and profile, and the frame size the
+  // TV decoded for that exact copy at that moment. Nothing is stored.
+  function noteMovieWorked(source, size) {
     if (!source || source.id == null) return;
     scopedMovieSources();
-    workedCopies['m' + source.id] = ++workedOrder;
+    var old = workedCopies['m' + source.id];
+    workedCopies['m' + source.id] = {order:++workedOrder, video:size || old && old.video || null};
   }
 
   A.movieWorkedOrder = function (item) {
     if (!item || item.id == null) return 0;
     scopedMovieSources();
-    return workedCopies['m' + item.id] || 0;
+    var entry = workedCopies['m' + item.id];
+    return entry ? entry.order : 0;
+  };
+
+  // The decoded frame size of a movie copy that advanced in this session,
+  // or null. Version labels read it on demand.
+  A.movieWorkedVideo = function (item) {
+    if (!item || item.id == null) return null;
+    scopedMovieSources();
+    var entry = workedCopies['m' + item.id];
+    return entry && entry.video ? {width:entry.video.width, height:entry.video.height} : null;
   };
 
   // The same session-only evidence for series listings, kept apart from
   // movies: an episode whose clock advanced marks the series listing it was
-  // played from. Nothing is inferred from clicks or other episodes.
-  function noteWorked(item, source) {
-    if (item.kind === 'movie') noteMovieWorked(source || item);
+  // played from, with that episode's decoded size. Nothing is inferred from
+  // clicks or other episodes.
+  function noteWorked(item, source, size) {
+    if (item.kind === 'movie') noteMovieWorked(source || item, size);
     else if (item.kind === 'series' && item.seriesId != null) {
       scopedMovieSources();
-      workedSeries['s' + item.seriesId] = ++workedOrder;
+      var old = workedSeries['s' + item.seriesId], episodes = old && old.episodes || {};
+      if (size && item.id != null) {
+        delete episodes[String(item.id)];
+        episodes[String(item.id)] = size;
+        var keys = Object.keys(episodes);
+        keys.slice(0, Math.max(0, keys.length - 60)).forEach(function (key) { delete episodes[key]; });
+      }
+      workedSeries['s' + item.seriesId] = {order:++workedOrder, episodes:episodes};
     }
   }
 
   A.seriesWorkedOrder = function (item) {
     if (!item || item.id == null) return 0;
     scopedMovieSources();
-    return workedSeries['s' + item.id] || 0;
+    var entry = workedSeries['s' + item.id];
+    return entry ? entry.order : 0;
+  };
+
+  // Decoded sizes of episodes of a series listing that advanced in this
+  // session, by episode ID, or null. They are samples of the listing.
+  A.seriesWorkedVideo = function (item) {
+    if (!item || item.id == null) return null;
+    scopedMovieSources();
+    var entry = workedSeries['s' + item.id], out = null;
+    if (entry) Object.keys(entry.episodes).forEach(function (id) {
+      (out || (out = {}))[id] = {width:entry.episodes[id].width, height:entry.episodes[id].height};
+    });
+    return out;
   };
 
   function rememberMovieSource(item, source) {
@@ -739,7 +787,9 @@
 
   function saveProgress(final) {
     var it = P.item, v = P.v;
-    if (!it || it.kind === 'live' || P.recovery || P.resumeAttempt || !v.duration || !isFinite(v.duration)) return;
+    // A pending resume or restart keeps the saved place until the clock
+    // shows playback where the viewer asked for it.
+    if (!it || it.kind === 'live' || P.recovery || P.resumeAttempt || P.restartAttempt || !v.duration || !isFinite(v.duration)) return;
     if (P.scrub && P.scrub.pending() && !final) return;
     var t = P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime, dur = v.duration, finished = t / dur > 0.95;
     if (it.kind === 'movie') {
@@ -762,7 +812,8 @@
     fwd: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 11-8-8h3"/><path d="M13 1l3 3-3 3"/><text x="12" y="15.5" font-size="7" text-anchor="middle" fill="currentColor" stroke="none" font-weight="700">10</text></svg>',
     lang: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5h9M8.5 3v2M6 5c.5 3 3 6 6 7M11 5c-.5 3-3 6-6.5 7"/><path d="M13 21l4-9 4 9M14.5 18h5"/></svg>',
     cc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10.5 10.5a2 2 0 100 3M17 10.5a2 2 0 100 3" stroke-linecap="round"/></svg>',
-    next: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 5v14l10-7z"/><rect x="16" y="5" width="3" height="14" rx="1"/></svg>'
+    next: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 5v14l10-7z"/><rect x="16" y="5" width="3" height="14" rx="1"/></svg>',
+    restart: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="3" height="14" rx="1"/><path d="M19 5v14L9 12z"/></svg>'
   };
 
   function osdVisible() { return !P.bottom.classList.contains('off'); }
@@ -825,6 +876,18 @@
       attempt.observed = null;
       attempt.startedAt = Date.now();
     }
+    var restart = P.restartAttempt;
+    if (restart) {
+      // A destination confirmed during a restart or a hold becomes the place
+      // to verify, from the position this seek leaves.
+      if (!cancel && (restart.target == null || Math.abs(P.scrub.destination() - restart.target) > 0.1)) {
+        restart.target = P.scrub.destination();
+        restart.from = isFinite(P.v.currentTime) ? P.v.currentTime : null;
+        restart.reset = restart.from === restart.target;
+        restartRetime(restart, P.v);
+      }
+      restart.observed = null;
+    }
     if (P.advanceCheck) P.advanceCheck.observed = null;
     if (attempt && attempt.invalid) {
       P.scrub.reset();
@@ -871,6 +934,185 @@
     if (P.v.paused || P.v.error) requestPlay(); else requestPause();
     labels();
     armHide();
+  }
+
+  function clearNextEpisode() {
+    clearTimeout(P.nextTimer);
+    P.nextTimer = null;
+  }
+
+  // True once two samples show the clock moving forward near attempt.target
+  // within the time since attempt.startedAt. A seek, a pause, a reconnect,
+  // a pending preview or a stale position resets the first sample.
+  function clockAdvanced(attempt, v) {
+    var time = v.currentTime, elapsed = (Date.now() - attempt.startedAt) / 1000;
+    if (!isFinite(time) || v.paused || v.seeking || v.error || v.readyState < 3 || P.recovery || (P.scrub && P.scrub.pending()) ||
+        time < attempt.target - 2 || time > attempt.target + Math.max(10, elapsed + 3)) {
+      attempt.observed = null;
+      return false;
+    }
+    if (attempt.observed == null || time < attempt.observed) { attempt.observed = time; return false; }
+    return time - attempt.observed >= 0.25;
+  }
+
+  // A restart is verified by evidence. First the position must be seen to
+  // leave the place the seek started from for the target: a plausible
+  // reading (below) at most half as far from the target as from, the
+  // position before the seek. For a restart to zero that means the clock
+  // went well back. It may be read right after the seek, after seeked, from
+  // a timeupdate, or from freshly loaded media, which starts anew. A
+  // restart from exactly the target needs no such evidence. Then two usable
+  // timeupdates must show the clock moving forward.
+  // Every reading must be plausible: no earlier than two seconds before the
+  // target and no later than the target plus the active time since the
+  // seek, plus a tolerance. Active time counts only while playback can
+  // advance (restartPlayable): it stops at pause, waiting, seeking, a
+  // refused or rejected play and any unusable reading, and starts again at
+  // playing, seeked or the next usable reading when playback can advance.
+  // A restart, a reload or a confirmed scrub starts it from zero, running
+  // only if playback can advance at that moment. The tolerance is a quarter second, but at most half
+  // the distance the seek started from, so an old clock still running from
+  // a position just past the target never fits. A later reading that does
+  // not fit is the old clock or a jump, whatever readback or seeked said,
+  // and clears the forward evidence. Time alone never verifies. A hold
+  // (target null), left when the seek is refused, needs only the forward
+  // movement of playback where it is.
+  function restartActive(attempt) {
+    return attempt.active + (attempt.runFrom != null ? (Date.now() - attempt.runFrom) / 1000 : 0);
+  }
+
+  function restartSuspend(attempt) {
+    if (attempt.runFrom == null) return;
+    attempt.active += (Date.now() - attempt.runFrom) / 1000;
+    attempt.runFrom = null;
+  }
+
+  function restartRun(attempt) {
+    if (attempt.runFrom == null) attempt.runFrom = Date.now();
+  }
+
+  // Whether the element can advance: playing, not seeking, ready, no error,
+  // reconnect or scrub preview.
+  function restartPlayable(v) {
+    return !v.paused && !v.seeking && !v.error && v.readyState >= 3 && !P.recovery && !(P.scrub && P.scrub.pending());
+  }
+
+  // Active time from zero, running only if playback can advance now.
+  function restartRetime(attempt, v) {
+    attempt.active = 0;
+    attempt.runFrom = restartPlayable(v) ? Date.now() : null;
+  }
+
+  function restartPlausible(attempt, time) {
+    if (attempt.target == null) return true;
+    var distance = attempt.from == null ? Infinity : Math.abs(attempt.from - attempt.target);
+    var tolerance = distance > 0 ? Math.min(0.25, distance / 2) : 0.25;
+    return isFinite(time) && time >= attempt.target - 2 && time <= attempt.target + restartActive(attempt) + tolerance;
+  }
+
+  function restartReset(attempt, time) {
+    if (attempt.reset || attempt.target == null || attempt.from == null || !isFinite(time)) return attempt.reset;
+    attempt.reset = restartPlausible(attempt, time) && Math.abs(time - attempt.target) < Math.abs(attempt.from - attempt.target) / 2;
+    return attempt.reset;
+  }
+
+  function restartVerified(attempt, v) {
+    var time = v.currentTime;
+    if (!isFinite(time) || !restartPlayable(v)) {
+      attempt.observed = null;
+      restartSuspend(attempt);
+      return false;
+    }
+    restartRun(attempt);
+    if (!restartPlausible(attempt, time)) {
+      attempt.observed = null;
+      return false;
+    }
+    if (!restartReset(attempt, time)) return false;
+    if (attempt.observed == null || time < attempt.observed) { attempt.observed = time; return false; }
+    return time - attempt.observed >= 0.25;
+  }
+
+  // Play from beginning: the current movie or episode restarts in place on
+  // the same native source, keeping the queue and the chosen tracks.
+  // Nothing is saved for it: from the moment it is pressed the stored
+  // movie, episode and series progress stays exactly as it was, through
+  // periodic saves, exit, ended, failed seeks or plays and reconnects,
+  // until the restart is verified. A seek the element refuses keeps any
+  // pending resume or earlier restart as it was; otherwise it leaves a
+  // hold, so playback that goes on where it was saves again only once it
+  // is seen to move. A pending resume is abandoned without saving, and a
+  // remembered alternate is neither verified nor forgotten. A copy that
+  // had not yet shown forward playback is credited only by verified
+  // playback. Returns false when nothing was restarted.
+  function restartFromBeginning() {
+    var it = P.item, v = P.v;
+    if (!it || it.kind === 'live' || P.suspended || P.leaving) return false;
+    var reloading = P.startingMedia || !!v.error || !!P.retryTimer || !!(P.recovery && !P.recovery.metadata) ||
+      !isFinite(v.duration) || !(v.duration > 0);
+    var prior = P.restartAttempt, from = isFinite(v.currentTime) ? v.currentTime : null;
+    var award = !!P.advanceCheck || !!(prior && prior.award);
+    // Pressed during the next-episode countdown: stay on this episode even
+    // if the seek fails.
+    clearNextEpisode();
+    // The guard is in place before the seek is tried.
+    if (!prior && !P.resumeAttempt) {
+      P.restartAttempt = {target:null, from:null, reset:true, observed:null, award:award};
+      P.advanceCheck = null;
+    }
+    if (!reloading) {
+      try { v.currentTime = 0; } catch (e) {
+        A.toast('Could not play from the beginning. Your place is saved.');
+        return false;
+      }
+    }
+    if (P.scrub) P.scrub.reset();
+    // Pressed again before an earlier restart was verified: the stricter of
+    // the two starting positions is the origin. Of two positive ones the one
+    // nearer zero, so the tolerance never widens and a reading left at the
+    // smaller one never counts as going back; a zero start never erases a
+    // positive one, either way round.
+    if (prior && prior.target === 0 && prior.from != null) {
+      from = from == null ? prior.from : from > 0 && prior.from > 0 ? Math.min(from, prior.from) : Math.max(from, prior.from);
+    }
+    // Media that is reloading starts anew; its first position decides.
+    var attempt = P.restartAttempt = {target:0, from:reloading ? null : from, reset:!reloading && from === 0, observed:null,
+      active:0, runFrom:null, award:award};
+    if (!reloading) restartReset(attempt, v.currentTime);
+    // The relay only reports a broken saved position while a resume is
+    // pending, so clearing it also ignores that report. Startup timing then
+    // measures the beginning instead of the abandoned target.
+    if (P.resumeAttempt && P.stopStats && P.stopStats.setResumeTarget) P.stopStats.setResumeTarget(0);
+    P.resumeAttempt = null;
+    P.resumeDone = true;
+    P.advanceCheck = null;
+    P.retryHealthySince = null;
+    if (P.recovery) P.recovery.position = 0;
+    closePop(true);
+    P.pauseIcon.classList.add('hidden');
+    if (v.error) requestPlay();
+    else if (!reloading) {
+      // A refused or rejected play stops active time even without a pause
+      // event.
+      var playFailed = false, failed = function () {
+        playFailed = true;
+        if (P.restartAttempt === attempt) {
+          attempt.observed = null;
+          restartSuspend(attempt);
+        }
+        if (P.restartAttempt !== attempt || P.v !== v || !v.paused || v.error || P.leaving) return;
+        P.pauseIcon.classList.remove('hidden');
+        showControls('p-restart');
+        labels();
+      };
+      var result = null;
+      try { result = v.play(); } catch (e) { failed(); }
+      if (result && result.catch) result.catch(failed);
+      if (!playFailed) restartRetime(attempt, v);
+    }
+    labels();
+    armHide();
+    return true;
   }
 
   // Düğme yazıları: seçili ses ve altyazı, oynat/duraklat ikonu
@@ -1192,7 +1434,8 @@
     if (!P.recovery) {
       saveProgress(false);
       P.recovery = {
-        position: P.resumeAttempt ? P.resumeAttempt.target : P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime || 0,
+        position: P.resumeAttempt ? P.resumeAttempt.target : P.restartAttempt && P.restartAttempt.target != null ? P.restartAttempt.target :
+          P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime || 0,
         audio: activeAudio(),
         subtitle: P.subSel,
         restoreTracks: P.applied
@@ -1287,6 +1530,8 @@
     P.leaving = false;
     P.startingMedia = true;
     P.resumeDone = false;
+    P.restartAttempt = null;
+    clearNextEpisode();
     var saved = item.kind !== 'live' && item.resume && A.progress && A.progress.get((item.kind === 'movie' ? 'm' : 'e') + item.id);
     var resumeAt = saved && isFinite(saved.t) && isFinite(saved.dur) && saved.t > 30 && saved.t < saved.dur * 0.95 ? Number(saved.t) : 0;
     P.resumeAttempt = resumeAt ? { target: resumeAt, original: resumeAt, savedDuration: Number(saved.dur) } : null;
@@ -1425,6 +1670,15 @@
         P.resumeAttempt.observed = null;
         P.resumeAttempt.startedAt = Date.now();
       }
+      // Freshly loaded media has no old clock; its first position counts
+      // as arrival when it is near the target.
+      if (P.restartAttempt) {
+        var restart = P.restartAttempt;
+        restart.observed = null;
+        restart.active = 0;
+        restart.runFrom = null;
+        if (restart.target != null && isFinite(v.currentTime) && Math.abs(v.currentTime - restart.target) <= 2) restart.reset = true;
+      }
       updateBar();
       if (!recovery) applyPrefs();
       labels();
@@ -1437,20 +1691,33 @@
         applyPrefs(); labels(); armHide();
       }
     }
-    v.addEventListener('playing', playbackReady, false);
+    v.addEventListener('playing', function () {
+      playbackReady();
+      // A pending restart's active time runs again once playback does.
+      if (active() && P.restartAttempt && restartPlayable(v)) restartRun(P.restartAttempt);
+    }, false);
     v.addEventListener('seeked', function () {
       if (!active()) return;
       if (P.scrub) P.scrub.ready();
+      if (P.restartAttempt && !P.recovery) {
+        if (restartPlayable(v)) restartRun(P.restartAttempt);
+        restartReset(P.restartAttempt, v.currentTime);
+      }
       if (v.paused && !P.recovery) P.spin.classList.add('hidden');
       if (P.recovery) playbackReady();
     }, false);
     v.addEventListener('waiting', function () {
       if (!active()) return;
+      if (P.restartAttempt) restartSuspend(P.restartAttempt);
       if (!P.recovery || !P.recovery.active) P.spin.classList.remove('hidden');
     }, false);
     v.addEventListener('pause', function () {
       if (!active()) return;
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
+      if (P.restartAttempt) {
+        P.restartAttempt.observed = null;
+        restartSuspend(P.restartAttempt);
+      }
       if (P.recovery && P.recovery.active) return;
       if (!v.ended) P.pauseIcon.classList.remove('hidden');
       labels();
@@ -1464,6 +1731,10 @@
       if (!active()) return;
       // A seek is not playback. Advancement needs two samples after it.
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
+      if (P.restartAttempt) {
+        P.restartAttempt.observed = null;
+        restartSuspend(P.restartAttempt);
+      }
       if (P.advanceCheck) P.advanceCheck.observed = null;
       P.retryHealthySince = null;
     }, false);
@@ -1474,20 +1745,20 @@
       var attempt = P.resumeAttempt;
       // A seek to the saved time can emit playing and seeked before the
       // decoder has a usable frame. Confirm forward clock movement instead.
-      if (attempt && attempt.startedAt != null) {
-        var time = v.currentTime;
-        var elapsed = (Date.now() - attempt.startedAt) / 1000;
-        if (!isFinite(time) || v.paused || v.seeking || v.error || v.readyState < 3 || P.recovery || (P.scrub && P.scrub.pending()) ||
-            time < attempt.target - 2 || time > attempt.target + Math.max(10, elapsed + 3)) {
-          attempt.observed = null;
-        } else if (attempt.observed == null || time < attempt.observed) attempt.observed = time;
-        else if (time - attempt.observed >= 0.25) {
-          P.resumeAttempt = null;
-          noteWorked(P.item, P.sourceItem);
-          if (P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item) {
-            rememberMovieSource(P.item, P.sourceItem);
-          }
+      if (attempt && attempt.startedAt != null && clockAdvanced(attempt, v)) {
+        P.resumeAttempt = null;
+        noteWorked(P.item, P.sourceItem, decodedSize(v));
+        if (P.item.kind === 'movie' && P.sourceItem && P.sourceItem !== P.item) {
+          rememberMovieSource(P.item, P.sourceItem);
         }
+      }
+      // A restart or hold lets saving resume only once verified (see
+      // restartVerified). It remembers no alternate, and credits the copy
+      // only when it took over a pending first-playback check.
+      var restart = P.restartAttempt;
+      if (restart && restartVerified(restart, v)) {
+        P.restartAttempt = null;
+        if (restart.award) noteWorked(P.item, P.sourceItem, decodedSize(v));
       }
       // A movie or episode started from the beginning counts as working once
       // its clock moves forward, not on play or playing alone.
@@ -1499,7 +1770,7 @@
         } else if (check.observed == null || now < check.observed) check.observed = now;
         else if (now - check.observed >= 0.25) {
           P.advanceCheck = null;
-          noteWorked(P.item, P.sourceItem);
+          noteWorked(P.item, P.sourceItem, decodedSize(v));
         }
       }
       if (v.paused || v.seeking || v.error || P.recovery || !P.retryCount) return;
@@ -1526,13 +1797,19 @@
       A.toast('Video açılamadı (hata ' + code + ')');
     }, false);
     v.addEventListener('ended', function () {
-      if (!active() || P.resumeAttempt) return;
+      if (!active() || P.resumeAttempt || P.restartAttempt) return;
       saveProgress(true);
       var next = P.queue && P.queue[P.qi + 1];
       if (next) {
         A.toast('Sıradaki bölüm başlıyor: ' + next.season + '. Sezon ' + next.num + '. Bölüm');
-        var request = P.loadRequest;
-        setTimeout(function () { if (active() && P.loadRequest === request && A.router.top() && A.router.top().name === 'player') playQueue(P.qi + 1); }, 2500);
+        // Play from beginning or leaving cancels this, even when the same
+        // stream is still loaded when it fires.
+        clearNextEpisode();
+        var request = P.loadRequest, timer = P.nextTimer = setTimeout(function () {
+          if (P.nextTimer !== timer) return;
+          P.nextTimer = null;
+          if (active() && P.loadRequest === request && A.router.top() && A.router.top().name === 'player') playQueue(P.qi + 1);
+        }, 2500);
       } else {
         A.router.back();
       }
@@ -1595,7 +1872,14 @@
       }
 
       var lft = A.$('.pctl .lft', el), rgt = A.$('.pctl .rgt', el);
-      if (!live) lft.appendChild(pbtn('p-rew', 'ic', IC.rew, function () { seekBy(-10); }));
+      P.bRestart = null;
+      if (!live) {
+        // Remote OK and pointer clicks both reach onok.
+        P.bRestart = pbtn('p-restart', 'ic restart', IC.restart, restartFromBeginning);
+        P.bRestart.setAttribute('aria-label', 'Play from beginning');
+        lft.appendChild(P.bRestart);
+        lft.appendChild(pbtn('p-rew', 'ic', IC.rew, function () { seekBy(-10); }));
+      }
       P.bPlay = pbtn('p-play', 'ic big', A.icon.pause, togglePlay);
       lft.appendChild(P.bPlay);
       if (!live) lft.appendChild(pbtn('p-fwd', 'ic', IC.fwd, function () { seekBy(10); }));
@@ -1686,6 +1970,7 @@
 
     leave: function () {
       P.leaving = true;
+      clearNextEpisode();
       document.removeEventListener('keyup', releaseSeek, false);
       saveProgress(true);
       clearInterval(P.saveTimer);
