@@ -845,6 +845,43 @@
     return results;
   }
 
+  // Search hits as whole films or shows, grouped before the limit with the
+  // same cached index as genre results. rank(item) gives a listing's match
+  // tier: 0 best, then 1 and 2, or -1 for no match. Like ungrouped search,
+  // tiers come in order and each keeps catalog order. A film sits in the best
+  // tier any copy reached, at its first copy there, which is also its card;
+  // every eligible copy joins, matched or not. As before grouping, the scan
+  // stops once limit films hold the first tier, and a later tier takes no
+  // film after limit have entered it. That loses nothing: a film leaves a
+  // tier only for a better one, which is shown ahead of it and so leaves
+  // one fewer place for that tier. timing as for genreVersions.
+  function searchVersions(catalog, type, rank, limit, timing) {
+    var started = now(), name = type === 'series' ? 'series' : 'movie', built = versionCache[name];
+    var byId = versionIndex(catalog, type), items = catalog && catalog.items || [];
+    if (timing) timing.indexMs = built === versionCache[name] ? null : now() - started;
+    var tiers = [[], [], []], found = Object.create(null);
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i], tier = rank(item);
+      if (tier !== 0 && tier !== 1 && tier !== 2) continue;
+      var group = item && item.id != null ? byId[String(item.id)] : null, hit = group ? found[group.key] : null;
+      if (hit && hit.tier <= tier) continue;
+      if (tier > 0 && tiers[tier].length >= limit) continue;
+      if (hit) hit.moved = true;
+      var entry = {item:item, group:group, tier:tier};
+      tiers[tier].push(entry);
+      if (group) found[group.key] = entry;
+      if (tiers[0].length >= limit) break;
+    }
+    var results = [];
+    tiers.forEach(function (list) {
+      list.forEach(function (entry) {
+        if (!entry.moved && results.length < limit) results.push({item:entry.item, copies:entry.group ? entry.group.copies.slice() : [entry.item]});
+      });
+    });
+    if (timing) timing.groupMs = now() - started;
+    return results;
+  }
+
   var qualities = [
     ['4K', 5, ['4k', 'uhd', '2160p']], ['1080p', 4, ['1080p', 'fhd', 'full hd']], ['1080i', 4, ['1080i']],
     ['720p', 3, ['720p']], ['HD', 2, ['hd']], ['SD', 1, ['sd', '576p', '480p', '360p']]
@@ -1299,6 +1336,7 @@
     trace:trace,
     groupVersions:groupVersions,
     genreVersions:genreVersions,
+    searchVersions:searchVersions,
     versionOptions:versionOptions,
     // The third callback argument, timing, describes how this catalog was
     // obtained, for diagnostics only: a cold load, joining a load already in
