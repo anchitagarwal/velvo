@@ -7,13 +7,14 @@
   A.createScrubber = function (v, panel, update) {
     var target = null, key, start, last, advanced, previewAt, resume;
     var timer, origin, left;
+    var asked, retried; // the last preview request of this hold
     var frame = panel.querySelector('.frame-time');
     var label = panel.querySelector('.destination');
 
     function reset() {
       clearTimeout(timer);
       key = target = null;
-      origin = null;
+      origin = asked = null;
       v.classList.remove('scrubbing');
       v.style.left = '';
       panel.classList.add('hidden');
@@ -32,9 +33,13 @@
     }
 
     function sample(now, force) {
-      // Never stack preview requests or issue one per key repeat.
-      if (!v.seeking && (force || now - previewAt >= 1500) && Math.abs(v.currentTime - target) > 0.1) {
+      // Never stack preview requests or issue one per key repeat. A target the
+      // decoder missed or ignored gets one more request per hold.
+      var again = target === asked;
+      if (!v.seeking && (force || now - previewAt >= 1500) && Math.abs(v.currentTime - target) > 0.1 && !(again && retried)) {
         previewAt = now;
+        asked = target;
+        retried = again;
         v.currentTime = target;
       }
       frame.textContent = v.seeking ? '…' : A.fmtTime(v.currentTime);
@@ -46,9 +51,9 @@
       var held = code && code === key && now - last < 750;
       key = code;
       last = now;
-      if (!held) start = now;
+      if (!held) { start = now; asked = null; }
       var elapsed = now - start;
-      var size = elapsed >= 5000 ? 120 : elapsed >= 2500 ? 60 : elapsed >= 1000 ? 30 : 10;
+      var size = elapsed >= 8000 ? 300 : elapsed >= 5000 ? 120 : elapsed >= 2500 ? 60 : elapsed >= 1000 ? 30 : 10;
       if (held && (elapsed < 400 || now - advanced < 260)) return;
       clearTimeout(timer);
       advanced = now;
