@@ -119,3 +119,27 @@ test('a provider 509 backs off across reconnect without abandoning the overlay',
   o.requests[1].reply(40, 'sub');
   assert.equal(o.layer.textContent, 'sub');
 });
+
+test('a preview only repaints loaded text; setting the offset moves the reads', () => {
+  const o = start(), missing = [];
+  o.stop.preview(8.5, value => missing.push(value));
+  assert.equal(o.layer.textContent, '');
+  assert.equal(missing.at(-1), true, 'the cue at 10.5 s is outside the reads for 2 s');
+  o.advance(60000); o.tick();
+  assert.deepEqual(o.requests.map(r => r.range), ['bytes=40-44'], 'reads stay at the set offset');
+  o.requests[0].reply(40, 'one');
+  assert.equal(o.layer.textContent, '', 'a reply paints the preview');
+  o.stop.preview(0.5, value => missing.push(value));
+  assert.equal(o.layer.textContent, 'one'); assert.equal(missing.at(-1), false);
+  o.stop.preview(8.5, value => missing.push(value));
+  o.stop.setOffset(0);
+  assert.equal(o.layer.textContent, 'one');
+  o.advance(60000); o.tick();
+  assert.equal(o.requests.length, 1);
+  o.stop.preview(8.5); o.stop.setOffset(8.5); o.tick();
+  assert.equal(o.requests[1].range, 'bytes=80-84', 'also when the preview already showed it');
+  o.requests[1].reply(80, 'two');
+  assert.equal(o.layer.textContent, 'two');
+  o.stop(); o.stop.preview(0); o.stop.setOffset(0);
+  assert.equal(o.layer.textContent, '');
+});

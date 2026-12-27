@@ -377,15 +377,81 @@
   function stopSubOverlay() {
     cancelSubtitleIndex();
     if (!P.stopOverlay) return;
+    // A timing preview belongs to the captions on screen.
+    if (P.timing) closePop();
     P.stopOverlay();
     P.stopOverlay = null;
+  }
+
+  // ---- subtitle timing
+  // P.subOffset is the offset kept for the selected track of this source, in
+  // tenths of a second (see subtitle-timing.js). It lives in memory only:
+  // a restart in place and a reconnect of the same track keep it. Another
+  // track or download, Off and every load start at zero.
+  function offsetFor(track) {
+    if (P.offsetTrack !== track) {
+      P.offsetTrack = track;
+      P.subOffset = 0;
+    }
+    return P.subOffset / 10;
+  }
+
+  // Only captions Velvo draws can move: 'ready', else why not.
+  function timingState() {
+    if (P.subSel === -1) return 'off';
+    if (P.stopOverlay && P.stopOverlay.setOffset) return 'ready';
+    return P.recovery ? 'reconnecting' : 'native';
+  }
+
+  function openTiming() {
+    if (P.suspended || P.timing || timingState() !== 'ready') return;
+    var overlay = P.stopOverlay;
+    function live() { return owned() && P.stopOverlay === overlay; }
+    closePop(true);
+    P.popOpen = 'timing';
+    P.popAnchor = P.bSub;
+    clearTimeout(P.osdTimer);
+    // Hides the other controls and lifts the captions above the panel.
+    P.el.classList.add('timing');
+    P.okUsed = true;
+    P.timing = A.subtitleTiming.open(P.el, P.subOffset, {
+      // Text not read yet waits for Keep: only a kept offset moves the reads.
+      preview: function (tenths) {
+        if (live()) overlay.preview(tenths / 10, function (missing) { if (P.timing) P.timing.missing(missing); });
+      },
+      keep: function (tenths) {
+        if (live()) {
+          P.subOffset = tenths;
+          A.toast(A.t('Altyazı zamanlaması') + ': ' + A.subtitleTiming.describe(tenths));
+        }
+        closePop();
+      },
+      cancel: function () {
+        closePop();
+        openPop('sub');
+        A.focus.set(A.focus.byKey('sub-timing'));
+      }
+    });
+  }
+
+  // Ends the panel. Captions and reads go on at the kept offset. Whatever
+  // was not kept is dropped.
+  function endTiming() {
+    var timing = P.timing;
+    if (!timing) return;
+    P.timing = null;
+    timing.close();
+    P.el.classList.remove('timing');
+    if (P.stopOverlay && P.stopOverlay.setOffset) P.stopOverlay.setOffset(P.subOffset / 10);
   }
 
   var EXTERNAL_SUBTITLE = -2;
 
   function useSavedSubtitle(saved, cb, cues) {
+    // Choosing the file already on screen again keeps its timing.
+    if (!cues && P.subSel === EXTERNAL_SUBTITLE && P.externalText === saved.text) cues = P.externalCues;
     selectSub(EXTERNAL_SUBTITLE, function (err) {
-      if (!err) P.externalLanguage = saved.language;
+      if (!err) { P.externalLanguage = saved.language; P.externalText = saved.text; }
       cb(err);
     }, false, cues || A.parseSubtitleFile(saved.text));
   }
@@ -399,6 +465,7 @@
       if (!canSelect()) return;
       if (err) { if (!quiet) A.toast('Altyazı seçilemedi'); if (cb) cb(err); return; }
       P.subSel = idx;
+      offsetFor(idx === EXTERNAL_SUBTITLE ? P.externalCues : idx);
       applySubStyle();
       if (cb) cb(null);
     }
@@ -415,8 +482,9 @@
         }
         if (err) { done(err); return; }
         stopSubOverlay();
+        if (P.externalCues !== cues) P.externalText = null;
         P.externalCues = cues;
-        P.stopOverlay = A.externalSubtitleOverlay(v, P.overlay, cues);
+        P.stopOverlay = A.externalSubtitleOverlay(v, P.overlay, cues, offsetFor(cues));
         done(null);
       });
       return;
@@ -453,7 +521,7 @@
             if (error) P.subSel = -1;
             labels();
           }, true);
-        }, decode, readState);
+        }, decode, readState, offsetFor(idx));
         done(null);
       });
       return;
@@ -481,7 +549,6 @@
     for (var j = 0; j < list.length; j++) if (list[j][0] === v) i = j;
     return list[Math.max(0, Math.min(list.length - 1, i + d))][0];
   }
-  function fmtSync(ms) { ms = ms || 0; return (ms > 0 ? '+' : ms < 0 ? '−' : '') + (Math.abs(ms) / 1000).toFixed(1).replace('.', ',') + ' sn'; }
 
   function applySubStyle() {
     var id = P.v.mediaId, pr = A.prefs, m = 'luna://com.webos.media/';
@@ -1015,8 +1082,9 @@
     P.tDur.textContent = dur ? '-' + A.fmtTime(dur - t) : '';
   }
 
-  function releaseSeek(e) {
+  function releaseKey(e) {
     if (P.scrub) P.scrub.release(e.keyCode);
+    if (P.timing) P.timing.release();
   }
 
   function abandonInvalidResume() {
@@ -1379,6 +1447,7 @@
           state.job = null;
           if (!selectionError) {
             P.externalLanguage = row.language;
+            P.externalText = text;
             provider.saveAutomatic(source, row, text);
             labels();
           }
@@ -1422,6 +1491,7 @@
           if (!current()) return;
           if (selectError) { showResults(P.onlineResults.rows); return; }
           P.externalLanguage = row.language;
+          P.externalText = text;
           var saved = provider.save(item, row, text);
           closePop(); labels();
           A.toast(saved ? 'Altyazı indirildi ve kaydedildi' : 'Altyazı açıldı, ancak kaydedilemedi');
@@ -1476,6 +1546,7 @@
       finishScrub(true);
       if (P.leaving || P.suspended) return;
     }
+    if (P.popOpen === 'online') A.closeKeyboard(); // its key field goes away
     var p = P.pop, anchor = kind === 'audio' ? P.bAudio : P.bSub;
     // içerik uzunsa pencere içinde kaydırılır (odak motoru .vs içini kaydırır)
     p.innerHTML = '<div class="vs pv" data-toppad="20"><div class="vtrack"></div></div>';
@@ -1541,6 +1612,7 @@
           A.prefs.subPos = stepIn(A.SUB_POS, A.prefs.subPos, d); A.savePrefs(); applySubStyle();
         }, 'pp');
       }
+      if (P.item.kind !== 'live' && A.subtitleTiming) timingRow(box);
     }
     p.classList.remove('hidden');
     A.$('.pv', p).style.height = Math.min(box.offsetHeight, 800) + 'px';
@@ -1552,6 +1624,23 @@
     A.focus.modal = p;
     clearTimeout(P.osdTimer);
     A.focus.set(A.$('.opt.on', p) || A.$('.fc', p));
+  }
+
+  // Subtitles → Subtitle timing, with the reason when it cannot be used.
+  function timingRow(box) {
+    var state = timingState(), ready = state === 'ready';
+    var reason = {off: 'Önce bir altyazı seç.', native: 'Bu altyazıyı TV çiziyor; Velvo zamanlamasını değiştiremez.',
+      reconnecting: 'Bağlantı yenilenince ayarlanabilir.'}[state];
+    var row = opt(box, false, 'Altyazı zamanlaması', ready ? A.subtitleTiming.describe(P.subOffset) : 'Kullanılamıyor', function () {
+      if (timingState() === 'ready') { openTiming(); return; }
+      // Drawn again in case the reason has changed since.
+      if (timingState() !== state) { openPop('sub'); A.focus.set(A.focus.byKey('sub-timing')); return; }
+      A.toast(A.t(reason));
+      if (state === 'off') A.focus.set(A.focus.byKey('ps0') || A.focus.byKey('sub-saved') || A.focus.byKey('sub-online'));
+    }, 'sub-timing', ready);
+    if (ready) return;
+    row.classList.add('unavailable');
+    row.appendChild(A.h('div', 'opt-note', A.esc(A.t(reason))));
   }
 
   // ◀ ▶ ile değer değiştiren satır (listede kalır, kapanmaz)
@@ -1571,12 +1660,29 @@
 
   function closePop(silent) {
     if (!P.popOpen) return;
+    endTiming();
+    if (P.popOpen === 'online') A.closeKeyboard();
     cancelOnlineSubtitle();
     P.pop.classList.add('hidden');
     P.popOpen = null;
     A.focus.modal = null;
     if (!silent && P.popAnchor && osdVisible()) A.focus.set(P.popAnchor);
     armHide();
+  }
+
+  // Dismisses only the open list. A result of the online search goes back
+  // to the subtitle list first.
+  function closeList() {
+    if (P.popOpen === 'online') { cancelOnlineSubtitle(); openPop('sub'); }
+    else closePop();
+  }
+
+  // A press that reaches the video itself. While a layer is open it never
+  // plays or pauses: it closes a list and leaves the timing panel alone.
+  function videoClick() {
+    if (P.timing) return;
+    if (P.popOpen) { closeList(); return; }
+    togglePlay();
   }
 
   // ---- oynatma
@@ -1779,6 +1885,7 @@
     if (P.cancelProbe) P.cancelProbe();
     P.externalCues = null;
     P.externalLanguage = null;
+    P.externalText = null;
     P.onlineResults = null;
     clearPlaybackRetry();
     stopSubOverlay();
@@ -1788,7 +1895,8 @@
     P.probe = null;
     P.subSel = -1;
     P.subRequest = (P.subRequest || 0) + 1;
-    P.subSync = 0;
+    P.offsetTrack = null;
+    P.subOffset = 0;
     P.leaving = false;
     P.startingMedia = true;
     P.resumeDone = false;
@@ -2168,7 +2276,7 @@
       P.scrub = null;
       if (seek) {
         P.scrub = A.createScrubber(P.v, A.$('.scrub-panel', el), updateBar);
-        document.addEventListener('keyup', releaseSeek, false);
+        document.addEventListener('keyup', releaseKey, false);
         P.fill = A.$('.pbar i', el);
         P.knob = A.$('.pbar b', el);
         P.tCur = A.$('.ptimes .c', el);
@@ -2208,7 +2316,7 @@
         rgt.appendChild(P.bNext);
       }
 
-      P.v.addEventListener('click', togglePlay, false); // Magic Remote imleciyle tıklama
+      P.v.addEventListener('click', videoClick, false); // Magic Remote imleciyle tıklama
       bindVideo(P.v);
       clearInterval(P.saveTimer);
       P.saveTimer = setInterval(function () { saveProgress(false); }, 10000);
@@ -2216,15 +2324,61 @@
       load(params.item, params.activation);
     },
 
+    // Every press of Back dismisses one layer: text entry, the timing panel,
+    // a list, then the controls. Only a new press with none open leaves.
+    backOnce: true,
+
+    // Keys that count while the TV keyboard is open: all in the timing panel,
+    // Back in the online search and STOP anywhere.
+    keysWithKeyboard: function (k) {
+      return !!P.timing || k === A.KEY.STOP || P.popOpen === 'online' && (k === A.KEY.BACK || k === A.KEY.ESC);
+    },
+
+    // The TV keyboard closed on a Back it kept to itself. That press ends the
+    // text entry and nothing else.
+    onKeyboardBack: function () {
+      if (P.timing) P.timing.dismissText();
+      else if (P.popOpen === 'online') A.closeKeyboard();
+    },
+
+    // Hidden controls are only transparent, and an open layer covers the
+    // rest. The pointer reaches neither.
+    onPointer: function (el, type) {
+      if (P.suspended) return !P.resumeSheet || P.resumeSheet.contains(el);
+      if (P.timing) return P.timing.allows(el, type);
+      if (!P.top.contains(el) && !P.bottom.contains(el)) return true;
+      if (!osdVisible()) return false;
+      if (!P.popOpen) return true;
+      if (type === 'click') closeList();
+      return false;
+    },
+
     onKey: function (k, e) {
       var K = A.KEY, live = P.item.kind === 'live';
+      if (k === K.STOP) { A.router.back(); return true; } // from any layer
+      // Repeats of the OK that opened or used the timing panel.
+      if (k === K.ENTER) {
+        if (!A.keyHeld) P.okUsed = false;
+        else if (P.okUsed) return true;
+      }
+      if (P.timing) {
+        if (k === K.PLAY) { requestPlay(); return true; }
+        if (k === K.PAUSE) { requestPause(); return true; }
+        if (k === K.PLAYPAUSE) { togglePlay(); return true; }
+        if (k === K.ENTER) P.okUsed = true;
+        return P.timing.key(k);
+      }
       if (P.suspended) {
-        if (k === K.BACK || k === K.ESC || k === K.STOP) { A.router.back(); return true; }
+        if (k === K.BACK || k === K.ESC) { A.router.back(); return true; }
         return k !== K.ENTER && k !== K.UP && k !== K.DOWN && k !== K.LEFT && k !== K.RIGHT;
       }
       if (P.popOpen) {
-        if (P.popOpen === 'online' && (k === K.BACK || k === K.ESC)) { cancelOnlineSubtitle(); openPop('sub'); return true; }
-        if (k === K.BACK || k === K.ESC) { closePop(); return true; }
+        // The press that closes the keyboard of the online search does no more.
+        if (P.popOpen === 'online' && A.closingPress && (k === K.BACK || k === K.ESC || k === K.ENTER)) {
+          A.closeKeyboard();
+          return true;
+        }
+        if (k === K.BACK || k === K.ESC) { closeList(); return true; }
         return false; // listede gezinme ve seçim odak motorunda
       }
       var focus = A.focus.cur && A.focus.cur.getAttribute('data-key');
@@ -2242,13 +2396,12 @@
         if (k === K.FF || (bar && k === K.RIGHT) || (k === K.ENTER && focus === 'p-fwd')) {
           seekBy(10, k); return true;
         }
-        if (pending && k !== K.STOP) return true;
+        if (pending) return true;
       }
       // her durumda çalışan medya tuşları
       if (k === K.PLAY) { requestPlay(); return true; }
       if (k === K.PAUSE) { requestPause(); return true; }
       if (k === K.PLAYPAUSE) { togglePlay(); return true; }
-      if (k === K.STOP) { A.router.back(); return true; }
       if (k === K.RW || k === K.FF) return true;
       if (live && k === K.CH_UP) { zap(-1); return true; }
       if (live && k === K.CH_DOWN) { zap(1); return true; }
@@ -2277,14 +2430,16 @@
         showControls('p-play'); // ilk basış sadece kontrolleri açar
         return true;
       }
+      if (k === K.BACK || k === K.ESC) { osd(false); return true; } // playback goes on, or stays paused
       armHide();
       return false; // kontroller açıkken yön tuşları ve OK odak motorunda
     },
 
     leave: function () {
       P.leaving = true;
+      closePop(true);
       clearNextEpisode();
-      document.removeEventListener('keyup', releaseSeek, false);
+      document.removeEventListener('keyup', releaseKey, false);
       saveProgress(true);
       clearInterval(P.saveTimer);
       closeResumeSheet();

@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Offline check of subtitle timing and layered Back in the player, in
+// headless Chrome: the layout at 1920x1080 in English and Turkish, native
+// focus and blur of the text field, dragging, unusable text, the order of
+// TV keyboard and key events, and hidden controls under the pointer. The video clock is simulated and the network is blocked.
+// Usage: node tools/browser-fixture/run-subtitle-timing.cjs [screenshot directory]
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {pathToFileURL} = require('node:url');
+const {launch} = require('./cdp.cjs');
+
+const OK = 13, LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, BACK = 461, ESC = 27;
+const out = path.resolve(process.argv[2] || path.join(os.tmpdir(), 'velvo-subtitle-timing'));
+const helpers = `window.__fx = {
+  key: function () { return App.focus.cur && App.focus.cur.getAttribute('data-key'); },
+  node: function (key) { return document.querySelector('[data-key="' + key + '"]'); },
+  box: function (selector) {
+    var r = document.querySelector(selector).getBoundingClientRect();
+    return {left: r.left, top: r.top, right: r.right, bottom: r.bottom, x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2, width: r.width};
+  },
+  state: function () {
+    var out = document.querySelector('.st-out'), input = document.querySelector('.st-input');
+    return {route: App.router.top().name, panel: !!document.querySelector('.subtime'), key: __fx.key(),
+      out: out && out.textContent, field: input && input.value, typing: !!input && document.activeElement === input,
+      list: !!document.querySelector('.ppop:not(.hidden)'), controls: !document.querySelector('.posd.bottom.off') && !!document.querySelector('.posd.bottom'),
+      caption: (document.querySelector('.vsub-overlay') || {}).textContent, calls: window.__video.calls.join()};
+  },
+  overflow: function () {
+    return Array.prototype.filter.call(document.querySelectorAll('.subtime *'), function (n) {
+      var r = n.getBoundingClientRect();
+      return r.width && !(n.closest && n.closest('svg')) && (r.left < 60 || r.right > 1860 || r.bottom > 1080);
+    }).map(function (n) { return n.className; });
+  }
+};`;
+
+(async () => {
+  fs.mkdirSync(out, {recursive: true});
+  const c = await launch();
+  const state = () => c.evaluate('__fx.state()');
+  const box = selector => c.evaluate(`__fx.box(${JSON.stringify(selector)})`);
+  const at = key => box(`[data-key="${key}"]`);
+  const click = async key => { const r = await at(key); await c.click(r.x, r.y); };
+  const type = text => c.evaluate(`(function () { var i = document.querySelector('.st-input'); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event('input', {bubbles: true})); }())`);
+  const show = async () => { if (!(await state()).controls) await c.key(UP); };
+  const open = async lang => {
+    await c.open('tools/browser-fixture/subtitle-timing.html');
+    if (lang) {
+      const url = pathToFileURL(path.resolve('tools/browser-fixture/subtitle-timing.html')) + '?lang=' + lang;
+      await c.evaluate(`location.href = ${JSON.stringify(url)}`);
+      await c.sleep(300);
+    }
+    await c.waitFor('window.__ready && document.querySelector(".vsub-overlay").textContent');
+    await c.evaluate(helpers);
+  };
+  process.chdir(path.join(__dirname, '../..'));
+  try {
+    for (const lang of ['', 'tr']) {
+      await open(lang);
+      const rest = await box('.vsub-overlay');
+      await show(); await click('p-sub');
+      await c.evaluate('App.focus.set(__fx.node("sub-timing"))');
+      await c.sleep(350);
+      await c.screenshot(path.join(out, 'menu' + lang + '.png'));
+      await c.key(OK); await c.sleep(350);
+      const line = await box('.st-line'), panel = await box('.subtime'), lifted = await box('.vsub-overlay');
+      assert.ok(lifted.bottom < panel.top + 40 && lifted.top > 0, 'captions sit above the panel');
+      assert.ok((await box('.st-row')).top > lifted.bottom);
+      assert.deepEqual(await c.evaluate('__fx.overflow()'), [], 'everything fits');
+      for (const [i, mark] of (await c.evaluate(`Array.prototype.map.call(document.querySelectorAll('.st-mark'), function (m) { var r = m.getBoundingClientRect(); return (r.left + r.right) / 2; })`)).entries()) {
+        assert.ok(Math.abs(mark - (line.left + line.width * i / 4)) < 1, 'mark ' + i);
+      }
+      // A press, a drag past the end and a release beside the bar.
+      await c.click(line.left + line.width / 4, line.y);
+      assert.match((await state()).out, /^5[.,]0 /);
+      assert.match((await state()).caption, /second 195/);
+      await c.screenshot(path.join(out, 'later' + lang + '.png'));
+      const thumb = await box('.st-thumb');
+      assert.ok(Math.abs(thumb.x - (line.left + line.width / 4)) < 2);
+      await click('timing-field');
+      assert.equal((await state()).typing, true);
+      await type('12.55');
+      await c.sleep(100);
+      assert.match((await state()).caption, /second 195/);
+      await c.screenshot(path.join(out, 'invalid' + lang + '.png'));
+      assert.deepEqual(await c.evaluate('__fx.overflow()'), []);
+      assert.ok(await c.evaluate(`document.querySelector('.st-hint').offsetHeight < 60`), 'the hint stays on one line');
+      assert.ok((await box('.st-hint')).right < (await box('.st-actions')).left);
+      // Keep refuses unusable text, by pointer with native blur and by remote.
+      await click('timing-keep');
+      let refused = await state();
+      assert.deepEqual([refused.panel, refused.typing, refused.field, refused.key], [true, false, '12.55', 'timing-field']);
+      await c.move(5, 5); await c.key(DOWN); await c.key(OK);
+      refused = await state();
+      assert.deepEqual([refused.panel, refused.field, refused.key], [true, '12.55', 'timing-field']);
+      assert.match(refused.caption, /second 195/);
+      // The note for text that loads after Keep fits beside the longest message.
+      await c.evaluate(`window.__hint = document.querySelector('.st-hint').textContent; document.querySelector('.st-hint').textContent = App.t('Henüz yüklenmedi · Uygula ile yüklenir')`);
+      assert.deepEqual(await c.evaluate('__fx.overflow()'), []);
+      assert.ok((await box('.st-hint')).right < (await box('.st-actions')).left);
+      await c.screenshot(path.join(out, 'not-loaded' + lang + '.png'));
+      await c.evaluate(`document.querySelector('.st-hint').textContent = window.__hint`);
+      const gaps = await c.evaluate(`(function () {
+        var r = function (n) { return n.getBoundingClientRect(); }, text = function (n) { var g = document.createRange(); g.selectNodeContents(n); return g.getBoundingClientRect(); };
+        var ends = document.querySelectorAll('.st-end span'), marks = document.querySelectorAll('.st-mark');
+        return [text(marks[0]).left - r(ends[0]).right, r(ends[1]).left - text(marks[4]).right];
+      }())`);
+      assert.ok(Math.min(...gaps) >= 12, 'the end labels stand clear: ' + gaps);
+      await c.key(BACK);
+      let now = await state();
+      assert.deepEqual([now.panel, now.typing, now.field.replace(',', '.'), now.key], [true, false, '5.0', 'timing-field']);
+      await c.key(BACK);
+      now = await state();
+      assert.deepEqual([now.panel, now.list, now.key], [false, true, 'sub-timing']);
+      assert.match(now.caption, /second 200/);
+      assert.equal((await box('.vsub-overlay')).bottom, rest.bottom, 'captions return');
+    }
+
+    await open();
+    await show(); await click('p-sub'); await click('sub-timing');
+    // Remote only: field, typing with real keys, OK accepts, OK keeps.
+    for (const [code, key] of [[UP, 'timing-field'], [RIGHT, 'timing-later'], [RIGHT, 'timing-earlier']]) {
+      await c.key(code); assert.equal((await state()).key, key);
+    }
+    await c.key(OK); await c.key(LEFT); await c.key(LEFT); await c.key(OK);
+    let now = await state();
+    assert.equal(now.typing, true);
+    await type('3');
+    assert.equal((await state()).out, '3.0 s earlier');
+    await c.key(OK);
+    now = await state();
+    assert.deepEqual([now.panel, now.typing, now.key, now.field], [true, false, 'timing-slider', '3.0']);
+    await c.screenshot(path.join(out, 'earlier.png'));
+    // The TV keyboard closes: core blurs the field natively, then Back arrives.
+    await click('timing-field');
+    await c.evaluate(`document.dispatchEvent(new CustomEvent('keyboardStateChange', {detail: {visibility: true}}))`);
+    await type('9');
+    await c.evaluate(`document.dispatchEvent(new CustomEvent('keyboardStateChange', {detail: {visibility: false}}))`);
+    await c.key(BACK);
+    now = await state();
+    assert.deepEqual([now.panel, now.typing, now.out], [true, false, '3.0 s earlier']);
+    // Each further press is a layer of its own, however fast.
+    const keyboard = open => c.evaluate(`document.dispatchEvent(new CustomEvent('keyboardStateChange', {detail: {visibility: ${open}}}))`);
+    await click('timing-field'); await keyboard(true); await type('12'); await keyboard(false);
+    await c.key(BACK); now = await state(); assert.deepEqual([now.panel, now.out], [true, '3.0 s earlier']);
+    await c.key(BACK); now = await state(); assert.deepEqual([now.panel, now.list, now.key], [false, true, 'sub-timing']);
+    await click('sub-online'); await click('sub-online-input'); await keyboard(true);
+    await c.key(BACK); await keyboard(false);
+    assert.equal(await c.evaluate(`!!__fx.node('sub-online-input') && document.activeElement === document.body`), true);
+    await c.key(BACK); now = await state(); assert.deepEqual([now.list, await c.evaluate(`!!__fx.node('sub-timing')`)], [true, true]);
+    await click('sub-timing');
+    await click('timing-slider'); assert.equal((await state()).out, 'In sync'); assert.equal((await state()).panel, true);
+    // Out of the way: a pointer resting on a control takes the focus.
+    await c.move(5, 5); await c.key(RIGHT); await c.key(OK);
+    now = await state();
+    assert.deepEqual([now.panel, now.list, now.controls, now.key], [false, false, true, 'p-sub']);
+    // Off explains itself in the list.
+    await click('p-sub'); await click('ps-1'); await click('p-sub');
+    await c.evaluate('App.focus.set(__fx.node("sub-timing"))');
+    await c.sleep(350);
+    const note = await box('.opt-note'), list = await box('.ppop');
+    assert.ok(note.bottom < list.bottom && note.right < list.right, 'the reason fits');
+    await c.screenshot(path.join(out, 'off.png'));
+    await c.key(BACK);
+    // Hidden controls let the pointer through to the video.
+    const sub = await at('p-sub');
+    await c.move(5, 5); await c.key(BACK);
+    assert.equal((await state()).controls, false);
+    await c.move(sub.x, sub.y); await c.move(sub.x + 10, sub.y);
+    now = await state();
+    assert.deepEqual([now.controls, now.key, now.calls], [false, null, '']);
+    await c.click(sub.x, sub.y);
+    now = await state();
+    assert.deepEqual([now.list, now.calls, now.controls], [false, 'pause', true]);
+    await c.key(ESC);
+    assert.deepEqual([(await state()).controls, (await state()).calls], [false, 'pause']);
+    await c.key(ESC);
+    assert.equal(await c.evaluate('App.router.top().name'), 'before');
+    assert.equal(c.externalCount(), 0);
+    assert.equal(await c.evaluate('window.__fixtureBlocked.requests'), 0);
+    console.log('Subtitle timing checks passed with no requests. Screenshots: ' + out);
+  } finally {
+    await c.close();
+  }
+})().catch(error => { console.error(error); process.exit(1); });

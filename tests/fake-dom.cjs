@@ -3,6 +3,23 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 
+// Listeners by event name. handlers[name](event) calls every one of them.
+function events(target) {
+  const listeners = {};
+  target.handlers = {};
+  target.addEventListener = (name, fn) => {
+    const list = listeners[name] || (listeners[name] = []);
+    if (!list.includes(fn)) list.push(fn);
+    target.handlers[name] = event => list.slice().forEach(listener => listener.call(target, event));
+  };
+  target.removeEventListener = (name, fn) => {
+    const list = listeners[name] || [];
+    if (list.includes(fn)) list.splice(list.indexOf(fn), 1);
+  };
+  return target;
+}
+let page = {activeElement:null}; // the document of the last app loaded
+
 class Node {
   constructor(tag) {
     this.nodeType = 1;
@@ -13,7 +30,7 @@ class Node {
     this.style = {};
     this.classes = new Set();
     this.textNodes = [];
-    this.handlers = {};
+    events(this);
     this.classList = {
       contains: c => this.classes.has(c), add: c => this.classes.add(c), remove: c => this.classes.delete(c),
       toggle: (c, on = !this.classes.has(c)) => on ? this.classes.add(c) : this.classes.delete(c)
@@ -41,7 +58,18 @@ class Node {
   setAttribute(key, value) {if (key === 'class') this.className = String(value); else this.attrs[key] = String(value);}
   getAttribute(key) {return key in this.attrs ? this.attrs[key] : null;}
   hasAttribute(key) {return key in this.attrs;}
-  addEventListener(name, fn) {this.handlers[name] = fn;}
+  dispatch(name, event = {}) {if (this.handlers[name]) this.handlers[name]({target:this, preventDefault() {}, ...event});}
+  focus() {
+    if (page.activeElement === this) return;
+    if (page.activeElement && page.activeElement.blur) page.activeElement.blur();
+    page.activeElement = this;
+    this.dispatch('focus');
+  }
+  blur() {
+    if (page.activeElement !== this) return;
+    page.activeElement = page.body;
+    this.dispatch('blur');
+  }
   getBoundingClientRect() {return {left:0, top:0, right:100, bottom:100, width:100, height:100};}
   appendText(value) {this.textNodes.push({nodeType:3, nodeValue:String(value), parentNode:this});}
   get textContent() {return [...this.textNodes.map(node => node.nodeValue), ...this.children.map(child => child.textContent)].join('');}
@@ -86,25 +114,31 @@ class Node {
 
 // Load core.js and the screen definitions with an empty rail and screen host.
 // scripts: other app files to run before the screens, such as 'discovery'.
-function loadApp({scripts = []} = {}) {
+// globals: extra or replaced globals. clock: {now} in milliseconds, for a
+// manual Date.now that also stamps timers and intervals with when they run.
+function loadApp({scripts = [], globals = {}, clock = null} = {}) {
   const body = new Node('body'), rail = body.appendChild(new Node('div')), host = body.appendChild(new Node('div'));
   rail.setAttribute('id', 'rail');
   rail.className = 'rail-zone';
   host.setAttribute('id', 'screens');
   body.appendChild(new Node('div')).setAttribute('id', 'toast');
-  const handlers = {};
-  const document = {body, documentElement:new Node('html'), createElement: tag => new Node(tag), addEventListener(name, fn) {handlers[name] = fn;},
+  const document = page = {body, activeElement:body, documentElement:new Node('html'), createElement: tag => new Node(tag),
     createTreeWalker(root) {
       const text = [root, ...root.descendants()].flatMap(node => node.textNodes);
       return {nextNode: () => text.shift() || null};
     },
     querySelector: selector => body.querySelector(selector), querySelectorAll: selector => body.querySelectorAll(selector)};
+  const {handlers} = events(document);
   const store = new Map(), timers = new Map();
   let timerId = 0;
+  const now = () => clock ? clock.now : 0;
   const context = vm.createContext({window: {}, navigator: {}, document, NodeFilter:{SHOW_TEXT:4},
     localStorage: {getItem: k => store.get(k), setItem: (k, v) => store.set(k, v)},
-    setTimeout(fn, delay) {timers.set(++timerId, {fn, delay}); return timerId;}, clearTimeout(id) {timers.delete(id);},
-    setInterval() {}, clearInterval() {}});
+    setTimeout(fn, delay) {timers.set(++timerId, {fn, delay, at:now() + (delay || 0)}); return timerId;}, clearTimeout(id) {timers.delete(id);},
+    setInterval(fn, delay) {if (!clock) return; timers.set(++timerId, {fn, delay, at:now() + delay, every:delay}); return timerId;},
+    clearInterval(id) {if (clock) timers.delete(id);},
+    ...(clock ? {Date:class extends Date {constructor(...args) {super(...(args.length ? args : [clock.now]));} static now() {return clock.now;}}} : {}),
+    ...globals});
   vm.runInContext(fs.readFileSync('app/js/core.js', 'utf8'), context);
   const A = context.App;
   ['profiles', 'home', 'movies', 'series', 'search'].forEach(key => {
@@ -119,7 +153,20 @@ function loadApp({scripts = []} = {}) {
   vm.runInContext(source, context);
   function press(name) {handlers.keydown({keyCode: A.KEY[name], preventDefault() {}});}
   const pointer = {hover: target => handlers.mouseover({target}), click: target => handlers.click({target})};
-  return {A, F: A.focus, R: A.router, body, rail, timers, press, pointer,
+  // Moves the manual clock, running timers in order.
+  function wait(ms) {
+    const end = clock.now + ms;
+    for (;;) {
+      const due = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      const [id, timer] = due;
+      clock.now = Math.max(clock.now, timer.at);
+      if (timer.every) timer.at += timer.every; else timers.delete(id);
+      timer.fn();
+    }
+    clock.now = end;
+  }
+  return {document, handlers, context, wait, A, F: A.focus, R: A.router, body, rail, timers, press, pointer,
     key: () => A.focus.cur && A.focus.cur.getAttribute('data-key')};
 }
 

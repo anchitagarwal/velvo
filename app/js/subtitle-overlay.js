@@ -19,9 +19,23 @@
     return text.replace(/\r\n?/g, '\n');
   }
 
+  // The cue time shown at a playback time. offset is in seconds: positive
+  // shows captions earlier, negative later. The result may be negative,
+  // before the first cue. Rounding keeps exact cue boundaries exact.
+  A.shiftedCueTime = function (time, offset) {
+    return offset ? Math.round((time + offset) * 1e6) / 1e6 : time;
+  };
+
+  // The returned stop function also has setOffset(seconds), which moves the
+  // captions and the reads, and preview(seconds, onMissing), which only
+  // repaints text already in the cache. Until the next setOffset the reads go
+  // on for the offset set last, so a preview can neither cause a request nor
+  // fail. onMissing tells whether a previewed caption has text these reads
+  // will not fetch.
   // At most one request is active. Cache text only, and prefetch a short window
   // so the subtitle reader leaves bandwidth for the native video pipeline.
-  A.subtitleOverlay = function (video, layer, url, samples, total, onError, decodeSample, readState) {
+  A.subtitleOverlay = function (video, layer, url, samples, total, onError, decodeSample, readState, offset) {
+    var shown = offset, missing = false, onMissing = null;
     readState = readState || {};
     var cache = readState.cache || (readState.cache = []);
     var request = null, stopped = false, seek = 0;
@@ -94,22 +108,31 @@
       }
       return lo;
     }
+    // Whether the reads for a cue time fetch this sample.
+    function wanted(sample, time) { return sample.end > time && sample.start <= time + (video.paused ? 0 : 18); }
     function paint() {
-      var time = video.currentTime;
-      var index = nextCue(time);
-      var lines = [];
-      for (var i = index; !video.seeking && i < samples.length && samples[i].start <= time; i++) {
-        if (samples[i].end > time && cache[i]) lines.push(cache[i]);
+      var time = A.shiftedCueTime(video.currentTime, shown);
+      var readTime = A.shiftedCueTime(video.currentTime, offset);
+      var lines = [], lacks = false;
+      for (var i = nextCue(time); !video.seeking && i < samples.length && samples[i].start <= time; i++) {
+        if (samples[i].end <= time) continue;
+        if (cache[i]) lines.push(cache[i]);
+        else if (cache[i] === undefined && !wanted(samples[i], readTime)) lacks = true;
       }
       var text = lines.join('\n');
       if (layer.textContent !== text) layer.textContent = text;
-      return index;
+      // Between captions the last answer stands.
+      if (lacks !== missing && (lacks || text)) {
+        missing = lacks;
+        if (onMissing) onMissing(missing);
+      }
     }
     function tick() {
       if (stopped || (video.classList && video.classList.contains('scrubbing'))) return;
-      var index = paint(), time = video.currentTime;
+      paint();
       if (video.seeking || video.readyState < 3 || request || Date.now() < readState.retryAt) return;
-      for (var i = index; i < samples.length && samples[i].start <= time + (video.paused ? 0 : 18); i++) {
+      var time = A.shiftedCueTime(video.currentTime, offset);
+      for (var i = nextCue(time); i < samples.length && (samples[i].end <= time || wanted(samples[i], time)); i++) {
         if (samples[i].end > time && cache[i] === undefined) { fetchSample(i); return; }
       }
     }
@@ -119,6 +142,20 @@
     video.addEventListener('seeked', tick);
     video.addEventListener('waiting', cancelRequest);
     video.addEventListener('timeupdate', tick);
+    stop.setOffset = function (seconds) {
+      if (stopped) return;
+      offset = shown = seconds;
+      onMissing = null;
+      paint();
+    };
+    stop.preview = function (seconds, notify) {
+      if (stopped) return;
+      shown = seconds;
+      missing = false;
+      onMissing = notify;
+      if (notify) notify(false);
+      paint();
+    };
     return stop;
   };
 }(App));
