@@ -189,24 +189,39 @@
     if (item.subtitleUnverified || item.detailsConflict || item.subtitleDetailsConflict ||
         item.imdbConflict || item.yearConflict || listing.imdbConflict || listing.yearConflict) return null;
     var ids = [item.subtitleDetailsImdb, listing.versionImdb, listing.imdbId, history && history.imdb];
-    if (!series) ids.push(item.versionImdb, item.imdbId);
+    var listedId = '';
+    if (!series) {
+      // Saved display metadata can contain the Details ID. Carry the
+      // original listing's ID separately so it remains independent evidence.
+      listedId = history ? imdbNumber(history.listedImdb) : imdbNumber(listing.versionImdb) || imdbNumber(listing.imdbId);
+      ids.push(listedId, item.versionImdb, item.imdbId);
+    }
     ids = ids.map(imdbNumber).filter(Boolean);
     var imdb = ids[0] || '';
     if (ids.some(function (id) { return id !== imdb; })) return null;
     if (series && (listing.seriesPart || !imdb ||
         (!parentOnly && (item.season == null || !(+item.season >= 0) || !(+item.epNum > 0))))) return null;
+    var savedCut = history && history.cut;
+    if (series && history) {
+      // Older series history dropped parent cuts. Older favorites are
+      // usable if they explicitly named a parent cut.
+      if (typeof history.parentCut === 'string') savedCut = history.parentCut;
+      else if (!favorite || !savedCut) return null;
+    }
     var primary = series ? {title:String(item.title || '').trim(), name:titleKey(item.title)} : movieName(item.title);
     var title = primary.title, name = primary.name;
     var detailsNames = item.subtitleDetailsTitles || [];
-    var cuts = [A.subtitleRelease.cut(item), A.subtitleRelease.cut(listing), history && history.cut];
+    var cuts = [A.subtitleRelease.cut(item, series), A.subtitleRelease.cut(listing, series), savedCut];
     detailsNames.forEach(function (text) { cuts.push(A.subtitleRelease.cut({title:text})); });
     var cut = A.subtitleRelease.agreedCut(cuts);
+    if (cut !== null && series && !parentOnly) {
+      cut = A.subtitleRelease.agreedCut([cut, A.subtitleRelease.cut({title:item.epTitle})]);
+    }
     if (cut === null || !name || /:\/\/|^www\.|\\/i.test(title) ||
         (favorite && (name !== favorite.name || (!series && cut !== favorite.cut)))) return null;
-    var years = [], listedId = '';
+    var years = [];
     if (!series) {
       var names = [primary, movieName(listing.title)].concat(detailsNames.map(movieName));
-      listedId = favorite ? imdbNumber(favorite.listedImdb) : imdbNumber(listing.versionImdb) || imdbNumber(listing.imdbId);
       // A different title needs independent ID evidence from both sides.
       var matchingIds = listedId && listedId === imdbNumber(item.subtitleDetailsImdb === undefined ? item.imdbId : item.subtitleDetailsImdb);
       if (names.some(function (entry) { return entry.conflict || (entry.name && entry.name !== name && !matchingIds); })) return null;
@@ -243,16 +258,20 @@
     saveKey: function (key) { A.store.set(KEY_NAME, key); },
     canMatch: function (item) { return !!automaticTarget(item); },
     favoriteEvidence: function (item) {
-      var source = A.extend({}, item, {kind:item.type, epTitle:''});
+      var source = A.extend({}, item, {kind:item.type});
       var target = automaticTarget(source, true);
       var scope = target && A.accountStoreScope && A.accountStoreScope(true);
-      return scope ? {scope:scope, imdb:target.imdb, year:target.year, cut:target.cut, name:target.name, listedImdb:target.listedImdb} : null;
+      if (!scope) return null;
+      return source.kind === 'series' ? {scope:scope, imdb:target.imdb, parentCut:target.cut, name:target.name} :
+        {scope:scope, imdb:target.imdb, year:target.year, cut:target.cut, name:target.name, listedImdb:target.listedImdb};
     },
     historyEvidence: function (item) {
       // Episode release evidence belongs to the episode loaded from Details.
-      var target = automaticTarget(item.kind === 'series' ? A.extend({}, item, {epTitle:''}) : item);
+      var target = automaticTarget(item, true);
       var scope = target && A.accountStoreScope && A.accountStoreScope(true);
-      return scope ? {scope:scope, imdb:target.imdb, year:target.year, cut:item.kind === 'movie' ? target.cut : ''} : null;
+      if (!scope) return null;
+      return item.kind === 'series' ? {scope:scope, imdb:target.imdb, parentCut:target.cut} :
+        {scope:scope, imdb:target.imdb, year:target.year, cut:target.cut, listedImdb:target.listedImdb};
     },
     get: function (item, englishOnly, automaticSource) {
       var manual = library()[subtitleKey(item)];

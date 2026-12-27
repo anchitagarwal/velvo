@@ -1638,10 +1638,10 @@
       while (i < tokens.length - 1 && tokens[i].bracket && tagKind(tokens[i].text.slice(1, -1))) i++;
       return i ? name.slice(tokens[i].start) : name;
     },
-    cut: function (item) {
+    cut: function (item, parentOnly) {
       // For unattended downloads also treat unbracketed cut names as a
       // possible edition. It is safer to skip an ambiguous release.
-      return item.subtitleCut || pickedEdition(item, [item.title, item.epTitle]);
+      return item.subtitleCut || pickedEdition(item, [item.title, parentOnly ? '' : item.epTitle]);
     },
     agreedCut: function (values) {
       var named = values.filter(Boolean), cut = named[0] || '';

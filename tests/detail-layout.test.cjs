@@ -413,7 +413,7 @@ test('Continue Watching retains only verified subtitle evidence across fresh sea
   }
 });
 
-function favoriteSubtitleFixture({series = false, conflict = false, detailCut = true} = {}) {
+function favoriteSubtitleFixture({series = false, conflict = false, detailCut = true, parentCut = '', alias = false} = {}) {
   const {A, R, F} = loadApp({scripts:['discovery', 'movie-ratings']});
   const requests = [];
   class XHR {
@@ -422,8 +422,13 @@ function favoriteSubtitleFixture({series = false, conflict = false, detailCut = 
     setRequestHeader() {}
     send() {}
   }
-  const player = fs.readFileSync('app/js/player.js', 'utf8').replace('}(App));',
-    'A.testSaveProgress = function (item) { P.item = item; P.v = {duration:600, currentTime:120}; saveProgress(false); }; }(App));');
+  const player = fs.readFileSync('app/js/player.js', 'utf8')
+    .replace('function load(item, activation, alternate) {', 'function load(item) { return A.testLoaded(item);')
+    .replace('}(App));', `A.testPlayback = function (params, time, next) {
+      P.item = params.item; P.queue = params.queue; P.qi = params.qi;
+      P.v = {duration:600, currentTime:time};
+      if (next) playQueue(P.qi + 1); else saveProgress(false);
+    }; }(App));`);
   vm.runInNewContext(player, {App:A, window:{}});
   vm.runInNewContext(fs.readFileSync('app/js/external-subtitles.js', 'utf8'), {App:A, XMLHttpRequest:XHR});
   const provider = A.externalSubtitle;
@@ -436,19 +441,22 @@ function favoriteSubtitleFixture({series = false, conflict = false, detailCut = 
   A.homeRows = () => [];
   A.api = (params, cb) => cb(null, series ? {
     info:{name:'North', imdb_id:'tt0001234'}, episodes:{
-      1:[{id:21, episode_num:1, title:'Pilot', container_extension:'mkv', info:{}}]
+      1:[{id:21, episode_num:1, title:parentCut ? 'Pilot Extended' : 'Pilot', container_extension:'mkv', info:{}},
+        {id:22, episode_num:2, title:'Finale', container_extension:'mkv', info:{}}]
     }
   } : {
-    info:{name:detailCut ? 'North Extended' : 'North', year:'2020'}, movie_data:{name:'North | HD', container_extension:'mkv'}
+    info:{name:detailCut ? (alias ? 'Nord Extended' : 'North Extended') : 'North', year:'2020', imdb_id:alias ? 'tt0001234' : undefined},
+    movie_data:{name:'North | HD', container_extension:'mkv'}
   });
-  let item;
+  let playback;
   const type = series ? 'series' : 'movie';
-  const listing = {type, id:8, title:series ? 'North' : conflict ? 'North Theatrical' : 'North Extended',
-    year:'2020', ext:'mkv', imdbId:series ? conflict ? 'tt0004321' : 'tt0001234' : undefined};
+  const listing = {type, id:8, title:parentCut ? `North | ${parentCut}` : series ? 'North' : alias ? 'Nord Extended' : conflict ? 'North Theatrical' : 'North Extended',
+    year:'2020', ext:'mkv', imdbId:series || alias ? conflict ? 'tt0004321' : 'tt0001234' : undefined};
   A.screens.blank = {render() {}};
-  A.screens.player = {render(el, params) { item = params.item; }};
+  A.screens.player = {render(el, params) { playback = params; }};
+  A.testLoaded = item => { playback = {...playback, item, qi:playback.qi + 1}; };
   const press = key => F.byKey(key).onok();
-  function search(source, expected) {
+  function search(source, expected, expectedId = series ? 1 : 2) {
     const before = requests.length;
     let rows;
     provider.search(source, 'en', null, 0, (err, found) => { assert.ifError(err); rows = found; }, true);
@@ -456,24 +464,26 @@ function favoriteSubtitleFixture({series = false, conflict = false, detailCut = 
     if (expected) {
       const request = requests.at(-1);
       request.status = 200;
-      const feature = series ? {parent_imdb_id:1234, season_number:1, episode_number:1} : {title:'North', year:2020};
+      const feature = series ? {parent_imdb_id:1234, season_number:1, episode_number:source.epNum} :
+        {title:'North', year:2020, imdb_id:alias ? 1234 : undefined};
       request.responseText = JSON.stringify({data:['', 'Extended', 'Theatrical'].map((release, index) => ({
         attributes:{language:'en', release, feature_details:feature, files:[{file_id:index + 1}]}
       }))});
       request.onload();
     }
-    assert.deepEqual(Array.from(rows, row => row.id), expected ? [series ? 1 : 2] : []);
+    assert.deepEqual(Array.from(rows, row => row.id), expected ? [expectedId] : []);
     return rows[0];
   }
-  return {A, R, provider, listing, press, search, item:() => item,
+  return {A, R, provider, listing, press, search, item:() => playback.item,
     details() { R.root('blank'); R.go('detail', {type, id:8, item:listing}); },
     resume() { R.root('home'); press(series ? 'cw-s8' : 'cw-m8'); },
     playFavorite(screen) { R.root(screen); press('fav-' + type + '8'); press('d-play'); },
-    save() { A.testSaveProgress(item); },
-    seedCache() {
+    save() { A.testPlayback(playback, 120, false); },
+    next() { A.testPlayback(playback, 580, true); },
+    seedCache(cut = series ? '' : 'Extended', expectedId) {
       const source = series ? {kind:type, id:21, ext:'mkv', title:'North', seriesId:8, season:1, epNum:1, imdbId:'tt0001234',
-        listing:{imdbId:'tt0001234'}} : {kind:type, id:8, ext:'mkv', title:'North', year:'2020', badges:['Extended']};
-      provider.saveAutomatic(source, search(source, true), 'automatic fixture');
+        listing:{imdbId:'tt0001234', subtitleCut:cut}} : {kind:type, id:8, ext:'mkv', title:'North', year:'2020', badges:[cut]};
+      provider.saveAutomatic(source, search(source, true, expectedId), 'automatic fixture');
     }
   };
 }
@@ -509,6 +519,77 @@ for (const series of [false, true]) {
       });
     }
   }
+}
+
+for (const heart of ['Details', 'Continue Watching']) {
+  test(`${heart} favorite preserves the series cut independently of the current and next episodes`, () => {
+    const s = favoriteSubtitleFixture({series:true, parentCut:'Theatrical'});
+    s.seedCache('Extended', 2);
+    const blocked = () => {
+      assert.equal(s.item().id, 21);
+      s.search(s.item(), false);
+      assert.equal(s.provider.get(s.item(), true), undefined);
+    };
+    s.details();
+    if (heart === 'Details') s.press('d-fav');
+    s.press('d-play');
+    blocked();
+    s.save();
+    if (heart === 'Continue Watching') {
+      s.R.root('home');
+      s.press('cw-s8-fav');
+    }
+    s.playFavorite('mylist');
+    blocked();
+    assert.equal(s.item().subtitleHistory?.parentCut, 'Theatrical');
+    s.save();
+    assert.equal(s.A.progress.get('s8').subtitleHistory?.parentCut, 'Theatrical');
+    s.resume();
+    blocked();
+    s.next();
+    assert.equal(s.item().id, 22);
+    assert.equal(s.item().subtitleHistory?.parentCut, 'Theatrical');
+    s.provider.saveAutomatic(s.item(), s.search(s.item(), true, 3), 'next fixture');
+    s.resume();
+    assert.equal(s.item().id, 22);
+    s.search(s.item(), true, 3);
+    assert.equal(s.provider.get(s.item(), true)?.text, 'next fixture');
+    s.playFavorite('mylist');
+    assert.equal(s.item().id, 22);
+    assert.equal(s.provider.get(s.item(), true)?.text, 'next fixture');
+  });
+
+  test(`${heart} favorite preserves both IMDb sources for movie aliases`, () => {
+    const s = favoriteSubtitleFixture({alias:true});
+    s.details();
+    if (heart === 'Details') s.press('d-fav');
+    s.press('d-play');
+    s.provider.saveAutomatic(s.item(), s.search(s.item(), true), 'alias fixture');
+    for (let i = 0; i < 2; i++) {
+      s.save();
+      s.resume();
+      s.search(s.item(), true);
+      assert.equal(s.provider.get(s.item(), true)?.text, 'alias fixture');
+    }
+    if (heart === 'Continue Watching') {
+      s.R.root('home');
+      s.press('cw-m8-fav');
+    }
+    s.playFavorite('mylist');
+    s.search(s.item(), true);
+    assert.equal(s.provider.get(s.item(), true)?.text, 'alias fixture');
+    s.save();
+    s.resume();
+    s.search(s.item(), true);
+    assert.equal(s.provider.get(s.item(), true)?.text, 'alias fixture');
+    for (const imdb_id of [undefined, 'tt0004321']) {
+      s.A.api = (params, cb) => cb(null, {info:{name:'Nord Extended', year:'2020', imdb_id},
+        movie_data:{name:'North | HD', container_extension:'mkv'}});
+      s.playFavorite('mylist');
+      s.search(s.item(), false);
+      assert.equal(s.provider.get(s.item(), true), undefined);
+    }
+  });
 }
 
 test('My List retains a verified movie cut when only the original listing names it', () => {

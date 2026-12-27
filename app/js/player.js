@@ -1922,7 +1922,7 @@
     closePop(true);
     load({ kind: 'series', id: ep.id, ext: ep.ext, title: base.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
       seriesId: base.seriesId, listing: base.listing, subtitleDetailsImdb:base.subtitleDetailsImdb, subtitleDetailsConflict:base.subtitleDetailsConflict,
-      subtitleHistory: base.subtitleHistory,
+      subtitleHistory: base.subtitleHistory, subtitleDetailsTitles: base.subtitleDetailsTitles,
       season: ep.season, epNum: ep.num, epTitle: ep.title, poster: base.poster, backdrop: base.backdrop, resume: true }, activation);
   }
 

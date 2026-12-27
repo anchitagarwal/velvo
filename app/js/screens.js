@@ -355,7 +355,7 @@
   function listingOf(item, id) {
     var listing = { id: id, title: item.title, year: item.year, ext: item.ext, imdbId: item.imdbId, versionImdb: item.versionImdb,
       yearConflict: item.yearConflict, imdbConflict: item.imdbConflict };
-    var cut = A.subtitleRelease && A.subtitleRelease.cut(item);
+    var cut = A.subtitleRelease && A.subtitleRelease.cut(item, true);
     if (cut) listing.subtitleCut = cut;
     if (item.seriesPart) listing.seriesPart = true;
     return listing;
@@ -400,7 +400,7 @@
         activation: activation,
         item: { kind: 'series', id: ep.id, ext: ep.ext, title: s.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
           seriesId: s.id, listing: listing, subtitleDetailsImdb: found.imdb, subtitleDetailsConflict: conflict,
-          subtitleHistory: s.subtitleHistory,
+          subtitleHistory: s.subtitleHistory, subtitleDetailsTitles: [(info.info || {}).name],
           season: ep.season, epNum: ep.num, epTitle: ep.title, poster: s.poster, backdrop: s.backdrop, resume: !fromStart },
         queue: q, qi: qi
       });
@@ -1043,7 +1043,8 @@
         if (info.youtube_trailer) btns.appendChild(trailerBtn(info.youtube_trailer));
         var found = {};
         var conflict = A.movieRatings && A.movieRatings.detailsConflict && A.movieRatings.detailsConflict(s.listing, d, found);
-        btns.appendChild(favBtn(A.extend({}, s, {subtitleDetailsImdb: found.imdb, subtitleDetailsConflict: conflict})));
+        btns.appendChild(favBtn(A.extend({}, s, {subtitleDetailsImdb: found.imdb, subtitleDetailsConflict: conflict,
+          subtitleDetailsTitles: [info.name]})));
         addRemoveButton(btns, 's' + s.id);
         anchorActions(btns);
         var target = cont || first;

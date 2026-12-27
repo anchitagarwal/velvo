@@ -170,7 +170,7 @@ test('series history keeps the parent identity without carrying a previous episo
   listing:{imdbId:'tt0001234'}};
  const evidence=provider.historyEvidence(item);
  assert.equal(evidence.imdb,'1234');
- assert.equal(evidence.cut,'');
+ assert.equal(evidence.parentCut,'');
  const next={...item,id:21,epNum:2,epTitle:'Episode Theatrical',listing:{},subtitleHistory:evidence,subtitleDetailsImdb:'tt0001234'};
  assert.equal(provider.canMatch(next),true);
  assert.equal(provider.canMatch({...next,subtitleDetailsImdb:'tt0004321'}),false);
@@ -178,6 +178,31 @@ test('series history keeps the parent identity without carrying a previous episo
  assert.equal(provider.historyEvidence({...item,listing:{...item.listing,seriesPart:true}}),null);
  scope='other-account';
  assert.equal(provider.canMatch(next),false);
+});
+
+test('legacy series records with ambiguous parent cuts cannot supply automatic matches', () => {
+ const {App,requests}=onlineSetup();
+ const provider=App.externalSubtitle;
+ App.accountStoreScope=()=> 'fixture-account';
+ const item={kind:'series',id:20,seriesId:5,season:1,epNum:1,title:'Fixture Show',epTitle:'Episode Extended',
+  listing:{imdbId:'tt0001234'},subtitleDetailsImdb:'tt0001234'};
+ let rows;
+ const search=source=>provider.search(source,'en',null,0,(err,found)=>{assert.ifError(err);rows=found;},true);
+ search(item);
+ requests[0].reply(200,JSON.stringify({data:[result(1,{parent_imdb_id:1234,season_number:1,episode_number:1},{release:'Extended'})]}));
+ provider.saveAutomatic(item,rows[0],'automatic');
+ assert.equal(provider.get(item,true).text,'automatic');
+ for(const name of [undefined,'fixture show']) {
+  const legacy={...item,subtitleHistory:{scope:'fixture-account',imdb:'1234',cut:'',name}};
+  assert.equal(provider.get(legacy,true),undefined);
+  search(legacy);
+  assert.deepEqual(Array.from(rows),[]);
+ }
+ assert.equal(requests.length,1);
+ const namedFavorite={...item,epTitle:'Pilot',subtitleHistory:{scope:'fixture-account',imdb:'1234',cut:'Extended',name:'fixture show'}};
+ assert.equal(provider.get(namedFavorite,true).text,'automatic');
+ provider.save(item,{language:'en'},'manual');
+ assert.equal(provider.get({...item,subtitleHistory:{scope:'fixture-account',imdb:'1234',cut:''}},true).text,'manual');
 });
 
 test('automatic episode matching declines same-name parents without a verified identity', () => {
