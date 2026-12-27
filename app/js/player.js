@@ -385,16 +385,24 @@
 
   // ---- subtitle timing
   // P.subOffset is the offset kept for the selected track of this source, in
-  // tenths of a second (see subtitle-timing.js). It lives in memory only:
-  // a restart in place and a reconnect of the same track keep it. Another
-  // track or download, Off and every load start at zero.
+  // tenths of a second, and P.subRate its speed conversion, 1 without one (see
+  // subtitle-timing.js). They are set and dropped together and live in memory
+  // only: a restart in place and a reconnect of the same track keep them.
+  // Another track or download, Off and every load start at zero and 1.
   function offsetFor(track) {
     if (P.offsetTrack !== track) {
       P.offsetTrack = track;
       P.subOffset = 0;
+      P.subRate = 1;
       P.syncUndo = null;
     }
     return P.subOffset / 10;
+  }
+
+  function keptTiming() { return {tenths: P.subOffset, rate: P.subRate}; }
+  function keepTiming(timing) {
+    P.subOffset = timing.tenths;
+    P.subRate = timing.rate;
   }
 
   // Only captions Velvo draws can move: 'ready', else why not.
@@ -452,28 +460,28 @@
     P.el.classList.add('timing');
     P.okUsed = true;
     var external = P.subSel === EXTERNAL_SUBTITLE && !!A.subtitleSync, cues = P.externalCues;
-    P.timing = A.subtitleTiming.open(P.el, P.subOffset, {
+    P.timing = A.subtitleTiming.open(P.el, keptTiming(), {
       sync: external ? function (cb) {
         return syncTiming(cues, function (result) { if (live() && P.externalCues === cues) cb(result); });
       } : null,
       undo: external && P.syncUndo ? function () {
         if (live() && P.syncUndo) {
-          P.subOffset = P.syncUndo.value;
+          keepTiming(P.syncUndo);
           P.syncUndo = null;
-          overlay.setOffset(P.subOffset / 10);
+          overlay.setOffset(P.subOffset / 10, P.subRate);
         }
-        return P.subOffset;
+        return keptTiming();
       } : null,
       // Text not read yet waits for Keep: only a kept offset moves the reads.
-      preview: function (tenths) {
-        if (live()) overlay.preview(tenths / 10, function (missing) { if (P.timing) P.timing.missing(missing); });
+      preview: function (timing) {
+        if (live()) overlay.preview(timing.tenths / 10, function (missing) { if (P.timing) P.timing.missing(missing); }, timing.rate);
       },
-      keep: function (tenths, synced) {
+      keep: function (timing, synced) {
         if (live()) {
           // Undo takes back the last change if automatic sync made it.
-          if (tenths !== P.subOffset) P.syncUndo = synced ? {value: P.subOffset} : null;
-          P.subOffset = tenths;
-          A.toast(A.t('Altyazı zamanlaması') + ': ' + A.subtitleTiming.describe(tenths));
+          if (timing.tenths !== P.subOffset || timing.rate !== P.subRate) P.syncUndo = synced ? keptTiming() : null;
+          keepTiming(timing);
+          A.toast(A.t('Altyazı zamanlaması') + ': ' + A.subtitleTiming.describe(timing.tenths, timing.rate));
         }
         closePop();
       },
@@ -493,7 +501,7 @@
     P.timing = null;
     timing.close();
     P.el.classList.remove('timing');
-    if (P.stopOverlay && P.stopOverlay.setOffset) P.stopOverlay.setOffset(P.subOffset / 10);
+    if (P.stopOverlay && P.stopOverlay.setOffset) P.stopOverlay.setOffset(P.subOffset / 10, P.subRate);
   }
 
   var EXTERNAL_SUBTITLE = -2;
@@ -535,7 +543,7 @@
         stopSubOverlay();
         if (P.externalCues !== cues) P.externalText = null;
         P.externalCues = cues;
-        P.stopOverlay = A.externalSubtitleOverlay(v, P.overlay, cues, offsetFor(cues));
+        P.stopOverlay = A.externalSubtitleOverlay(v, P.overlay, cues, offsetFor(cues), P.subRate);
         done(null);
       });
       return;
@@ -1682,16 +1690,17 @@
     var state = timingState(), ready = state === 'ready';
     var reason = {off: 'Önce bir altyazı seç.', native: 'Bu altyazıyı TV çiziyor; Velvo zamanlamasını değiştiremez.',
       reconnecting: 'Bağlantı yenilenince ayarlanabilir.'}[state];
-    var row = opt(box, false, 'Altyazı zamanlaması', ready ? A.subtitleTiming.describe(P.subOffset) : 'Kullanılamıyor', function () {
+    var row = opt(box, false, 'Altyazı zamanlaması', ready ? A.subtitleTiming.offset(P.subOffset, P.subRate) : 'Kullanılamıyor', function () {
       if (timingState() === 'ready') { openTiming(); return; }
       // Drawn again in case the reason has changed since.
       if (timingState() !== state) { openPop('sub'); A.focus.set(A.focus.byKey('sub-timing')); return; }
       A.toast(A.t(reason));
       if (state === 'off') A.focus.set(A.focus.byKey('ps0') || A.focus.byKey('sub-saved') || A.focus.byKey('sub-online'));
     }, 'sub-timing', ready);
-    if (ready) return;
-    row.classList.add('unavailable');
-    row.appendChild(A.h('div', 'opt-note', A.esc(A.t(reason))));
+    var note = ready ? A.subtitleTiming.speed(P.subRate) : A.t(reason);
+    if (!note) return;
+    row.classList.add(ready ? 'noted' : 'unavailable');
+    row.appendChild(A.h('div', 'opt-note' + (ready ? ' nt' : ''), A.esc(note)));
   }
 
   // ◀ ▶ ile değer değiştiren satır (listede kalır, kapanmaz)
@@ -1949,6 +1958,7 @@
     P.subRequest = (P.subRequest || 0) + 1;
     P.offsetTrack = null;
     P.subOffset = 0;
+    P.subRate = 1;
     P.syncUndo = null;
     P.leaving = false;
     P.startingMedia = true;

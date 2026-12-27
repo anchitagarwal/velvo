@@ -2,8 +2,10 @@
 /*
  * The subtitle timing panel of the player. Offsets are whole tenths of a
  * second, added to the cue lookup time: positive shows captions earlier
- * (right, ahead of the movie), negative later (left, behind it). The panel
- * only previews a value. The player applies, keeps or discards it.
+ * (right, ahead of the movie), negative later (left, behind it). Automatic
+ * sync can add a speed conversion, a rate of A.subtitleSync.rates. A timing
+ * is both, {tenths, rate}, with rate 1 for no conversion. The panel only
+ * previews a timing. The player applies, keeps or discards it.
  */
 (function (A) {
   'use strict';
@@ -41,9 +43,23 @@
     return A.lang === 'tr' ? text.replace('.', ',') : text;
   }
 
-  // "12.5 s later", "0.3 s earlier" or "In sync".
-  function describe(tenths) {
-    return A.t(tenths ? seconds(tenths).replace('.', ',') + (tenths < 0 ? ' sn geç' : ' sn erken') : 'Eşzamanlı');
+  // "Speed 23.976 → 25 fps", or '' without a conversion.
+  function speed(rate) {
+    var entry = (A.subtitleSync ? A.subtitleSync.rates : []).filter(function (r) { return r.rate === rate; })[0];
+    var text = entry ? entry.from + ' → ' + entry.to : '';
+    return text && A.t('Hız') + ' ' + (A.lang === 'tr' ? text.replace('.', ',') : text) + ' fps';
+  }
+
+  // "12.5 s later", "0.3 s earlier" or "In sync". With a conversion, zero is
+  // "no shift", as the captions do move.
+  function offset(tenths, rate) {
+    if (!tenths) return A.t(speed(rate) ? 'kaydırma yok' : 'Eşzamanlı');
+    return A.t(seconds(tenths).replace('.', ',') + (tenths < 0 ? ' sn geç' : ' sn erken'));
+  }
+
+  function describe(tenths, rate) {
+    var conversion = speed(rate);
+    return (conversion && conversion + ' · ') + offset(tenths, rate);
   }
 
   // The movie frame with its captions behind it (left) or ahead (right).
@@ -76,16 +92,19 @@
   // nothing there, so a second press of the OK that asked keeps nothing.
   var SETTLE = 700;
 
-  // Opens the panel in host with a value in tenths. on.preview(tenths) runs
-  // at once for every change, on.keep(tenths, synced) for OK, where synced
-  // means the value is what automatic sync suggested, and on.cancel() for
-  // Back. The player closes the panel itself in all cases.
+  // Opens the panel in host with a timing. on.preview(timing) runs at once
+  // for every change, on.keep(timing, synced) for OK, where synced means the
+  // timing is what automatic sync suggested, and on.cancel() for Back. The
+  // player closes the panel itself in all cases.
   // on.sync(cb), when given, offers automatic sync. It calls cb({state,
-  // tenths}) once, with a value for the unshifted captions if state is
-  // 'match', and returns a function that cancels it. on.undo(), when given,
-  // takes back a kept automatic sync at once and returns the value before.
-  function open(host, value, on) {
-    var F = A.focus, closed = false;
+  // tenths, rate}) once, with a timing for the original captions if state is
+  // 'match', rate only for a conversion, and returns a function that cancels
+  // it. on.undo(), when given, takes back a kept automatic sync at once and
+  // returns the timing before.
+  // The controls change the offset alone, so a conversion can be tuned by
+  // hand. Reset, Undo and another automatic sync replace both.
+  function open(host, timing, on) {
+    var F = A.focus, closed = false, value = timing.tenths, rate = timing.rate;
     var direction = value > 0 ? 1 : -1; // for typed seconds, also at zero
     var hold = null, dragging = false, lastTop = null;
     // Text entry, from focusing the field until it is accepted, replaced or
@@ -109,9 +128,10 @@
       '<div class="st-track"><div class="st-line"><i class="st-fill"></i><b class="st-thumb"></b></div></div>' +
       '<div class="st-end">' + illustration(true) + '<span>' + A.esc(A.t('İleride')) + '</span></div></div>' +
       '<div class="st-foot"><span class="st-hint"></span>' +
-      '<span class="st-actions"></span><span class="st-out" aria-live="polite"></span></div>');
+      '<span class="st-actions"></span><span class="st-now" aria-live="polite"><span class="st-rate"></span><span class="st-out"></span></span></div>');
     var tools = A.$('.st-tools', panel), track = A.$('.st-track', panel), line = A.$('.st-line', panel);
     var fill = A.$('.st-fill', panel), thumb = A.$('.st-thumb', panel), out = A.$('.st-out', panel);
+    var conversion = A.$('.st-rate', panel);
     var actions = A.$('.st-actions', panel);
 
     var box = A.h('span', 'st-box'), input = A.h('input', 'st-input');
@@ -129,7 +149,7 @@
     choice.appendChild(later);
     choice.appendChild(earlier);
     tools.appendChild(choice);
-    var reset = A.fc(A.h('span', 'st-reset', RESET + A.esc(A.t('Sıfırla'))), 'timing-reset', function () { set(0); synced = false; F.set(track); });
+    var reset = A.fc(A.h('span', 'st-reset', RESET + A.esc(A.t('Sıfırla'))), 'timing-reset', function () { set(0, 1); synced = false; F.set(track); });
     tools.appendChild(reset);
     var auto = null, undo = on.undo;
     if (on.sync) {
@@ -174,9 +194,10 @@
       out.classList.toggle('bad', invalid);
       box.classList.toggle('bad', invalid);
       input.setAttribute('aria-invalid', String(invalid));
-      out.textContent = invalid ? A.t('0–120 sn arası, en çok bir ondalık') : describe(value);
+      out.textContent = invalid ? A.t('0–120 sn arası, en çok bir ondalık') : offset(value, rate);
+      conversion.textContent = speed(rate);
       track.setAttribute('aria-valuenow', String(value / 10));
-      track.setAttribute('aria-valuetext', describe(value));
+      track.setAttribute('aria-valuetext', describe(value, rate));
     }
 
     function explain(lacks) {
@@ -219,10 +240,11 @@
         drawAuto();
         // No answer leaves the preview, the field and its text alone.
         if (result.state !== 'match') { say(NOTES[result.state] || NOTES.weak); return; }
-        var same = result.tenths === value;
-        set(result.tenths);
+        var to = result.rate || 1, same = result.tenths === value && to === rate;
+        set(result.tenths, to);
         synced = true;
-        say(same ? 'Gömülü altyazılarla zaten uyumlu.' : 'Önizleme hazır. Konuşmayla karşılaştır, sonra OK ile uygula.');
+        say(same ? 'Gömülü altyazılarla zaten uyumlu.' : to === 1 ? 'Önizleme hazır. Konuşmayla karşılaştır, sonra OK ile uygula.' :
+          'Hız düzeltmeli önizleme hazır. Başta, ortada ve sonda konuşmayla karşılaştır, sonra OK ile uygula.');
         if (F.cur === auto) { F.set(track); settled = Date.now() + SETTLE; }
       });
       if (job === mine) mine.cancel = cancel;
@@ -231,27 +253,29 @@
     function takeBack() {
       var before = undo();
       undo = null;
-      set(before);
+      set(before.tenths, before.rate);
       drawAuto();
       say('Otomatik eşitleme geri alındı.');
     }
 
-    function change(tenths) {
+    // Without a rate the current one stays.
+    function change(tenths, to) {
       tenths = clamp(tenths);
       if (tenths) direction = tenths < 0 ? -1 : 1;
-      if (tenths === value) return;
+      if (tenths === value && (to || rate) === rate) return;
       value = tenths;
+      rate = to || rate;
       synced = false;
-      on.preview(value);
+      on.preview({tenths: value, rate: rate});
     }
 
     // A value from any control but the field. It replaces typed text.
-    function set(tenths) {
+    function set(tenths, to) {
       endSync();
       leave();
       entry = null;
       canceled = true;
-      change(tenths);
+      change(tenths, to);
       render();
     }
 
@@ -265,7 +289,7 @@
     }
 
     function accept() {
-      if (!entry || !entry.invalid) { on.keep(value, synced); return; }
+      if (!entry || !entry.invalid) { on.keep({tenths: value, rate: rate}, synced); return; }
       F.set(box);
       render();
     }
@@ -480,5 +504,5 @@
     };
   }
 
-  A.subtitleTiming = {LIMIT: LIMIT, NOTES: NOTES, open: open, parse: parse, describe: describe, toPosition: toPosition, fromPosition: fromPosition};
+  A.subtitleTiming = {LIMIT: LIMIT, NOTES: NOTES, open: open, parse: parse, speed: speed, offset: offset, describe: describe, toPosition: toPosition, fromPosition: fromPosition};
 }(App));

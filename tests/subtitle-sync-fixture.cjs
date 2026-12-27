@@ -44,4 +44,26 @@ function render(lines, seed, {jitter = 0.1, merge = 0.12, split = 0.06, drop = 0
   return out.map(c => ({start:ms(c.start + shift), end:ms(c.end + shift)})).filter(c => c.start >= 0).sort((a, b) => a.start - b.start);
 }
 
-module.exports = {random, script, render, ms};
+// ---- captions made for another speed, for the conversions of the sync
+
+const F = 24000 / 1001;
+const RATES = [F / 25, 24 / 25, 25 / F, 25 / 24, F / 24, 24 / F];
+const NOISY = {jitter:0.2, merge:0.2, split:0.1, drop:0.1}, SOUNDS = {add:0.4};
+const EPISODE = {count:330, first:12, last:1290}, HOUR = {count:650, first:12, last:2580};
+
+// Captions that are right after a conversion, and the tracks of the video.
+// Every one of these captions keeps its true time in the video.
+function make(seed, {kind = {}, size, rate = RATES[seed % 6], refs = 2, shift = [0, 0.2, -3.1, 14, -40, 95][seed % 5]} = {}) {
+  const video = script(seed + 1000, size), last = video[video.length - 1].end;
+  const own = render(video, seed + 1, kind).map(c => ({truth:c.start, start:ms((c.start + shift) / rate), end:ms((c.end + shift) / rate)})).filter(c => c.start >= 0);
+  return {own, video, tracks:Array.from({length:refs}, (_, i) => render(video, seed + 20000 + i * 97, kind)), duration:last + 50, rate, shift};
+}
+const change = (made, fn) => ({...made, own:made.own.map(fn).filter(Boolean).sort((a, b) => a.start - b.start)});
+const move = (c, by) => ({truth:c.truth, start:c.start + by, end:c.end + by});
+// count whole captions from an index, moved by further seconds.
+function moveScene(made, from, count, by) {
+  if (!(from >= 0) || from + count > made.own.length) throw new Error('Not ' + count + ' captions from ' + from);
+  return change(made, (c, i) => i >= from && i < from + count ? move(c, by) : c);
+}
+
+module.exports = {random, script, render, ms, RATES, NOISY, SOUNDS, EPISODE, HOUR, make, change, move, moveScene};

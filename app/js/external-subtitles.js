@@ -360,12 +360,13 @@
   };
 
   // offset, setOffset and preview work as in A.subtitleOverlay. All the text
-  // is in memory, so none is ever missing.
-  A.externalSubtitleOverlay = function (video, layer, cues, offset) {
+  // is in memory, so none is ever missing. rate, the last argument of all
+  // three, is that of A.shiftedCueTime. The cues themselves never change.
+  A.externalSubtitleOverlay = function (video, layer, cues, offset, rate) {
     var latestEnd = [], end = 0, stopped = false;
     cues.forEach(function (cue) { end = Math.max(end, cue.end); latestEnd.push(end); });
     function paint() {
-      var time = offset ? A.shiftedCueTime(video.currentTime, offset) : video.currentTime, lo = 0, hi = cues.length, hits = [];
+      var time = A.shiftedCueTime(video.currentTime, offset || 0, rate), lo = 0, hi = cues.length, hits = [];
       while (lo < hi) {
         var mid = (lo + hi) >>> 1;
         if (cues[mid].start <= time) lo = mid + 1; else hi = mid;
@@ -387,12 +388,13 @@
       video.removeEventListener('seeked', paint);
       layer.textContent = '';
     }
-    stop.setOffset = function (seconds) {
+    stop.setOffset = function (seconds, speed) {
       if (stopped) return;
       offset = seconds;
+      rate = speed;
       paint();
     };
-    stop.preview = stop.setOffset;
+    stop.preview = function (seconds, onMissing, speed) { stop.setOffset(seconds, speed); };
     return stop;
   };
 }(App));

@@ -143,3 +143,17 @@ test('a preview only repaints loaded text; setting the offset moves the reads', 
   o.stop(); o.stop.preview(0); o.stop.setOffset(0);
   assert.equal(o.layer.textContent, '');
 });
+
+test('a converted cue starts and ends exactly at its time * rate - offset', () => {
+  const App = {};
+  vm.runInNewContext(fs.readFileSync('app/js/subtitle-overlay.js', 'utf8'), {App});
+  for (const rate of [24000 / 25025, 24 / 25, 25025 / 24000, 25 / 24, 1000 / 1001, 1001 / 1000]) for (const offset of [0, 0.2, -3.1, 120]) {
+    for (const time of [0, 32.913, 4999.999, 10213]) {
+      assert.equal(App.shiftedCueTime(time * rate - offset, offset, rate), time);
+      assert.ok(App.shiftedCueTime(time * rate - offset - 0.001, offset, rate) < time);
+    }
+  }
+  assert.equal(App.shiftedCueTime(5.25, 0), 5.25);
+  assert.equal(App.shiftedCueTime(5.25, 0, 1), 5.25);
+  assert.equal(App.shiftedCueTime(1, -5, 1), -4);
+});
