@@ -88,6 +88,17 @@ async function launch({width = 1920, height = 1080, loopback = []} = {}) {
     await page('Input.dispatchKeyEvent', {type: 'keyUp', windowsVirtualKeyCode: code, nativeVirtualKeyCode: code});
     await sleep(80);
   }
+  // One long press: real key repeats, with or without the repeat flag.
+  async function hold(code, ms, {flagged = true, every = 100} = {}) {
+    const press = {type: 'rawKeyDown', windowsVirtualKeyCode: code, nativeVirtualKeyCode: code}, started = Date.now();
+    await page('Input.dispatchKeyEvent', press);
+    while (Date.now() - started < ms) {
+      await sleep(every);
+      await page('Input.dispatchKeyEvent', {...press, autoRepeat: flagged});
+    }
+    await page('Input.dispatchKeyEvent', {...press, type: 'keyUp'});
+    await sleep(80);
+  }
   async function move(x, y) {
     await page('Input.dispatchMouseEvent', {type: 'mouseMoved', x, y});
     await sleep(60);
@@ -124,7 +135,7 @@ async function launch({width = 1920, height = 1080, loopback = []} = {}) {
     child.kill();
     fs.rmSync(profile, {recursive: true, force: true});
   }
-  return {evaluate, waitFor, key, move, click, wheel, screenshot, open, close, externalCount: () => external, loopbackTraffic: port => Object.assign({}, local.get(port)), realStorageCount, sleep};
+  return {evaluate, waitFor, key, hold, move, click, wheel, screenshot, open, close, externalCount: () => external, loopbackTraffic: port => Object.assign({}, local.get(port)), realStorageCount, sleep};
 }
 
 module.exports = {launch, sleep};

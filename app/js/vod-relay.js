@@ -151,9 +151,10 @@
   // Canceling the old screen must never close the player's subscription.
   var warm;
   function resumeTarget(time) { return isFinite(time) && Number(time) > 30 ? Number(time) : 0; }
-  A.warmVod = function (url, seconds, callback) {
+  // origin: the listing the scan is for, see A.scanOrigin.
+  A.warmVod = function (url, seconds, callback, origin) {
     if (warm) warm.stop();
-    var job = warm = {}, timer, cancelScan, closeRelay, consumer, invalidResume, local, hit, kind, frontIndexed, diagnostics, failure, handedOff;
+    var job = warm = {}, scan = A.startScan ? A.startScan(origin) : null, timer, cancelScan, closeRelay, consumer, invalidResume, local, hit, kind, frontIndexed, diagnostics, failure, handedOff;
     // Browsing milestones keep their original stamps until a matching
     // playback claim. The list is bounded, and only that claim receives them.
     var milestones = [], milestoneSink;
@@ -213,9 +214,12 @@
         if (job.closed) return;
         if (tracks.status === 'tamam') {
           tracks.frontIndex = tracks.container === 'mp4' && frontIndexed !== false;
-          A.rememberProbe(url, tracks);
+          A.rememberProbe(url, tracks, scan);
           deliver(tracks);
-        } else deliver(null);
+        } else {
+          if (A.noteScan) A.noteScan(tracks, scan);
+          deliver(null);
+        }
       });
     }, true, seconds, function (time) {
       if (!job.closed && invalidResume) invalidResume(time);

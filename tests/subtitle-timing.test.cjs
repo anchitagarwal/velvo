@@ -7,6 +7,7 @@ const {Node, loadApp} = require('./fake-dom.cjs');
 const {script, render} = require('./subtitle-sync-fixture.cjs');
 
 const LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, OK = 13, BACK = 461, ESC = 27, STOP = 413;
+const FF = 417, RW = 412, PLAY = 415, PAUSE = 19, PLAYPAUSE = 10252, YELLOW = 405, BLUE = 406;
 const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitles', 'scrub', 'subtitle-sync', 'subtitle-timing', 'subtitle-picker', 'vod-relay', 'player', 'discovery'];
 const account = {type:'xtream', base:'fixture-provider', user:'fixture-user', pass:'fixture-password'};
 
@@ -23,7 +24,7 @@ const EVERY_SECOND = srt(Array.from({length:600}, (_, i) => [i, i + 1, 'c' + i])
 
 // probe adds to what the track reader found, null leaves it reading. relay is
 // the loopback route playback uses, if any.
-function setup({item = {}, subs = [], saved = EVERY_SECOND, queue, probe = {}, relay = null, duration = 6000} = {}) {
+function setup({item = {}, subs = [], saved = EVERY_SECOND, queue, probe = {}, relay = null, duration = 6000, patch} = {}) {
   const clock = {now:1e12}, requests = [], luna = [], progress = [];
   class XHR {
     open(method, url) { this.url = url; requests.push(this); }
@@ -41,7 +42,7 @@ function setup({item = {}, subs = [], saved = EVERY_SECOND, queue, probe = {}, r
       this.onload();
     }
   }
-  const s = loadApp({scripts:SCRIPTS, clock, globals:{XMLHttpRequest:XHR, Uint8Array}});
+  const s = loadApp({scripts:SCRIPTS, clock, patch, globals:{XMLHttpRequest:XHR, Uint8Array}});
   const {A, R, F, body} = s;
   A.creds = {...account};
   A.store.set('iptv_creds', account);
@@ -60,12 +61,15 @@ function setup({item = {}, subs = [], saved = EVERY_SECOND, queue, probe = {}, r
   const video = body.querySelector('#video'), layer = body.querySelector('.vsub-overlay');
   const seeks = [];
   let position = 0;
-  Object.defineProperty(video, 'currentTime', {get:() => position, set(value) { seeks.push(value); position = value; }});
+  Object.defineProperty(video, 'currentTime', {get:() => position, set(value) { seeks.push(value); if (o.onseek) o.onseek(value); else if (!o.ignoring) position = value; }});
   Object.assign(video, {duration, readyState:4, paused:false, mediaId:'m1', audioTracks:[]});
   const key = () => s.key();
   const at = value => { position = value; video.dispatch('timeupdate'); };
   const event = (code, extra) => { const e = {keyCode:code, defaultPrevented:false, preventDefault() { this.defaultPrevented = true; }, ...extra}; return e; };
   const o = {...s, video, layer, requests, luna, progress, seeks, clock, key, at,
+    ignoring:false, // whether the decoder ignores every seek
+    onseek:null,    // or a decoder of its own, which moves the clock with read()
+    read(value) { position = value; },
     route:() => R.top().name,
     get panel() { return body.querySelector('.subtime'); },
     get input() { return body.querySelector('.st-input'); },
@@ -1813,4 +1817,1069 @@ test('the speed correction speaks Turkish too', () => {
   assert.match(s.hint, /^Hız düzeltmeli önizleme hazır/);
   s.wait(800); s.tap(OK); s.menu();
   assert.match(s.text('sub-timing'), /0,2 sn erken.*Hız 23,976 → 25 fps/);
+});
+
+// ---- remote routing outside the timing panel
+
+const FLAGS = [{}, {repeat:true}];
+// Playing at `from` with progress already counting, and no controls shown.
+const remote = (options = {}, from = 20000) => {
+  const s = setup({duration:40000, ...options});
+  s.at(from - 0.5); s.wait(500); s.at(from); s.wait(100);
+  if (s.shown) s.tap(BACK);
+  return s;
+};
+// Only the repeats of a press carry the flag, and only on some remotes.
+const grip = (s, code, ms, extra) => { s.down(code); for (let t = 100; t <= ms; t += 100) { s.wait(100); s.down(code, extra); } s.up(code); s.wait(40); };
+const label = s => s.body.querySelector('.destination').textContent.split('   ')[1];
+const pendingSeek = s => !s.body.querySelector('.scrub-panel').classList.contains('hidden');
+const calls = (s, name) => s.video.calls.filter(call => call === name).length;
+const focus = (s, name) => { if (!s.shown) s.tap(UP); s.F.set(s.node(name)); };
+const EPISODES = [1, 2, 3, 4].map(num => ({id:10 + num, season:1, num, title:'Part ' + num, ext:'mp4'}));
+const episode = {kind:'series', id:11, seriesId:7, season:1, epNum:1, epTitle:'Part 1'};
+
+test('a held OK or Play/Pause acts once, and every distinct press counts, playing and paused', () => {
+  for (const extra of FLAGS) for (const paused of [false, true]) for (const ms of [100, 700, 3000]) {
+    const at = [!!extra.repeat, paused, ms].join(' ');
+    const start = () => { const s = remote(); if (paused) s.video.pause(); return s; };
+    const held = (s, code) => grip(s, code, ms, extra);
+    // The press that brings the controls up does no more.
+    let s = remote(); held(s, OK);
+    assert.deepEqual([s.shown, s.key(), s.video.paused], [true, 'p-play', false], at);
+    for (const name of ['p-play', 'p-seek']) {
+      s = start(); focus(s, name); held(s, OK);
+      assert.equal(s.video.paused, !paused, name + ' ' + at);
+    }
+    s = start(); held(s, PLAYPAUSE); assert.equal(s.video.paused, !paused, 'Play/Pause ' + at);
+    s = start(); s.timing(); held(s, PLAYPAUSE); assert.equal(s.video.paused, !paused, 'over timing ' + at); assert.ok(s.panel);
+    // Play and Pause keep their meaning however long they are held.
+    s = start(); held(s, PLAY); assert.equal(s.video.paused, false); held(s, PAUSE); assert.equal(s.video.paused, true);
+  }
+  for (const [code, name] of [[OK, 'p-play'], [OK, 'p-seek'], [PLAYPAUSE, 'p-play']]) for (const gap of [15, 60, 200]) {
+    const s = remote();
+    focus(s, name);
+    for (let i = 1; i <= 6; i++) { s.down(code); s.wait(15); s.up(code); s.wait(gap); assert.equal(s.video.paused, i % 2 === 1, name + ' ' + gap + ' ' + i); }
+  }
+  // Without a release, only a gap makes a press new.
+  const s = remote();
+  focus(s, 'p-play');
+  s.down(OK); s.wait(749); s.down(OK); assert.equal(s.video.paused, true);
+  s.wait(750); s.down(OK); assert.equal(s.video.paused, false);
+});
+
+test('a held OK neither chooses from the list it opened, nor skips episodes, nor restarts again', () => {
+  for (const extra of FLAGS) {
+    const list = remote({probe:{audio:[{lang:'eng', codec:'AAC'}, {lang:'hin', codec:'AAC'}]}});
+    for (const name of ['p-sub', 'p-audio']) {
+      focus(list, name); list.down(OK);
+      for (let i = 0; i < 20; i++) { list.wait(100); list.down(OK, extra); assert.equal(list.list, true, name + ' ' + i); }
+      list.up(OK);
+      list.tap(BACK); assert.equal(list.key(), name);
+    }
+    const s = remote({item:episode, queue:EPISODES});
+    focus(s, 'p-next'); grip(s, OK, 2000, extra);
+    assert.match(s.body.querySelector('.psub').textContent, /Part 2/);
+    const r = remote();
+    focus(r, 'p-restart'); grip(r, OK, 2000, extra);
+    assert.deepEqual(r.seeks, [0]);
+    // The OK that opened the player is not a press in it.
+    const o = remote();
+    o.R.go('before');
+    o.down(OK); o.R.back(); o.ready(); o.at(20000);
+    const before = calls(o, 'pause');
+    for (let i = 0; i < 20; i++) { o.wait(100); o.down(OK, extra); }
+    o.up(OK);
+    assert.equal(calls(o, 'pause'), before);
+  }
+});
+
+test('one press of a colour key changes one track', () => {
+  for (const extra of FLAGS) {
+    const s = remote({saved:null, subs:[{lang:'tur'}, {lang:'hin'}, {lang:'fra'}]});
+    const audio = s.video.audioTracks = [{language:'eng', enabled:true}, {language:'hin'}, {language:'tur'}, {language:'fra'}];
+    const active = () => audio.findIndex(track => track.enabled), chosen = () => s.luna.filter(call => call.name === 'selectTrack').length;
+    grip(s, YELLOW, 1500, extra); assert.equal(active(), 1);
+    s.tap(YELLOW); s.tap(YELLOW); assert.equal(active(), 3);
+    grip(s, BLUE, 1500, extra); assert.equal(chosen(), 1);
+    s.tap(BLUE); assert.equal(chosen(), 2);
+  }
+});
+
+test('a held OK on the ten-second buttons previews one step and confirms nothing until the next press', () => {
+  for (const extra of FLAGS) for (const paused of [false, true]) for (const [name, to] of [['p-fwd', 20010], ['p-rew', 19990]]) {
+    const at = [name, !!extra.repeat, paused].join(' '), s = remote();
+    if (paused) s.video.pause();
+    focus(s, name);
+    const plays = calls(s, 'play');
+    grip(s, OK, 3000, extra); s.wait(1000);
+    assert.equal(pendingSeek(s), true, at);
+    assert.deepEqual(s.seeks, [to], at);
+    assert.equal(calls(s, 'play'), plays, at);
+    // A held confirmation starts playback and does not pause it again.
+    grip(s, OK, 3000, extra);
+    assert.deepEqual([pendingSeek(s), s.video.paused, s.video.currentTime], [false, false, to], at);
+  }
+});
+
+test('holding FF, RW or the arrows steps from 10 s to 5 m in both directions, at any repeat rate', () => {
+  for (const [code, sign] of [[FF, 1], [RIGHT, 1], [RW, -1], [LEFT, -1]]) for (const extra of FLAGS) for (const paused of [false, true]) {
+    // [delay before repeats, repeat interval, when the first 5 m step is due]
+    for (const [delay, every, first] of [[500, 100, 8000], [100, 100, 8200], [400, 50, 8200], [500, 33, 8156], [600, 120, 8160]]) {
+      const at = [code, !!extra.repeat, paused, delay, every].join(' '), s = remote({duration:100000}, 50000);
+      if (paused) { s.video.pause(); s.tap(BACK); }
+      const saved = s.progress.length, seen = [];
+      const place = () => 50000 + sign * seen.reduce((sum, [, size]) => sum + size, 0);
+      s.down(code); seen.push([0, 10]);
+      assert.equal(label(s), (sign > 0 ? '+' : '−') + '10s', at);
+      let shown = s.body.querySelector('.destination').textContent;
+      for (let t = delay; t <= 9500; t += every) {
+        s.wait(t - (t === delay ? 0 : t - every)); s.down(code, extra);
+        const now = s.body.querySelector('.destination').textContent;
+        if (now === shown) continue;
+        shown = now;
+        const [size, text] = t >= 8000 ? [300, '5m'] : t >= 5000 ? [120, '2m'] : t >= 2500 ? [60, '1m'] : t >= 1000 ? [30, '30s'] : [10, '10s'];
+        seen.push([t, size]);
+        assert.equal(now, s.A.fmtTime(place()) + '   ' + (sign > 0 ? '+' : '−') + text, at + ' ' + t);
+      }
+      assert.equal(seen.find(([, size]) => size === 300)[0], first, at);
+      assert.equal(s.video.paused, true, at);
+      assert.equal(s.progress.length, saved, at + ': a preview saves nothing');
+      s.up(code); s.wait(500);
+      s.tap(OK);
+      assert.equal(s.video.currentTime, place(), at);
+      assert.equal(s.video.paused, false, at);
+      s.at(place() + 1); s.tap(STOP);
+      assert.deepEqual(s.progress.at(-1), ['m1', place() + 1], at);
+    }
+  }
+});
+
+test('release, reversal and a gap start over at 10 s through the remote', () => {
+  const held = code => { const s = remote({duration:200000}, 100000); s.hold(code, 9000); assert.match(label(s), /5m$/); return s; };
+  for (const [code, back, plus, minus] of [[FF, RW, '+10s', '−10s'], [RW, FF, '−10s', '+10s']]) {
+    let s = held(code); s.up(code); s.wait(50); s.down(code); assert.equal(label(s), plus);
+    s = held(code); s.up(code); s.wait(20); s.down(back); assert.equal(label(s), minus);
+    s = held(code); s.down(back); s.up(code); s.wait(100); s.down(back); assert.equal(label(s), minus, 'the late release of the other key');
+    s = held(code); s.wait(749); s.down(code); assert.match(label(s), /5m$/);
+    s = held(code); s.wait(750); s.down(code); assert.equal(label(s), plus);
+  }
+});
+
+test('a hold stops at either end, and OK, Back and STOP there keep the right place', () => {
+  for (const [code, from, end] of [[FF, 19000, 19997], [RW, 1000, 0]]) for (const paused of [false, true]) for (const [name, act, at, play] of [
+    ['OK', s => s.tap(OK), end, true], ['Back', s => s.tap(BACK), from, !paused], ['Escape', s => s.tap(ESC), from, !paused],
+    ['held Back', s => { s.hold(BACK, 2000); s.up(BACK); }, from, !paused]]) {
+    const note = [code, paused, name].join(' '), s = remote({duration:20000}, from);
+    if (paused) s.video.pause();
+    s.hold(code, 15000); s.up(code); s.wait(500);
+    assert.equal(s.video.currentTime, end, note);
+    act(s);
+    assert.deepEqual([s.video.currentTime, !s.video.paused, pendingSeek(s), s.shown, s.route()], [at, play, false, true, 'player'], note);
+    s.tap(BACK); assert.deepEqual([s.shown, s.route()], [false, 'player'], note);
+  }
+  for (const code of [FF, RW]) {
+    const s = remote(); s.hold(code, 9000); s.tap(STOP);
+    assert.equal(s.route(), 'before');
+    assert.deepEqual(s.progress.at(-1), ['m1', 20000], 'leaving during a preview saves where it began');
+  }
+});
+
+test('ignored preview seeks change neither the shown destination nor what is saved', () => {
+  for (const [code, sign] of [[FF, 1], [RW, -1]]) {
+    const s = remote();
+    s.ignoring = true;
+    s.hold(code, 3500); s.up(code); s.wait(1000);
+    assert.equal(s.body.querySelector('.frame-time').textContent, s.A.fmtTime(20000), 'the picture has not moved');
+    assert.match(label(s), /1m$/);
+    s.tap(OK);
+    assert.equal(s.video.paused, false);
+    assert.equal(Math.sign(s.seeks.at(-1) - 20000), sign);
+    s.at(20001); s.tap(STOP);
+    assert.deepEqual(s.progress.at(-1), ['m1', 20001], 'the clock, not the wish');
+  }
+});
+
+test('pointer focus: a list gives it back, a preview keeps it, and OK acts on what is hovered', () => {
+  const s = remote();
+  s.tap(UP);
+  s.handlers.mouseover({target:s.node('p-audio')});
+  s.press('p-sub');
+  s.handlers.mouseover({target:s.node('sub-online')}); assert.equal(s.key(), 'sub-online');
+  s.handlers.mouseover({target:s.node('p-play')}); assert.equal(s.key(), 'sub-online', 'covered by the list');
+  s.tap(BACK); assert.equal(s.key(), 'p-sub');
+  // Hovering during a preview moves the focus only: the next OK still confirms.
+  s.press('p-fwd'); s.handlers.mouseover({target:s.node('p-restart')});
+  s.tap(RIGHT); assert.equal(label(s), '+10s');
+  s.tap(OK);
+  assert.deepEqual([pendingSeek(s), s.video.currentTime, s.key()], [false, 20020, 'p-restart']);
+  s.press('p-fwd'); s.press('p-sub');
+  assert.deepEqual([pendingSeek(s), s.list, s.video.currentTime], [false, true, 20020], 'opening a list drops the preview');
+  s.tap(BACK); assert.deepEqual([s.list, s.shown, s.key()], [false, true, 'p-sub']);
+  s.handlers.mouseover({target:s.node('p-play')}); s.tap(OK); assert.equal(s.video.paused, true);
+});
+
+// Two different things a viewer can do reach the page as the same events.
+// OK types a digit and Back closes the keyboard, which reports it at once and
+// passes Back on late: one Back, one layer. Or OK presses Done, the keyboard
+// closes, and a new Back follows: two presses, two layers. This records what
+// Velvo does with that stream. Only the C3 can tell which one it sends.
+test('an OK release just before the keyboard closes makes the next Back a press of its own: ambiguous by design', () => {
+  const run = (release, delay) => {
+    const s = setup();
+    s.timing(); s.press('timing-field'); s.keyboard(true); s.type('12');
+    s.up(OK); s.wait(release); s.keyboard(false); s.wait(delay); s.tap(BACK);
+    return !!s.panel;
+  };
+  for (const release of [20, 200, 399]) for (const delay of [20, 200, 399, 1000]) {
+    assert.equal(run(release, delay), false, [release, delay].join(' ') + ': read as Done, then Back');
+  }
+  // Outside that window the late Back is part of the press that closed it.
+  for (const release of [400, 1000]) {
+    for (const delay of [20, 200, 399]) assert.equal(run(release, delay), true, [release, delay].join(' '));
+    assert.equal(run(release, 400), false);
+  }
+});
+
+// ---- the saved place after a cancelled preview
+
+// A preview from 101 s landed at `preview`; then Back cancels it.
+const PROGRESS = {movie:{}, episode:{item:episode, queue:EPISODES}};
+function previewed({code = FF, paused = false, duration = 6000, hold = 0, ...options} = {}) {
+  const s = setup({duration, ...options});
+  s.at(100); s.wait(500); s.at(100.5); s.wait(500); s.at(101);
+  if (paused) s.video.pause();
+  if (s.shown) s.tap(BACK);
+  if (hold) { s.hold(code, hold); s.up(code); } else s.tap(code);
+  s.wait(500);
+  return s;
+}
+// Playback from `from`, a time update every 250 ms.
+const run = (s, from, seconds) => { for (let t = 0; t <= seconds; t += 0.25) { s.at(from + t); s.wait(250); } };
+const saved = s => s.progress.at(-1)[1];
+
+test('leaving after the TV ignored the return from a cancelled preview saves the original place', () => {
+  const leave = {
+    STOP:s => s.tap(STOP), 'Back twice':s => { s.tap(BACK); s.tap(BACK); }, route:s => s.R.back(),
+    'after 5 s of playback':s => { run(s, s.video.currentTime, 5); s.tap(STOP); },
+    'paused':s => { s.tap(PAUSE); s.wait(30000); s.tap(STOP); },
+    'after a periodic save':s => { s.wait(12000); s.tap(STOP); }
+  };
+  for (const [kind, options] of Object.entries(PROGRESS)) for (const code of [FF, RW, RIGHT, LEFT]) for (const paused of [false, true]) for (const cancel of [BACK, ESC]) for (const [name, act] of Object.entries(leave)) {
+    const at = [kind, code, paused, cancel, name].join(' '), s = previewed({...options, code, paused});
+    assert.equal(s.video.currentTime, code === FF || code === RIGHT ? 111 : 91, at);
+    s.ignoring = true;
+    s.tap(cancel); act(s);
+    assert.equal(s.route(), 'before', at);
+    assert.ok(s.progress.length && s.progress.filter(([, t]) => t !== 100 && t !== 100.5).every(([, t]) => t === 101), at + ' ' + JSON.stringify(s.progress));
+  }
+});
+
+test('a cancelled preview near the end neither finishes a film nor moves on to the next episode', () => {
+  for (const [kind, options] of Object.entries(PROGRESS)) for (const play of [0, 2]) {
+    const s = previewed({...options, duration:2000, hold:15000});
+    assert.equal(s.video.currentTime, 1997);
+    s.ignoring = true;
+    s.tap(BACK); if (play) run(s, 1997, play);
+    s.tap(STOP);
+    if (kind === 'movie') assert.equal(s.A.progress.get('m1').t, 101);
+    else {
+      assert.equal(s.A.progress.get('e11').t, 101);
+      const series = s.A.progress.get('s7');
+      assert.deepEqual([series.epId, series.t, series.hidden], [11, 101, false]);
+    }
+  }
+  // An original place near the end still counts as finished.
+  const s = setup({duration:2000}); s.at(1989.5); s.wait(500); s.at(1990); s.wait(500); s.tap(RW); s.wait(500); s.ignoring = true; s.tap(BACK); s.tap(STOP);
+  assert.equal(s.A.progress.get('m1').t, 0);
+});
+
+test('a return that works, at once or late, lets progress go on from there', () => {
+  for (const code of [FF, RW]) for (const late of [0, 3000]) {
+    const s = previewed({code}), from = s.video.currentTime;
+    if (late) s.ignoring = true;
+    s.tap(BACK);
+    if (late) {
+      // Until the seek lands the old clock runs on, whether or not the TV says it is seeking.
+      s.video.seeking = code === FF; run(s, from, late / 1000); s.video.seeking = false;
+    }
+    run(s, 101, 1); s.wait(10000);
+    assert.equal(saved(s), 102, code + ' ' + late);
+    run(s, 102, 5); s.at(400); s.tap(STOP);
+    assert.equal(saved(s), 400, 'settled');
+  }
+  // Paused before the preview: it stays the original place until playback.
+  const s = previewed({paused:true}); s.tap(BACK); s.wait(12000); assert.equal(saved(s), 101);
+  s.tap(PLAY); run(s, 101, 2); s.tap(STOP); assert.equal(saved(s), 103);
+});
+
+test('after an ignored return, watching on, a confirmed seek, a restart and new media save normally again', () => {
+  const failed = options => { const s = previewed(options); s.ignoring = true; s.tap(BACK); return s; };
+  let s = failed(); run(s, 111, 29); s.wait(1); s.tap(STOP); assert.equal(saved(s), 101);
+  s = failed(); run(s, 111, 31); s.tap(STOP); assert.equal(saved(s), 142, 'half a minute in one place is watching it');
+  // A jump of the clock is not watching.
+  s = failed({code:RW}); run(s, 91, 5); run(s, 700, 1); s.tap(STOP); assert.equal(saved(s), 101);
+  // Confirmed with OK: the viewer's new place once playback moves there.
+  s = failed(); s.ignoring = false; s.tap(FF); s.wait(500); s.tap(OK); run(s, 121, 0.25); s.tap(STOP); assert.equal(saved(s), 121.25);
+  // Another preview, cancelled or left, still returns to the first place.
+  s = failed(); s.ignoring = false; s.tap(FF); s.wait(500); s.tap(STOP); assert.equal(saved(s), 101);
+  s = failed(); s.ignoring = false; s.tap(FF); s.wait(500); s.ignoring = true; s.tap(BACK); run(s, 121, 2); s.tap(STOP); assert.equal(saved(s), 101);
+  s = failed(); s.ignoring = false; s.tap(FF); s.wait(500); s.tap(BACK); run(s, 111, 2); s.tap(STOP); assert.equal(saved(s), 101);
+  // Opening a list cancels a preview like Back.
+  s = previewed(); s.ignoring = true; s.press('p-sub'); s.tap(STOP); assert.equal(saved(s), 101);
+  // Play from beginning.
+  s = failed(); s.ignoring = false; s.press('p-restart'); s.at(0); run(s, 0, 3); s.tap(STOP); assert.equal(saved(s), 3);
+  // Other media, whose place has nothing to do with it.
+  s = failed({item:episode, queue:EPISODES}); s.ignoring = false; s.press('p-next');
+  assert.equal(s.A.progress.get('e11').t, 101);
+  s.video.duration = 6000; s.at(0); s.ready(); run(s, 0, 3); s.tap(STOP);
+  assert.equal(s.A.progress.get('e12').t, 3);
+  assert.deepEqual([s.A.progress.get('s7').epId, s.A.progress.get('s7').t], [12, 3]);
+});
+
+test('a reconnect after an ignored return goes back to the original place', () => {
+  const s = previewed();
+  s.ignoring = true; s.tap(BACK); run(s, 111, 2);
+  s.ignoring = false;
+  s.video.error = {code:2}; s.video.dispatch('error'); s.video.error = null;
+  s.wait(5000); s.video.paused = false;
+  s.at(0); s.ready();
+  assert.equal(s.video.currentTime, 101);
+  run(s, 101, 2); s.tap(STOP);
+  assert.equal(saved(s), 103);
+});
+
+test('a cancelled preview during a pending resume keeps the saved place', () => {
+  for (const code of [FF, RW]) {
+    const s = setup({item:{resume:true}});
+    s.A.progress.put('m1', {type:'movie', t:3000, dur:6000}); s.tap(STOP);
+    s.R.go('player', {item:{kind:'movie', id:1, title:'Fixture', year:'2020', ext:'mp4', resume:true}});
+    const v = s.body.querySelector('#video'), from = code === FF ? 3010 : 2990;
+    let position = 0, ignoring = false;
+    Object.defineProperty(v, 'currentTime', {get:() => position, set(to) { if (!ignoring) position = to; }});
+    Object.assign(v, {duration:6000, readyState:4, paused:false, mediaId:'m2', audioTracks:[]});
+    v.dispatch('loadedmetadata'); v.dispatch('playing'); s.wait(200);
+    assert.equal(position, 3000);
+    s.tap(code); s.wait(500); assert.equal(position, from);
+    ignoring = true; s.tap(BACK);
+    for (let t = 0; t < 12; t += 0.25) { position = from + t; v.dispatch('timeupdate'); s.wait(250); }
+    s.tap(STOP);
+    assert.equal(s.A.progress.get('m1').t, 3000, String(code));
+  }
+});
+
+// Whether the C3 goes on repeating a seek key after another key is unknown.
+// If it does, those repeats start a preview of their own, as they always have.
+test('repeats of a seek key that go on after OK or Back start a new preview; after a release nothing does', () => {
+  for (const code of [OK, BACK]) for (const release of [false, true]) {
+    const s = remote();
+    s.hold(FF, 3000); if (release) s.up(FF);
+    s.tap(code); assert.equal(pendingSeek(s), false);
+    if (release) { s.wait(5000); assert.equal(pendingSeek(s), false); }
+    else { s.down(FF); assert.deepEqual([pendingSeek(s), label(s)], [true, '+10s']); }
+  }
+});
+
+// A decoder that takes 700 ms per seek, reads back the target at once and
+// ignores another seek meanwhile. readback is what it reports after that one:
+// still its own target, the ignored one, or the place before the seek all along.
+function slowDecoder(s, readback) {
+  s.onseek = to => {
+    if (s.video.seeking) { if (readback === 'ignored target') s.read(to); return; }
+    s.video.seeking = true;
+    if (readback !== 'old place') s.read(to);
+    s.landing = to;
+    s.context.setTimeout(() => { s.read(to); s.video.seeking = false; s.video.dispatch('seeked'); s.video.dispatch('timeupdate'); }, 700);
+  };
+}
+const READBACKS = ['own target', 'ignored target', 'old place'];
+// FF or RW for 3 s from 1001 s, then Back 20 ms after the last preview seek
+// left, 180 ms after the release.
+function cancelledInFlight(readback, {code = FF, options = {}, cancel = BACK} = {}) {
+  const s = setup(options);
+  s.at(1000); s.wait(500); s.at(1000.5); s.wait(500); s.at(1001);
+  if (s.shown) s.tap(BACK);
+  slowDecoder(s, readback);
+  s.hold(code, 3000); s.up(code);
+  const before = s.seeks.length;
+  s.wait(179); assert.equal(s.seeks.length, before);
+  s.wait(1); assert.equal(s.seeks.length, before + 1, 'the preview seek leaves 180 ms after the release');
+  s.wait(20); assert.equal(s.video.seeking, true);
+  s.tap(cancel);
+  assert.equal(pendingSeek(s), false);
+  assert.equal(s.video.paused, false);
+  assert.ok(Math.abs(s.landing - 1001) >= 100);
+  return s;
+}
+
+test('Back during a preview seek that is still running keeps the original place until playback elsewhere is deliberate', () => {
+  const land = s => { s.wait(700); assert.deepEqual([s.video.seeking, s.video.currentTime], [false, s.landing]); };
+  const exits = {STOP:s => s.tap(STOP), Back:s => { while (s.route() === 'player') s.tap(BACK); }, route:s => s.R.back()};
+  const moments = {
+    'at once':s => {}, 'with time updates before it lands':s => { for (let i = 0; i < 4; i++) { s.wait(100); s.video.dispatch('timeupdate'); } },
+    'just landed':land, 'a second later':s => { land(s); run(s, s.landing, 1); }, 'half a minute later, almost':s => { land(s); run(s, s.landing, 29); },
+    'landed, paused for a minute':s => { land(s); s.tap(PAUSE); s.wait(60000); }
+  };
+  for (const readback of READBACKS) for (const code of [FF, RW]) for (const [kind, options] of Object.entries(PROGRESS)) for (const [when, act] of Object.entries(moments)) for (const [exit, leave] of Object.entries(exits)) {
+    const s = cancelledInFlight(readback, {code, options}), at = [readback, code, kind, when, exit].join(', ');
+    act(s); leave(s);
+    assert.equal(s.route(), 'before', at);
+    assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, 1001, at);
+    if (kind === 'episode') assert.deepEqual([s.A.progress.get('s7').epId, s.A.progress.get('s7').t], [11, 1001], at);
+  }
+  for (const readback of READBACKS) for (const code of [FF, RW]) {
+    let s = cancelledInFlight(readback, {code}); land(s); run(s, s.landing, 31); s.tap(STOP);
+    assert.equal(saved(s), s.landing + 31, 'watched on from there');
+    s = cancelledInFlight(readback, {code}); land(s); s.onseek = null; s.tap(FF); s.wait(500); s.tap(OK); run(s, s.landing + 10, 1); s.tap(STOP);
+    assert.equal(saved(s), s.landing + 11, 'confirmed from there');
+    // The viewer goes back by hand.
+    s = cancelledInFlight(readback, {code}); land(s); s.onseek = null; run(s, 1001, 2); s.tap(STOP);
+    assert.equal(saved(s), 1003);
+  }
+});
+
+test('a reading of the original place before a pause or stall is no proof once the clock is elsewhere', () => {
+  // The gap brings no time update.
+  for (const hold of [0, 1000, 2000]) for (const gap of [1000, 2500, 20000, 120000]) for (const how of ['paused', 'waiting', 'silent']) {
+    const s = previewed({hold}), to = s.video.currentTime, at = [to, gap, how].join(' ');
+    assert.ok(to >= 111, at);
+    s.tap(BACK);
+    s.read(101); s.video.dispatch('timeupdate');   // read back once, not yet moving
+    if (how === 'paused') s.tap(PAUSE);
+    if (how === 'waiting') s.video.dispatch('waiting');
+    s.wait(gap);
+    if (how === 'paused') s.tap(PLAY);
+    run(s, to, 5); s.tap(STOP);
+    assert.equal(saved(s), 101, at);
+  }
+  // Half a minute between two readings elsewhere is not half a minute watched.
+  const gaps = {
+    pause:[s => s.tap(PAUSE), s => s.tap(PLAY)], buffering:[s => s.video.dispatch('waiting'), s => s.video.dispatch('playing')],
+    seek:[s => { s.video.seeking = true; s.video.dispatch('seeking'); }, s => { s.video.seeking = false; s.video.dispatch('seeked'); }], silence:[() => {}, () => {}]
+  };
+  for (const [name, [stop, go]] of Object.entries(gaps)) for (const gap of [1000, 45000]) for (const times of [1, 3]) {
+    const s = previewed(); s.ignoring = true; s.tap(BACK);
+    s.at(111); s.wait(200); s.at(111.2);
+    for (let i = 1; i <= times; i++) { stop(s); s.wait(gap); go(s); s.at(111.2 + 31 * i); }
+    s.tap(STOP);
+    assert.equal(saved(s), 101, [name, gap, times].join(' '));
+  }
+  // Nor do a pause and a gap keep a return that worked from counting.
+  const s = previewed(); s.tap(BACK); s.at(101); s.tap(PAUSE); s.wait(60000); s.tap(PLAY); run(s, 101, 1); s.tap(STOP);
+  assert.equal(saved(s), 102);
+});
+
+test('a TV that refuses the return with an error still saves the original place', () => {
+  for (const code of [FF, RW]) {
+    const s = previewed({code});
+    s.onseek = () => { throw new Error('refused'); };
+    s.tap(BACK);                         // the error stays inside
+    assert.deepEqual([pendingSeek(s), s.shown, s.route(), s.video.paused], [false, true, 'player', true]);
+    assert.equal(s.body.querySelector('.ptimes').children[0].textContent, s.A.fmtTime(s.video.currentTime), 'the bar shows where the picture is');
+    s.tap(PLAY); run(s, s.video.currentTime, 2); s.tap(STOP);
+    assert.equal(saved(s), 101);
+  }
+});
+
+test('a short sign of the return counts at once but not for good', () => {
+  const back = options => { const s = previewed(options); s.ignoring = true; s.tap(BACK); return s; };
+  for (const [code, late] of [[FF, 111.5], [RW, 91.5]]) for (const seen of [0.25, 2, 4]) for (const how of ['read', 'unread', 'paused']) {
+    const s = back({code}), at = [code, seen, how].join(' ');
+    run(s, 101, seen);
+    if (how === 'paused') { s.tap(PAUSE); s.wait(60000); s.tap(PLAY); }
+    s.read(late); if (how !== 'unread') { run(s, late, 0.5); }
+    s.tap(STOP);
+    assert.equal(saved(s), 101, at);
+  }
+  // Without such a jump the clock is saved from the first quarter second on, also while paused.
+  for (const seen of [0.25, 1, 4, 20]) for (const paused of [false, true]) {
+    const s = back(); run(s, 101, seen); if (paused) { s.tap(PAUSE); s.wait(60000); } s.tap(STOP);
+    assert.equal(saved(s), 101 + seen, seen + ' ' + paused);
+  }
+  // Also when it runs into the end within those first seconds.
+  const e = setup({item:episode, queue:EPISODES, duration:2000}); e.at(1996.5); e.wait(500); e.at(1997); e.tap(RW); e.wait(500); e.tap(BACK);
+  run(e, 1997, 3); e.video.ended = true; e.video.dispatch('ended');
+  assert.deepEqual([e.A.progress.get('e11').t, e.A.progress.get('s7').epId], [2000, 12]);
+  // A preview cancelled after that began where playback had got to.
+  const s = back(); run(s, 101, 3); s.ignoring = false; s.tap(FF); s.wait(500); s.ignoring = true; s.tap(BACK); run(s, 114, 2); s.tap(STOP);
+  assert.equal(saved(s), 104);
+});
+
+test('playback that goes on from a missed rewind never counts as the return, whatever interrupts it', () => {
+  for (const until of [92, 96.5, 98]) for (const stop of [s => s.tap(PAUSE), s => s.video.dispatch('waiting'), s => { s.video.dispatch('seeking'); s.video.dispatch('seeked'); }, () => {}]) for (const read of [true, false]) {
+    const s = previewed({code:RW}); s.ignoring = true; s.tap(BACK);
+    if (read) run(s, 91, until - 91); else { s.wait((until - 91) * 1000); s.read(until); }
+    stop(s); s.wait(500); s.tap(PLAY);
+    run(s, until + 0.25, 0.5); s.tap(STOP);
+    assert.equal(saved(s), 101, [until, read].join(' '));
+  }
+});
+
+test('half a minute elsewhere takes half a minute, however fast the clock claims to run', () => {
+  for (const [step, every] of [[1.25, 250], [0.5, 250], [3, 1000], [1.9, 1000], [31, 250]]) {
+    const s = previewed(); s.ignoring = true; s.tap(BACK);
+    for (let i = 0; i * every < 29000; i++) { s.at(111 + i * step); s.wait(every); }
+    s.tap(STOP);
+    assert.equal(saved(s), 101, step + ' per ' + every);
+  }
+  // Readings a second apart, or a clock slightly fast, still get there.
+  for (const [step, every] of [[1, 1000], [0.252, 250]]) {
+    const s = previewed(); s.ignoring = true; s.tap(BACK);
+    let t = 111; for (let i = 0; i * every <= 32000; i++) { s.at(t); s.wait(every); t += step; }
+    s.tap(STOP); assert.equal(saved(s), s.video.currentTime);
+  }
+});
+
+test('after an ignored return, a place chosen with OK is saved once the TV is there', () => {
+  // FF at 1001, Back while its seek runs, FF and OK before it lands.
+  const chosen = (readback, options) => {
+    const s = setup(options); s.at(1000); s.wait(500); s.at(1000.5); s.wait(500); s.at(1001);
+    if (s.shown) s.tap(BACK);
+    slowDecoder(s, readback);
+    s.down(FF); s.wait(40); s.up(FF); s.wait(200); assert.equal(s.video.seeking, true);
+    s.tap(BACK); s.tap(FF); s.tap(OK);
+    assert.equal(pendingSeek(s), false); assert.equal(s.video.seeking, true);
+    return s;
+  };
+  for (const readback of READBACKS) for (const [kind, options] of Object.entries(PROGRESS)) for (const seconds of [null, 0, 2, 29]) {
+    const s = chosen(readback, options);
+    if (seconds !== null) { s.wait(700); assert.equal(s.video.currentTime, 1011); run(s, 1011, seconds); }
+    s.tap(STOP);
+    // Unless the TV read back the first preview, FF chose 1011 again, where that preview then landed.
+    const there = readback !== 'own target' && seconds > 0;
+    assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, there ? 1011 + seconds : 1001, [readback, kind, seconds].join(' '));
+  }
+  let s = chosen('own target'); s.wait(700); run(s, 1011, 31); s.tap(STOP); assert.equal(saved(s), 1042);
+  const failed = () => { const f = previewed(); f.ignoring = true; f.tap(BACK); return f; };
+  // Showing the place is not enough, even without a seek under way: it has to play there.
+  s = failed(); s.ignoring = false; s.tap(FF); s.wait(500); s.tap(OK); s.tap(STOP); assert.equal(saved(s), 101);
+  s = failed(); slowDecoder(s, 'own target'); s.tap(FF); s.tap(OK); s.tap(STOP); assert.equal(saved(s), 101);
+  s = failed(); slowDecoder(s, 'own target'); s.tap(FF); s.tap(OK); s.wait(700); run(s, 121, 0.25); s.tap(STOP); assert.equal(saved(s), 121.25);
+  // Refused with an error, which stays inside.
+  s = failed(); s.onseek = () => { throw new Error('refused'); }; s.tap(FF); s.tap(OK);
+  assert.deepEqual([pendingSeek(s), s.route()], [false, 'player']);
+  s.tap(PLAY); run(s, 111, 2); s.tap(STOP); assert.equal(saved(s), 101);
+  // A reconnect goes to the chosen place.
+  s = failed(); s.tap(FF); s.tap(OK); s.ignoring = false;
+  s.video.error = {code:2}; s.video.dispatch('error'); s.video.error = null; s.wait(5000); s.at(0); s.ready();
+  assert.equal(s.video.currentTime, 121);
+  // With nothing cancelled before, OK is saved at once as ever.
+  s = previewed(); s.tap(OK); s.tap(STOP); assert.equal(saved(s), 111);
+});
+
+// The ended handler belongs to restart, which asks the guard before it saves
+// or moves on. Until that is here, this puts the question where it will be.
+function asksGuard(name, source) {
+  if (name !== 'player') return source;
+  const checks = "if (!active() || P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;\n";
+  if (!/P\.scrubReturn\.acceptEnd\(v\)/.test(source)) {
+    assert.equal(source.split(checks).length, 2);
+    source = source.replace(checks, () => checks + 'if (P.scrubReturn && !(P.scrubReturn.acceptEnd && P.scrubReturn.acceptEnd(v))) return;\n');
+  }
+  return source.replace('A.screens.player = {', () => 'window.__guard = function () { return P.scrubReturn; };\nA.screens.player = {');
+}
+const guard = s => s.context.window.__guard();
+const nearEnd = props => previewed({...props, duration:2000, hold:15000, patch:asksGuard});
+// A: Back returned to 1997. B: 1997 chosen with OK after an ignored return to 101.
+const returned = props => { const s = nearEnd(props); s.tap(OK); s.at(1997); s.tap(RW); s.wait(500); s.tap(BACK); s.video.dispatch('seeked'); s.tap(PLAY); return s; };
+const confirmed = (props, seeking = true) => {
+  const s = nearEnd(props);
+  s.ignoring = true; s.tap(BACK); s.ignoring = false; s.at(1987);
+  s.tap(FF); s.wait(500); s.video.seeking = seeking; s.tap(OK); s.video.seeking = false;
+  s.video.dispatch('seeked'); s.tap(PLAY);
+  return s;
+};
+const ignored = props => { const s = nearEnd(props); s.ignoring = true; s.tap(BACK); s.video.dispatch('seeked'); s.tap(PLAY); return s; };
+const ENDS = {
+  'paused time update, pause, ended':s => { s.video.paused = true; s.video.dispatch('timeupdate'); s.video.dispatch('pause'); s.video.dispatch('ended'); },
+  'pause, ended':s => { s.video.paused = true; s.video.dispatch('pause'); s.video.dispatch('ended'); },
+  'ended alone':s => s.video.dispatch('ended'),
+  'playing time update, ended':s => { s.video.dispatch('timeupdate'); s.video.ended = true; s.video.dispatch('ended'); }
+};
+const finish = (s, end) => { if (end !== ENDS['playing time update, ended']) s.video.ended = true; end(s); s.wait(3000); };
+const part = s => s.body.querySelector('.psub').textContent;
+
+test('an end reached by playback from the intended place completes the film or episode', () => {
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const [name, start] of [['A', returned], ['B', confirmed], ['B, already there', p => confirmed(p, false)]]) for (const [how, end] of Object.entries(ENDS)) {
+    // The last reading may be the end, or up to a second before it, and the end a little off the duration.
+    for (const [seconds, at] of [[3, 2000], [2.75, 2000], [2, 2000], [2.75, 1999.8], [3, 2000.1]]) {
+      const s = start(props), note = [kind, name, how, seconds, at].join(', ');
+      run(s, 1997, seconds); if (seconds === 2) s.wait(750); s.read(at);
+      finish(s, end);
+      if (kind === 'movie') { assert.equal(s.route(), 'before', note); assert.equal(s.A.progress.get('m1').t, 0, note); }
+      else {
+        assert.match(part(s), /Part 2/, note);
+        assert.deepEqual([s.A.progress.get('e11').t, s.A.progress.get('s7').epId], [2000, 12], note);
+      }
+    }
+  }
+});
+
+test('an end that playback did not reach completes nothing, saves the original place and stays put', () => {
+  const pause = s => { s.tap(PAUSE); s.wait(20000); s.tap(PLAY); };
+  const seek = s => { s.video.seeking = true; s.video.dispatch('seeking'); s.wait(5000); s.video.seeking = false; s.video.dispatch('seeked'); };
+  const cases = {
+    'B, the seek was ignored':[confirmed, s => run(s, 1987, 1)],
+    'B, no reading at all':[confirmed, () => {}],
+    'B, a reading that does not move':[confirmed, s => { for (let i = 0; i < 40; i++) { s.at(1997); s.wait(250); } }],
+    'B, moves, then stands still':[confirmed, s => { run(s, 1997, 0.5); for (let i = 0; i < 40; i++) { s.at(1997.5); s.wait(250); } }],
+    'B, moves, then silence':[confirmed, s => { run(s, 1997, 0.5); s.wait(20000); }],
+    'B, read back only while seeking':[confirmed, s => { s.video.seeking = true; run(s, 1997, 3); s.video.seeking = false; }],
+    'A, the return was ignored':[ignored, s => run(s, 101, 1)],
+    'the return was ignored and the preview played out':[ignored, s => run(s, 1997, 3)],
+    'late jumps of a second':[confirmed, s => { s.at(1997); s.wait(250); s.at(1998); s.wait(250); s.at(1999); s.wait(250); }]
+  };
+  for (const seconds of [0.25, 0.5, 1.5]) for (const [name, act] of [['leap', () => {}], ['pause', pause], ['seek', seek], ['buffering', s => { s.video.dispatch('waiting'); s.wait(5000); }]]) {
+    cases['B, ' + seconds + ' s, then ' + name] = [confirmed, s => { run(s, 1997, seconds); act(s); }];
+  }
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const [name, [start, act]] of Object.entries(cases)) for (const [how, end] of Object.entries(ENDS)) {
+    const s = start(props), note = [kind, name, how].join(', '), key = kind === 'movie' ? 'm1' : 'e11';
+    const from = s.progress.length;
+    act(s); s.read(2000); finish(s, end);
+    assert.equal(s.route(), 'player', note);
+    assert.ok(guard(s), note);
+    if (kind === 'episode') assert.doesNotMatch(part(s), /Part 2/, note);
+    s.wait(12000); s.tap(STOP);
+    assert.equal(s.A.progress.get(key).t, 101, note);
+    if (kind === 'episode') assert.equal(s.A.progress.get('s7').epId, 11, note);
+    assert.ok(s.progress.slice(from).every(([, t]) => t === 101), note + ': nothing else was saved on the way');
+  }
+});
+
+test('nothing near the end is credited while the place chosen there is unsettled', () => {
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const seeking of [true, false]) for (const seconds of [0, 0.25, 0.5, 2.5]) for (const leave of ['STOP', 'periodic', 'late']) {
+    const s = confirmed(props, seeking), note = [kind, seeking, seconds, leave].join(', '), from = s.progress.length;
+    run(s, 1997, seconds);
+    if (leave === 'late') { s.at(2000); s.wait(250); s.at(2000); }
+    if (leave !== 'STOP') { s.wait(10000); assert.ok(s.progress.length > from, note); }
+    s.tap(STOP);
+    assert.ok(s.progress.slice(from).every(([, t]) => t === 101), note + JSON.stringify(s.progress.slice(from)));
+  }
+  // Five seconds from the chosen place settle it, here as elsewhere.
+  const s = confirmed(PROGRESS.movie); s.video.duration = 2010; run(s, 1997, 6); assert.equal(guard(s), null); s.tap(STOP);
+  assert.equal(s.A.progress.get('m1').t, 0);
+});
+
+test('only the current guard answers, only at an end of its own source, and asking changes nothing else', () => {
+  let s = confirmed(PROGRESS.episode); run(s, 1997, 3);
+  const first = guard(s), length = s.progress.length, seeks = s.seeks.length, played = s.video.calls.length;
+  assert.equal(first.acceptEnd(s.video), false, 'not ended');
+  s.video.ended = true;
+  assert.equal(first.acceptEnd({duration:2000, currentTime:2000, ended:true}), false, 'another element');
+  for (const [name, value] of [['error', {code:3}], ['seeking', true]]) { s.video[name] = value; assert.equal(first.acceptEnd(s.video), false, name); s.video[name] = null; }
+  s.read(1997.5); assert.equal(first.acceptEnd(s.video), false, 'not at the end'); s.read(NaN); assert.equal(first.acceptEnd(s.video), false); s.read(2000);
+  assert.equal(guard(s), first);
+  assert.equal(first.acceptEnd(s.video), true); assert.equal(guard(s), null);
+  assert.equal(first.acceptEnd(s.video), false, 'once');
+  assert.deepEqual([s.progress.length, s.seeks.length, s.video.calls.length, s.route()], [length, seeks, played, 'player']);
+  // Left over from the previous episode, it neither accepts nor clears the next one's.
+  s = confirmed(PROGRESS.episode); run(s, 1997, 3);
+  const old = guard(s); s.press('p-next'); assert.equal(guard(s), null);
+  s.video.duration = 2000; s.at(0); s.ready(); run(s, 500, 1); s.tap(FF); s.wait(500); s.ignoring = true; s.tap(BACK);
+  const next = guard(s); assert.ok(next && next !== old);
+  s.video.ended = true; s.read(2000);
+  assert.equal(old.acceptEnd(s.video), false); assert.equal(guard(s), next);
+  // What was seen before a reconnect says nothing about the stream after it.
+  for (const seconds of [0, 2]) {
+    s = confirmed(PROGRESS.movie, true); run(s, 1997, 1);
+    s.video.error = {code:2}; s.video.dispatch('error'); s.video.error = null; s.wait(5000); s.at(0); s.ready();
+    assert.equal(s.video.currentTime, 1998, 'goes on from where it was');
+    if (seconds) run(s, 1998, seconds);
+    s.read(2000); finish(s, ENDS['pause, ended']);
+    assert.equal(s.route(), seconds ? 'before' : 'player');
+    if (!seconds) s.tap(STOP);
+    assert.equal(s.A.progress.get('m1').t, seconds ? 0 : 101);
+  }
+});
+
+test('a new seek ends what playback had shown: a jump into the end is no arrival there', () => {
+  const jumps = {
+    'seek, end':s => { s.video.seeking = true; s.video.dispatch('seeking'); s.read(2000); s.video.seeking = false; s.video.dispatch('seeked'); },
+    'a while later':s => { s.video.seeking = true; s.video.dispatch('seeking'); s.wait(3000); s.read(2000); s.video.dispatch('timeupdate'); s.wait(700); s.video.seeking = false; s.video.dispatch('seeked'); },
+    'seeked only':s => { s.read(2000); s.video.dispatch('seeked'); },
+    'seeking flag only':s => { s.video.seeking = true; s.video.dispatch('timeupdate'); s.video.seeking = false; s.read(2000); },
+    'the old clock read back at the end of the seek':s => { s.video.seeking = true; s.video.dispatch('seeking'); s.video.seeking = false; s.video.dispatch('seeked'); s.read(2000); }
+  };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const seconds of [0.25, 1, 2, 2.5]) for (const [name, jump] of Object.entries(jumps)) for (const [how, end] of Object.entries(ENDS)) {
+    const s = confirmed(props), note = [kind, seconds, name, how].join(', ');
+    run(s, 1997, seconds); jump(s); finish(s, end);
+    assert.equal(s.route(), 'player', note); assert.ok(guard(s), note);
+    s.wait(12000); s.tap(STOP);
+    assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, 101, note);
+  }
+  // A seek to the same place costs nothing but a new look at it.
+  const s = confirmed(PROGRESS.movie); s.at(1997); s.wait(250); s.video.dispatch('seeking'); s.video.dispatch('seeked'); run(s, 1997.25, 2.75); finish(s, ENDS['pause, ended']);
+  assert.equal(s.route(), 'before');
+});
+
+test('a late first time update after the seek landed does not hide playback to the end', () => {
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const start of [returned, confirmed]) for (const late of [0.25, 1, 1.25, 1.5, 1.9]) for (const seeked of ['before', 'again', 'after a pause']) for (const [how, end] of Object.entries(ENDS)) {
+    const s = start(props), note = [kind, start.name, late, seeked, how].join(', ');
+    assert.equal(s.video.currentTime, 1997);
+    if (seeked === 'again') s.video.dispatch('seeked');
+    if (seeked === 'after a pause') { s.tap(PAUSE); s.wait(60000); s.tap(PLAY); }
+    s.wait(late * 1000); run(s, 1997 + late, 3 - late - 0.25); s.read(2000);
+    finish(s, end);
+    if (kind === 'movie') assert.equal(s.route(), 'before', note); else assert.match(part(s), /Part 2/, note);
+  }
+  // Its landing alone is not playback, however long ago, and a clock found elsewhere undoes it.
+  for (const act of [s => {}, s => s.wait(3000), s => { s.wait(250); s.at(1987.25); s.wait(250); }, s => { s.at(1997); s.tap(PAUSE); s.wait(3000); }]) for (const end of Object.values(ENDS)) {
+    const s = confirmed(PROGRESS.movie); act(s); s.read(2000); finish(s, end);
+    assert.equal(s.route(), 'player'); s.tap(STOP); assert.equal(s.A.progress.get('m1').t, 101);
+  }
+});
+
+test('a missed rewind that plays on to the original place unseen is still no return', () => {
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const first of [true, false]) for (const gap of [2500, 7000, 8000, 9000, 9900, 10400]) for (const jitter of [-0.3, 0, 0.3]) for (const saving of [true, false]) {
+    const s = previewed({...props, code:RW}), note = [kind, first, gap, jitter, saving].join(', ');
+    s.ignoring = true; s.tap(BACK);
+    if (first) s.at(91);
+    s.wait(gap); const at = 91 + gap / 1000 + jitter;
+    run(s, at, 0.5); if (saving) s.wait(10000);
+    s.tap(STOP);
+    assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, 101, note);
+  }
+  // Paused on the way, it takes no longer to tell.
+  let s = previewed({code:RW}); s.ignoring = true; s.tap(BACK); s.wait(4000); s.tap(PAUSE); s.wait(60000); s.tap(PLAY); s.wait(5000); run(s, 100, 0.5); s.tap(STOP);
+  assert.equal(saved(s), 101);
+  // Watched on for half a minute it counts, and a rewind that did return counts at once, also late or after a pause.
+  s = previewed({code:RW}); s.ignoring = true; s.tap(BACK); run(s, 91, 31); s.tap(STOP); assert.equal(saved(s), 122);
+  for (const wait of [0, 1500]) for (const paused of [false, true]) {
+    s = previewed({code:RW, paused}); s.tap(BACK);
+    if (paused) { s.wait(60000); s.tap(PLAY); }
+    s.wait(wait); run(s, 101 + wait / 1000, 0.25); s.tap(STOP);
+    assert.equal(saved(s), 101.25 + wait / 1000);
+  }
+});
+
+test('the end is reached only at the pace of playback, up to its last second', () => {
+  const still = (s, at, ms) => { for (let t = 0; t < ms; t += 250) { s.wait(250); s.at(at); } };
+  const leaps = {
+    'at once':s => s.read(2000), 'read while playing':s => s.at(2000), 'read, then a second there':s => { s.at(2000); s.wait(1000); },
+    'read, then read again':s => { s.at(2000); still(s, 2000, 1000); },
+    'after a pause':s => { s.tap(PAUSE); s.wait(5000); s.read(2000); }, 'after standing still':s => { still(s, 1999, 1500); s.read(2000); },
+    'after standing still, read':s => { still(s, 1999, 1500); s.at(2000); }
+  };
+  const until = (s, end) => { for (let t = 1997; ; t += 0.25) { s.at(t); if (t >= end) return; s.wait(250); } };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const start of [returned, confirmed]) for (const [how, end] of Object.entries(ENDS)) {
+    for (const [name, leap] of Object.entries(leaps)) {
+      const s = start(props), note = [kind, start.name, how, name].join(', ');
+      until(s, 1999); leap(s); finish(s, end);
+      assert.equal(s.route(), 'player', note); assert.ok(guard(s), note);
+      if (kind === 'episode') assert.doesNotMatch(part(s), /Part 2/, note);
+    }
+    // The same last second, played: unread, with a little jitter, after a pause or a stall.
+    for (const go of [s => s.wait(1000), s => s.wait(800), s => { s.tap(PAUSE); s.wait(5000); s.tap(PLAY); s.wait(1000); }, s => { still(s, 1999, 1500); s.wait(1000); },
+      s => { for (const [ms, t] of [[230, 1999.3], [270, 1999.45], [240, 1999.8], [260, 2000]]) { s.wait(ms); s.at(t); } }]) {
+      const s = start(props); until(s, 1999); go(s); s.read(2000); finish(s, end);
+      if (kind === 'movie') assert.equal(s.route(), 'before', String(go)); else assert.match(part(s), /Part 2/, String(go));
+    }
+  }
+});
+
+test('a chosen place that only shows for a moment, or is lost again, is not saved', () => {
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const paused of [false, true]) for (const seen of [0, 0.25, 0.5]) for (const periodic of [false, true]) for (const back of [111, 1997]) {
+    const s = previewed(props), key = kind === 'movie' ? 'm1' : 'e11', from = s.progress.length;
+    s.ignoring = true; s.tap(BACK); if (paused) s.tap(PAUSE); s.ignoring = false;
+    s.tap(FF); s.wait(500); s.tap(OK);
+    assert.equal(s.video.currentTime, 121);
+    if (seen) run(s, 121, seen);
+    s.read(back); if (periodic) { run(s, back, 1); s.wait(10000); } s.tap(STOP);
+    assert.equal(s.A.progress.get(key).t, 101, [kind, paused, seen, periodic, back].join(' '));
+    assert.ok(s.progress.slice(from).every(([, t]) => t === 101));
+  }
+  // Chosen from the original place after a late return, lost to the preview's near end.
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const lost of [true, false]) {
+    const s = ignored(props);
+    s.ignoring = false; s.at(101); s.tap(FF); s.wait(500); s.tap(OK); run(s, 111, 0.5); if (lost) s.read(1997); s.tap(STOP);
+    assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, lost ? 101 : 111.5);
+    if (kind === 'episode') assert.equal(s.A.progress.get('s7').epId, 11);
+  }
+  // Played on, it settles like any other.
+  const s = previewed(); s.ignoring = true; s.tap(BACK); s.ignoring = false; s.tap(FF); s.wait(500); s.tap(OK); run(s, 121, 6); s.at(700); s.tap(STOP);
+  assert.equal(saved(s), 700);
+});
+
+test('Back from a preview that moved nothing, or hardly, does not hold up the end', () => {
+  const at = (from, props) => { const s = setup({...props, duration:2000, patch:asksGuard}); s.at(from - 0.5); s.wait(500); s.at(from); if (s.shown) s.tap(BACK); return s; };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const from of [1997, 1996.95, 1996.5, 1996.2, 1995]) for (const paused of [false, true]) for (const twice of [false, true]) for (const [how, end] of Object.entries(ENDS)) {
+    const s = at(from, props), note = [kind, from, paused, twice, how].join(', ');
+    if (paused) s.video.pause();
+    const seeks = s.seeks.length;
+    for (let i = 0; i <= twice; i++) { s.tap(FF); s.wait(500); s.tap(BACK); }
+    if (from >= 1996.95) assert.equal(s.seeks.length, seeks, note);
+    assert.equal(s.video.paused, paused, note); assert.equal(s.video.currentTime, from, note);
+    if (paused) s.tap(PLAY);
+    for (let t = from; t < 2000; t += 0.25) { s.at(t); s.wait(250); }
+    s.read(2000); finish(s, end);
+    if (kind === 'movie') assert.equal(s.route(), 'before', note); else assert.match(part(s), /Part 2/, note);
+  }
+  // Left before the preview was asked for: nothing moved. A late one is still caught.
+  let s = previewed(); s.tap(OK); run(s, 111, 1); const seeks = s.seeks.length;
+  s.tap(FF); s.tap(BACK); assert.equal(s.seeks.length, seeks); run(s, 112, 1); s.tap(STOP); assert.equal(saved(s), 113);
+  s = at(1990, PROGRESS.movie); s.tap(RW); s.tap(BACK); run(s, 1990, 1); s.read(1980); s.tap(STOP); assert.equal(s.progress.at(-1)[1], 0);
+  // It opens no way past an earlier return still missing, nor past a seek under way.
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const flying of [false, true]) {
+    s = ignored(props); if (flying) s.video.seeking = true;
+    s.tap(FF); s.wait(500); s.tap(BACK); s.video.seeking = false;
+    assert.equal(s.video.currentTime, 1997);
+    run(s, 1997, 2.75); s.read(2000); finish(s, ENDS['pause, ended']);
+    assert.equal(s.route(), 'player'); s.tap(STOP);
+    assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, 101);
+  }
+});
+
+test('a landing that has to buffer first still counts once playback moves on from it', () => {
+  // Before seeked is reported: the picture is there, but not enough data to play.
+  const buffered = {
+    A:props => { const s = nearEnd(props); s.tap(OK); s.at(1997); s.tap(RW); s.wait(500); s.tap(BACK); s.video.readyState = 2; return s; },
+    B:props => { const s = nearEnd(props); s.ignoring = true; s.tap(BACK); s.ignoring = false; s.at(1987); s.tap(FF); s.wait(500); s.video.seeking = true; s.tap(OK); s.video.seeking = false; s.video.readyState = 2; return s; }
+  };
+  const plays = (s, ms = 500) => { s.video.dispatch('seeked'); s.wait(ms); s.video.dispatch('timeupdate'); s.video.readyState = 4; s.video.dispatch('playing'); };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const [name, start] of Object.entries(buffered)) for (const [how, end] of Object.entries(ENDS)) {
+    for (const [buffering, first] of [[500, 1.25], [20000, 1.25], [500, 0.25], [500, 1.9]]) {
+      const s = start(props), note = [kind, name, how, buffering, first].join(', ');
+      plays(s, buffering); s.wait(first * 1000); s.at(1997 + first);
+      if (first === 0.25) { s.wait(1250); s.at(1998.5); s.wait(1500); } else s.wait(3000 - first * 1000);
+      s.read(2000); finish(s, end);
+      if (kind === 'movie') assert.equal(s.route(), 'before', note); else assert.match(part(s), /Part 2/, note);
+    }
+    // The buffering itself is no playback, and the landing alone proves nothing.
+    for (const [what, act] of Object.entries({
+      'never played':s => { s.video.dispatch('seeked'); s.wait(20000); }, 'played, no reading':s => { plays(s); s.wait(200); },
+      'one reading, then a leap':s => { plays(s); s.wait(1250); s.at(1998.25); }, 'found elsewhere':s => { plays(s); s.wait(250); s.at(1987.25); s.wait(1750); }
+    })) {
+      const s = start(props); act(s); s.read(2000); finish(s, end);
+      assert.equal(s.route(), 'player', [kind, name, how, what].join(', '));
+      if (kind === 'episode') assert.doesNotMatch(part(s), /Part 2/);
+      s.tap(STOP); if (name === 'B') assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, 101);
+    }
+  }
+});
+
+test('Back before any preview was asked for changes no guard: none is set and an earlier one stays', () => {
+  const at = (from, props) => { const s = setup({...props, duration:2000, patch:asksGuard}); s.at(from - 0.5); s.wait(500); s.at(from); if (s.shown) s.tap(BACK); return s; };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const code of [FF, RW]) for (const times of [1, 3]) for (const [how, end] of Object.entries(ENDS)) {
+    const s = at(1999.8, props), note = [kind, code, times, how].join(', '), seeks = s.seeks.length;
+    for (let i = 0; i < times; i++) { s.down(code); s.wait(20); s.up(code); s.down(BACK); s.up(BACK); }
+    assert.equal(s.seeks.length, seeks, note); assert.equal(guard(s), null, note);
+    s.wait(200); s.read(2000); finish(s, end);
+    if (kind === 'movie') assert.equal(s.route(), 'before', note); else assert.match(part(s), /Part 2/, note);
+  }
+  // A preview the TV ignored, refused or has not finished did ask, whatever the clock reads.
+  const asked = {
+    ignored:s => { s.onseek = () => {}; }, refused:s => { s.onseek = () => { throw new Error('refused'); }; },
+    'in flight':s => { s.onseek = () => { s.video.seeking = true; }; }
+  };
+  for (const [name, act] of Object.entries(asked)) {
+    const s = at(1000, PROGRESS.movie); act(s);
+    s.down(FF); s.up(FF); try { s.wait(500); } catch (e) { assert.match(e.message, /refused/); }
+    s.tap(BACK);
+    assert.equal(s.video.currentTime, 1000); assert.ok(guard(s), name);
+    s.video.seeking = false; run(s, 1010, 1); s.tap(STOP);
+    assert.equal(s.A.progress.get('m1').t, 1000, name + ': a late landing');
+  }
+  // An unrelated seek under way, or a clock that ran on, is no such press either.
+  for (const act of [s => { s.video.seeking = true; }, s => s.read(1000.3)]) {
+    const s = at(1000, PROGRESS.movie); s.down(FF); act(s); s.down(BACK); assert.ok(guard(s));
+  }
+  // The earlier guard keeps its place and what it has seen.
+  let s = ignored(PROGRESS.movie), before = guard(s);
+  s.tap(FF); s.down(BACK); s.up(BACK); assert.equal(guard(s), before); run(s, 1997, 1); s.tap(STOP);
+  assert.equal(s.A.progress.get('m1').t, 101);
+  s = confirmed(PROGRESS.movie); run(s, 1997, 1.75); before = guard(s);
+  s.down(FF); s.up(FF); s.down(BACK); s.up(BACK); assert.equal(guard(s), before); s.wait(250); run(s, 1999, 0.75); s.read(2000); finish(s, ENDS['pause, ended']);
+  assert.equal(s.route(), 'before');
+});
+
+test('OK or Back that needs no seek starts from the picture already there, but only playback proves it', () => {
+  const starts = {
+    // Chosen where the preview has landed, after an ignored return to 101.
+    OK:props => { const s = ignored(props); s.ignoring = false; s.at(1987); s.tap(FF); s.wait(500); return [s, OK]; },
+    // Back where the TV ignored the preview: the clock never left 1997.
+    Back:props => { const s = nearEnd(props); s.tap(OK); s.at(1997); s.ignoring = true; s.tap(RW); s.wait(500); return [s, BACK]; }
+  };
+  const go = (s, code, ready, ms = 500) => {
+    s.video.readyState = ready; if (ready < 3) s.video.dispatch('seeked');
+    const seeks = s.seeks.length;
+    s.down(code); s.up(code);
+    assert.equal(s.seeks.length, seeks, 'no seek of its own'); assert.equal(s.video.currentTime, 1997); assert.ok(guard(s));
+    if (ready < 3) { s.wait(ms); s.video.readyState = 4; s.video.dispatch('playing'); }
+  };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const [name, start] of Object.entries(starts)) for (const ready of [2, 4]) for (const [how, end] of Object.entries(ENDS)) {
+    const note = [kind, name, ready, how].join(', '), key = kind === 'movie' ? 'm1' : 'e11';
+    for (const first of [0.25, 1.25, 1.9]) {
+      const [s, code] = start(props); go(s, code, ready, 20000);
+      s.wait(first * 1000); s.at(1997 + first);
+      if (first < 1) { s.wait(1250); s.at(1998.5); s.wait(1500); } else s.wait(3000 - first * 1000);
+      s.read(2000); finish(s, end);
+      if (kind === 'movie') assert.equal(s.route(), 'before', note + first); else assert.match(part(s), /Part 2/, note + first);
+    }
+    const refused = {
+      'nothing played':s => {}, 'no reading':s => s.wait(3000), 'a leap':s => { s.wait(1250); s.at(1998.25); }, 'a leap read':s => { s.wait(1250); s.at(1998.25); s.at(2000); },
+      'a seek to the end':s => { s.wait(1250); s.at(1998.25); s.video.seeking = true; s.video.dispatch('seeking'); s.wait(1750); s.read(2000); s.video.seeking = false; s.video.dispatch('seeked'); },
+      'lost again':s => { s.wait(250); s.at(1987.25); s.wait(2750); }, 'lost after moving':s => { run(s, 1997, 0.5); s.at(1987.75); s.wait(2000); }
+    };
+    for (const [what, act] of Object.entries(refused)) {
+      const [s, code] = start(props), from = s.progress.length; go(s, code, ready); act(s); s.read(2000); finish(s, end);
+      assert.equal(s.route(), 'player', note + what); if (kind === 'episode') assert.doesNotMatch(part(s), /Part 2/);
+      s.wait(10000); s.tap(STOP);
+      if (name === 'OK') { assert.equal(s.A.progress.get(key).t, 101, note + what); assert.ok(s.progress.slice(from).every(([, t]) => t === 101), note + what); }
+    }
+  }
+  // Until it moves, the earlier place is what is saved. In flight, ignored or refused, nothing has landed to start from.
+  let [s] = starts.OK(PROGRESS.movie); go(s, OK, 4); assert.deepEqual([guard(s).origin, guard(s).start, guard(s).returned], [101, 1997, false]); s.tap(STOP);
+  assert.equal(s.A.progress.get('m1').t, 101);
+  for (const act of [s => { s.video.seeking = true; }, s => { s.read(1987); s.ignoring = true; }, s => { s.read(1987); s.onseek = () => { throw new Error('refused'); }; }]) {
+    [s] = starts.OK(PROGRESS.movie); act(s); s.down(OK); s.up(OK);
+    assert.deepEqual([guard(s).origin, guard(s).start], [101, null]);
+  }
+});
+
+test('Back to the last second lets the title end once the rest has played, and only then', () => {
+  const near = (from, props) => { const s = setup({...props, duration:2000, patch:asksGuard}); s.at(from - 0.5); s.wait(500); s.at(from); if (s.shown) s.tap(BACK); return s; };
+  const press = (s, code) => { s.down(code); s.up(code); };
+  const seeking = s => { s.video.seeking = true; s.video.dispatch('seeking'); };
+  const seeked = s => { s.video.seeking = false; s.video.dispatch('seeked'); };
+  // Back from a preview that was asked for, FF to 1997 or RW by ten seconds: the TV ignored it, or went there and came back.
+  const asked = (s, code, from) => { const seeks = s.seeks.length; press(s, code); s.wait(500); assert.deepEqual(s.seeks.slice(seeks), [code === FF ? 1997 : from - 10]); };
+  const backs = {}, ignoredPreview = (s, code) => { s.ignoring = true; asked(s, code, s.video.currentTime); press(s, BACK); s.ignoring = false; };
+  const successful = (s, code) => {
+      s.ignoring = false;
+      asked(s, code, s.video.currentTime); assert.equal(s.video.currentTime, s.seeks.at(-1)); seeking(s); s.wait(100); seeked(s);
+      const from = s.seeks.length; s.onseek = to => { s.read(to); seeking(s); }; press(s, BACK); assert.equal(s.seeks.length, from + 1); s.onseek = null; s.wait(300); seeked(s);
+  };
+  for (const [key, code] of [['FF', FF], ['RW', RW]]) {
+    backs[key + ', ignored preview'] = s => ignoredPreview(s, code);
+    backs[key + ', successful return'] = s => successful(s, code);
+  }
+  const ended = (s, kind, note) => { if (kind === 'movie') { assert.equal(s.route(), 'before', note); assert.equal(s.A.progress.get('m1').t, 0, note); } else assert.match(part(s), /Part 2/, note); };
+  const refused = (s, kind, note) => { assert.equal(s.route(), 'player', note); assert.ok(guard(s), note); if (kind === 'episode') assert.doesNotMatch(part(s), /Part 2/, note); };
+  const pause = (s, ms) => { s.tap(PAUSE); s.wait(ms); s.down(PLAY); s.up(PLAY); };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const [name, back] of Object.entries(backs)) for (const [how, end] of Object.entries(ENDS)) {
+    for (const from of [1999.95, 1999.9, 1999.8, 1999.75, 1999.72, 1999.65, 1999.5, 1999.25, 1999]) {
+      const rest = 2000 - from, part = (s, share) => { s.wait(rest * share * 1000); return from + rest * share; };
+      const played = {
+        'read half way':s => { s.at(part(s, 0.5)); part(s, 0.5); }, 'read early':s => { s.at(part(s, 0.2)); part(s, 0.8); },
+        'read often':s => { for (let i = 1; i < 10; i++) { part(s, 0.1); s.at(from + rest * i / 10); } part(s, 0.1); },
+        // Four updates a second may leave none before the end.
+        'not read before the end':s => part(s, 1), 'slow to start':s => { s.wait(400); part(s, 1); },
+        'paused on the way':s => { s.at(part(s, 0.5)); pause(s, 5000); part(s, 0.5); },
+        'buffering first':s => { s.video.dispatch('waiting'); s.wait(5000); s.video.dispatch('playing'); s.at(part(s, 0.5)); part(s, 0.5); }
+      };
+      for (const [what, act] of Object.entries(played)) {
+        const s = near(from, props); back(s); act(s); s.read(2000); finish(s, end);
+        ended(s, kind, [kind, name, how, from, what].join(', '));
+      }
+      const leaps = {
+        'at once':s => {}, 'a tenth of it played':s => part(s, 0.1), 'part played, then a leap':s => part(s, 0.4), 'part read, then a leap':s => s.at(part(s, 0.4)),
+        'read at the end at once, then time':s => { s.at(2000); s.wait(1000); }, 'read most of the way at once, then time':s => { s.at(from + rest * 0.6); s.wait(1000); },
+        'standing still':s => { for (let i = 0; i < 8; i++) { s.wait(250); s.at(from); } },
+        'paused':s => { s.video.paused = true; s.video.dispatch('pause'); s.wait(5000); }, 'part read, then paused':s => { s.at(part(s, 0.4)); s.video.paused = true; s.video.dispatch('pause'); s.wait(5000); },
+        'buffering':s => { s.video.dispatch('waiting'); s.wait(5000); },
+        'a seek to the end':s => { s.at(part(s, 0.5)); seeking(s); s.wait(500); s.read(2000); seeked(s); s.wait(500); },
+        'a seek that read back late':s => { s.at(part(s, 0.5)); seeking(s); s.wait(500); seeked(s); },
+        'only the seeked of one':s => { s.at(part(s, 0.5)); s.read(2000); s.video.dispatch('seeked'); s.wait(500); },
+        'still seeking':s => { part(s, 1); s.video.seeking = true; }
+      };
+      for (const [what, act] of Object.entries(leaps)) {
+        const s = near(from, props); back(s); act(s); s.read(2000); finish(s, end);
+        refused(s, kind, [kind, name, how, from, what].join(', '));
+      }
+    }
+    // As Chrome played a generated film at 20 frames a second: [from, clock and ms at playing, update and ms, ms at the end].
+    for (const [from, first, update, total] of [[1999.8, 0.02, null, 187], [1999.8, 0.01, null, 196], [1999.75, 0.02, null, 236], [1999.5, 0.02, [1999.7605, 244], 486],
+      [1999.65, 0.02, [1999.9105, 244], 336], [1999.72, 0.02, null, 266], [1999.95, 0.015, null, 35]]) {
+      const s = near(from, props); s.video.pause(); back(s); s.video.dispatch('seeked'); s.wait(700);
+      s.read(from + first); s.down(PLAY); s.up(PLAY);
+      if (update) { s.wait(update[1]); s.at(update[0]); }
+      s.wait(total - (update ? update[1] : 0)); s.read(2000); finish(s, end); ended(s, kind, [kind, name, how, from, total, 'measured'].join(', '));
+    }
+    // Already at the end, playing or paused, nothing is left to play: no motion, no time or neither is no arrival.
+    for (const paused of [true, false]) for (const act of [s => {}, s => s.wait(500), s => { s.video.dispatch('seeked'); }, s => { s.down(PLAY); s.up(PLAY); s.wait(500); }]) {
+      const s = near(2000, props); if (paused) s.video.pause(); back(s); s.video.dispatch('seeked'); act(s); finish(s, end);
+      refused(s, kind, [kind, name, how, paused, 'at the end', String(act)].join(', '));
+    }
+    // An end that does not move the clock is none.
+    let s = near(1999.8, props); back(s); s.wait(500); finish(s, end); refused(s, kind, [kind, name, how, 'no motion'].join(', '));
+    // From further away the usual quarter second must be seen.
+    if (end !== ENDS['playing time update, ended']) { s = near(1998.5, props); back(s); s.wait(200); s.at(1998.7); s.wait(1300); s.read(2000); finish(s, end); refused(s, kind, [kind, name, how, 'further away'].join(', ')); }
+    s = near(1998.5, props); back(s); s.wait(250); s.at(1998.75); s.wait(1250); s.read(2000); finish(s, end); ended(s, kind, [kind, name, how, 'further away'].join(', '));
+  }
+  // Near the end without having played there from the intended place: the earlier place stays.
+  const elsewhere = {
+    'the preview of an ignored return played out':props => { const s = ignored(props); run(s, 1997, 2.5); s.at(1999.75); return s; },
+    'a leap from the place chosen with OK':props => { const s = confirmed(props); run(s, 1997, 0.5); s.at(1999.75); return s; },
+    'a place chosen with OK, only shown':props => { const s = confirmed(props); s.at(1999.75); return s; }
+  };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const [how, end] of Object.entries(ENDS)) {
+    for (const [where, start] of Object.entries(elsewhere)) for (const [name, back] of Object.entries(backs)) {
+      const s = start(props), note = [kind, how, where, name].join(', '), from = s.progress.length;
+      back(s); s.wait(125); s.at(1999.875); s.wait(125); s.read(2000); finish(s, end);
+      refused(s, kind, note); s.wait(12000); s.tap(STOP);
+      assert.equal(s.A.progress.get(kind === 'movie' ? 'm1' : 'e11').t, 101, note);
+      assert.ok(s.progress.slice(from).every(([, t]) => t === 101), note);
+    }
+    // The return itself failed: the clock goes on from the preview, or leaps from it.
+    for (const [code, to] of [[FF, 1997], [RW, 1989.8]]) for (const act of [s => run(s, to, 1999.75 - to), s => { run(s, to, 2.5); if (code === FF) s.at(1999.8); s.wait(200); }, s => s.wait((2000 - to) * 1000), s => s.wait(200)]) {
+      const s = near(1999.8, props); asked(s, code, 1999.8); s.ignoring = true; press(s, BACK); s.video.dispatch('seeked');
+      act(s); s.read(2000); finish(s, end); refused(s, kind, [kind, how, String(act)].join(', '));
+    }
+    // A return that comes late has worked all the same.
+    const late = near(1999.8, props); asked(late, RW, 1999.8); late.ignoring = true; press(late, BACK); run(late, 1989.8, 2.5); late.at(1999.8); late.wait(200); late.read(2000); finish(late, end);
+    ended(late, kind, [kind, how, 'late'].join(', '));
+    // Played there from the place chosen with OK, it is as good as any other, if no preview has moved the clock since.
+    for (const [name, back] of Object.entries(backs).filter(([name]) => /ignored/.test(name))) {
+      const s = confirmed(props); run(s, 1997, 2.5); s.at(1999.75); back(s); assert.equal(guard(s).origin, 101);
+      s.wait(125); s.at(1999.875); s.wait(125); s.read(2000); finish(s, end); ended(s, kind, [kind, how, name].join(', '));
+    }
+  }
+});
+
+test('a return to the last second also counts when its seeked reads the old clock or comes late, but no other seek does', () => {
+  const press = (s, code) => { s.down(code); s.up(code); };
+  const seeking = s => { s.video.seeking = true; s.video.dispatch('seeking'); };
+  const FROM = 1999.8;
+  // Paused, a real preview, then Back: its seek is over, but seeked is not reported yet.
+  const back = (props, code, from = FROM) => {
+    const s = setup({...props, duration:2000, patch:asksGuard}); s.at(from - 0.5); s.wait(500); s.at(from); if (s.shown) s.tap(BACK);
+    s.video.pause(); s.onseek = to => { s.read(to); seeking(s); };
+    press(s, code); s.wait(500); s.preview = s.video.currentTime; assert.notEqual(s.preview, from); s.video.seeking = false; s.video.dispatch('seeked'); s.wait(100);
+    press(s, BACK); assert.equal(s.seeks.at(-1), from); s.wait(300); s.video.seeking = false;
+    return s;
+  };
+  const play = s => { press(s, PLAY); assert.equal(s.video.paused, false); };
+  const stale = s => { s.read(s.preview); s.video.dispatch('seeked'); s.read(FROM); play(s); };
+  const late = (s, ms, at) => { play(s); s.wait(ms); s.read(at); s.video.dispatch('seeked'); };
+  const played = {
+    'A':s => { stale(s); s.wait(200); }, 'A, read on the way':s => { stale(s); s.wait(100); s.at(1999.9); s.wait(100); }, 'A, playing a little late':s => { stale(s); s.wait(187); },
+    'B':s => { late(s, 60, 1999.86); s.wait(140); }, 'B, read on the way':s => { late(s, 60, 1999.86); s.wait(70); s.at(1999.93); s.wait(70); },
+    'B, read before':s => { play(s); s.wait(50); s.at(1999.85); s.wait(50); s.read(1999.9); s.video.dispatch('seeked'); s.wait(100); }, 'B, slightly fast':s => { late(s, 60, 1999.88); s.wait(125); },
+    'B, paused after it':s => { late(s, 60, 1999.86); s.tap(PAUSE); s.wait(5000); play(s); s.wait(140); }
+  };
+  const again = s => { seeking(s); s.wait(50); s.video.seeking = false; };
+  const refused = {
+    'A, the return failed':s => { s.read(s.preview); s.video.dispatch('seeked'); play(s); s.wait(200); }, 'A, at once':s => stale(s), 'A, half':s => { stale(s); s.wait(100); },
+    'A, no playing':s => { s.read(s.preview); s.video.dispatch('seeked'); s.read(FROM); s.wait(5000); },
+    'A, then seeked at the end':s => { stale(s); s.wait(200); s.read(2000); s.video.dispatch('seeked'); }, 'A, then a seek':s => { stale(s); s.wait(100); again(s); s.wait(100); },
+    'A, then another seeked':s => { stale(s); s.wait(100); s.read(1999.9); s.video.dispatch('seeked'); s.wait(100); },
+    'B, seeked only at the end':s => { play(s); s.wait(200); s.read(2000); s.video.dispatch('seeked'); }, 'B, seeked at the end at once':s => { late(s, 0, 2000); s.wait(200); },
+    'B, leaps with seeked':s => { late(s, 60, 1999.95); s.wait(140); }, 'B, leaps after it':s => late(s, 60, 1999.86),
+    'B, seeked elsewhere':s => { late(s, 60, s.preview); s.wait(140); }, 'B, a second seeked':s => { late(s, 60, 1999.86); s.wait(60); s.read(1999.92); s.video.dispatch('seeked'); s.wait(80); },
+    'B, a new seek first':s => { play(s); s.wait(60); s.read(1999.86); again(s); s.video.dispatch('seeked'); s.wait(140); },
+    'B, a new seek, read, then its seeked':s => { play(s); s.wait(50); again(s); s.at(1999.86); s.wait(50); s.read(1999.91); s.video.dispatch('seeked'); s.wait(90); },
+    'B, a new seek after it':s => { late(s, 60, 1999.86); again(s); s.wait(140); }, 'B, still seeking':s => { play(s); s.wait(60); s.video.seeking = true; s.video.dispatch('seeked'); s.wait(140); s.video.seeking = false; }
+  };
+  for (const [kind, props] of Object.entries(PROGRESS)) for (const code of [FF, RW]) for (const [how, end] of Object.entries(ENDS)) {
+    for (const [what, act] of Object.entries(played)) {
+      const s = back(props, code), note = [kind, code, how, what].join(', '); act(s); s.read(2000); finish(s, end);
+      if (kind === 'movie') assert.equal(s.route(), 'before', note); else assert.match(part(s), /Part 2/, note);
+    }
+    for (const [what, act] of Object.entries(refused)) {
+      const s = back(props, code), note = [kind, code, how, what].join(', '); act(s); s.read(2000); finish(s, end);
+      assert.equal(s.route(), 'player', note); assert.ok(guard(s), note); if (kind === 'episode') assert.doesNotMatch(part(s), /Part 2/, note);
+    }
+  }
+  // Further from the end a late seeked starts a new look, as before.
+  const s = back(PROGRESS.movie, RW, 1000); play(s); run(s, 1000, 0.5); assert.equal(guard(s).returned, true);
+  s.video.dispatch('seeked'); assert.deepEqual([guard(s).returned, guard(s).start], [false, 1000.5]);
 });

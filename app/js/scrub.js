@@ -8,6 +8,7 @@
     var target = null, key, start, last, advanced, previewAt, resume;
     var timer, origin, left;
     var asked, retried; // the last preview request of this hold
+    var attempted = false; // whether this scrub asked for any preview
     var frame = panel.querySelector('.frame-time');
     var label = panel.querySelector('.destination');
 
@@ -40,6 +41,7 @@
         previewAt = now;
         asked = target;
         retried = again;
+        attempted = true; // also if the request is ignored or refused
         v.currentTime = target;
       }
       frame.textContent = v.seeking ? '…' : A.fmtTime(v.currentTime);
@@ -60,6 +62,7 @@
       if (target === null) {
         origin = target = v.currentTime;
         resume = !v.paused;
+        attempted = false;
         v.pause();
         v.classList.add('scrubbing');
         previewAt = -Infinity;
@@ -88,6 +91,7 @@
       pending: function () { return target !== null; },
       origin: function () { return origin; },
       destination: function () { return target; },
+      previewAttempted: function () { return attempted; },
       ready: function () { if (target !== null) frame.textContent = A.fmtTime(v.currentTime); },
       release: function (code) {
         if (!key || key !== code) return;

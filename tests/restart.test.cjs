@@ -28,7 +28,7 @@ function setup({progress = {}, storage = {}} = {}) {
     }};
   const code = fs.readFileSync('app/js/player.js', 'utf8').replace('}(App));',
     'updateBar=labels=armHide=applyPrefs=function(){};showControls=function(key){App.controls=key;};' +
-    'App.__test={load:load,bindVideo:bindVideo,saveProgress:saveProgress,restart:restartFromBeginning,playQueue:playQueue,rememberTracks:rememberTracks,selectSub:selectSub,P:P};}(App));');
+    'App.__test={load:load,bindVideo:bindVideo,saveProgress:saveProgress,restart:restartFromBeginning,playQueue:playQueue,rememberTracks:rememberTracks,selectSub:selectSub,P:P,suspend:restartSuspend,active:restartActive};}(App));');
   vm.runInNewContext(code, {App, window:{}, document:{removeEventListener() {}}, Uint8Array, Date:{now:() => wall},
     setTimeout(fn, delay) { timers.set(++clock, {fn, delay}); return clock; }, clearTimeout(id) { timers.delete(id); }, clearInterval() {}});
   App.probe = (url, ext, cb, prepare) => { prepare('mp4', () => {}); return () => calls.push(['cancelProbe']); };
@@ -48,7 +48,8 @@ function setup({progress = {}, storage = {}} = {}) {
   Object.assign(P, {v, title:{}, sub:{}, spin:element(), pauseIcon:element(), bottom:element(), el:App.h('div', 'player')});
   App.__test.bindVideo(v);
   return {App, P, v, calls, writes, toasts, relays, choices, store, saved, timers, restart:App.__test.restart, save:App.__test.saveProgress,
-    set time(value) { position = value; }, get time() { return position; },
+    set time(value) { position = value; }, get time() { return position; }, get now() { return wall; },
+    setTimer(fn, delay) { timers.set(++clock, {fn, delay}); return clock; },
     fire(name) { events[name](); },
     wait(seconds) { wall += seconds * 1000; },
     ready() { relays.at(-1).ready('local', false, 'mp4', true); v.readyState = 4; },
@@ -1383,4 +1384,1499 @@ test('late subtitle and refused play replies are ignored for another profile or 
     assert.deepEqual(luna.map(call => call.name), change ? ['setSubtitleEnable'] : ['setSubtitleEnable', 'selectTrack'], String(change));
     assert.equal(s.App.controls, change ? null : 'p-restart', String(change));
   }
+});
+
+// A movie or a queued episode whose place is saved at 8 s, playing there.
+function playingAt(kind, at = 8, resume = 300) {
+  const progress = kind === 'movie' ? {m1:{t:resume, dur:600}} :
+    {e11:{t:resume, dur:600}, s5:{type:'series', id:5, epId:11, t:resume, dur:600}};
+  const s = setup({progress});
+  s.v.ended = false;
+  if (kind === 'series') {
+    s.P.queue = [{id:11, season:1, num:1, title:'One', ext:'mp4'}, {id:12, season:1, num:2, title:'Two', ext:'mp4'}];
+    s.P.qi = 0;
+  }
+  if (kind === 'movie') startMovie(s); else startEpisode(s, {resume:true});
+  s.advance(resume + 1);                 // resume verified
+  s.time = at;
+  s.save(false);
+  return s;
+}
+// Native timeupdates that keep reporting the same position.
+function frozen(s, at, readings = 40) {
+  for (let i = 0; i < readings; i++) { s.wait(0.25); s.time = at; s.fire('timeupdate'); }
+}
+const place = (s, kind) => kind === 'movie' ? s.saved.m1.t : s.saved.e11.t;
+
+test('a clock seen standing still earns no time for the old clock to be taken for the restart', () => {
+  const holds = {
+    // Zero read back, then reported unchanged for ten seconds.
+    zero(s) { s.restart(); frozen(s, 0); },
+    // The old clock is back but stands still, then runs on.
+    old(s) { s.restart(); frozen(s, 0, 1); frozen(s, 8); },
+    // No timeupdate at all: the events around buffering show the position.
+    waiting(s) { s.restart(); s.wait(10); s.fire('waiting'); s.fire('playing'); },
+    playing(s) { s.restart(); s.wait(10); s.fire('playing'); },
+    pause(s) { s.restart(); s.wait(10); s.v.paused = true; s.fire('pause'); s.v.paused = false; s.fire('play'); s.fire('playing'); },
+    unready(s) { s.restart(); s.wait(10); s.v.readyState = 2; s.fire('timeupdate'); s.v.readyState = 4; s.fire('playing'); },
+    // seeked long after the press, without seeking.
+    seeked(s) { s.v.ignoreSeeks = true; s.restart(); s.wait(10); s.time = 0; s.fire('seeked'); },
+    twice(s) { s.restart(); frozen(s, 0, 20); s.time = 8; s.restart(); frozen(s, 0, 20); },
+    // The reload reports zero for a while, then goes on where it was.
+    reload(s) {
+      s.restart();
+      s.v.error = {code:2}; s.fire('error'); s.runTimers(); s.v.error = null;
+      s.time = 0; s.fire('loadedmetadata'); s.fire('playing'); frozen(s, 0);
+    }
+  };
+  for (const kind of ['movie', 'series']) {
+    for (const name of Object.keys(holds)) {
+      const s = playingAt(kind), label = kind + ' ' + name;
+      const kept = s.writes.length;
+      holds[name](s);
+      for (let i = 0; i < 6; i++) s.advance(8 + i);
+      s.save(false);
+      assert.ok(s.P.restartAttempt, label);
+      s.fire('ended'); s.App.screens.player.leave();
+      assert.equal(s.writes.length, kept, label);
+      assert.equal(place(s, kind), 8, label);
+    }
+  }
+});
+
+test('a genuine restart still verifies after standing still at the beginning or at the old position', () => {
+  const starts = {
+    steady(s) { frozen(s, 0); for (const t of [0.25, 0.5]) { s.wait(0.25); s.time = t; s.fire('timeupdate'); } },
+    sparse(s) { frozen(s, 0); for (const t of [2.1, 4.1]) { s.wait(t === 2.1 ? 2.1 : 2); s.time = t; s.fire('timeupdate'); } },
+    // Buffers again at 3 s, short of verification each time it starts.
+    midway(s) { s.wait(3); s.time = 3; s.fire('timeupdate'); frozen(s, 3); s.wait(0.25); s.time = 3.25; s.fire('timeupdate'); },
+    // A clock reported in whole seconds, or read a little late.
+    steps(s) { for (const t of [0, 0, 0, 0, 1, 1, 1, 1, 2]) { s.wait(0.25); s.time = t; s.fire('timeupdate'); } },
+    // The seek lands long after the press; until then the old position is frozen or runs on.
+    late(s) { frozen(s, 8); s.time = 0; s.fire('seeked'); for (const t of [0.25, 0.5]) { s.wait(0.25); s.time = t; s.fire('timeupdate'); } },
+    lateUnannounced(s) {
+      for (let t = 8.25; t < 20; t += 0.25) { s.wait(0.25); s.time = t; s.fire('timeupdate'); }
+      for (const t of [0.2, 0.45]) { s.wait(0.25); s.time = t; s.fire('timeupdate'); }
+    },
+    // The old clock shows up once after a reading of zero, then the seek holds.
+    flicker(s) {
+      s.time = 0; s.fire('timeupdate'); s.wait(0.25); s.time = 8.25; s.fire('timeupdate');
+      for (const t of [0, 0.25]) { s.wait(0.25); s.time = t; s.fire('timeupdate'); }
+    }
+  };
+  for (const name of Object.keys(starts)) {
+    const s = playingAt('movie');
+    s.v.ignoreSeeks = /^late/.test(name);
+    s.restart();
+    const kept = s.writes.length;
+    s.save(false);
+    assert.equal(s.writes.length, kept, name);
+    starts[name](s);
+    assert.equal(s.P.restartAttempt, null, name);
+    s.save(false);
+    assert.deepEqual(s.writes.at(-1), ['m1', s.time], name);
+  }
+});
+
+test('an ended event left over from before the restart neither leaves nor starts the next episode', () => {
+  for (const kind of ['movie', 'series']) {
+    const s = playingAt(kind, 500);
+    s.restart();
+    s.fire('ended');                     // before the restart is verified
+    s.advance(0.1);
+    assert.equal(s.P.restartAttempt, null);
+    const kept = s.writes.length;
+    s.fire('ended');                     // after it, while the element plays on
+    assert.equal(count(s.calls, 'back'), 0, kind);
+    assert.equal(s.P.nextTimer, null, kind);
+    s.runTimers();
+    assert.equal(s.relays.length, 1, kind + ': nothing else loaded');
+    assert.equal(s.writes.length, kept, kind);
+    // The real end still counts.
+    s.v.ended = true; s.time = 600; s.fire('ended');
+    if (kind === 'movie') { assert.equal(count(s.calls, 'back'), 1); continue; }
+    assert.equal(s.saved.s5.epId, 12);
+    s.runTimers();
+    assert.equal(s.P.item.id, 12);
+  }
+});
+
+test('an ended event during the countdown restart is ignored, and exit stops everything', () => {
+  const s = playingAt('series', 599);
+  s.v.ended = true; s.time = 600; s.fire('ended');
+  assert.ok(s.P.nextTimer);
+  s.restart();
+  s.v.ended = false;
+  s.advance(0.1);
+  s.fire('ended');
+  s.runTimers();
+  assert.equal(s.P.item.id, 11);
+  const left = playingAt('series');
+  left.restart(); frozen(left, 0);
+  left.App.screens.player.leave();
+  const kept = left.writes.length;
+  left.v.ended = true;
+  for (const name of ['seeked', 'playing', 'timeupdate', 'waiting', 'pause', 'ended']) left.fire(name);
+  left.runTimers();
+  assert.equal(left.writes.length, kept);
+  assert.equal(left.relays.length, 1);
+  // Opened again, it resumes at the kept place.
+  assert.equal(left.saved.e11.t, 8);
+});
+
+// One interrupted connection, reconnected and playing again.
+function reconnect(s) {
+  s.v.error = {code:2}; s.fire('error'); s.runTimers(); s.v.error = null;
+  s.fire('loadedmetadata'); s.fire('playing');
+  assert.equal(s.P.recovery, null);
+}
+
+test('the old clock coming back during a restart does not renew the automatic reconnects', () => {
+  for (const unready of [false, true]) {
+    const s = playingAt('movie', 301.5);
+    reconnect(s); reconnect(s);
+    assert.equal(s.P.retryCount, 2);
+    s.restart();
+    frozen(s, 0, 2);
+    if (unready) s.v.readyState = 2;
+    s.wait(0.25); s.time = 301.75; s.fire('timeupdate');
+    assert.ok(s.P.restartAttempt);
+    assert.equal(s.P.retryCount, 2, 'no healthy playback in between');
+    const loads = count(s.calls, 'load');
+    s.v.error = {code:2}; s.fire('error'); s.runTimers();
+    assert.equal(count(s.calls, 'load'), loads, 'no third automatic reconnect');
+    assert.equal(s.App.controls, 'p-play');
+  }
+  // Thirty seconds of playback still renew them, wherever it goes on.
+  for (const from of [0, 8, 301.5]) {
+    const s = playingAt('movie', from || 301.5);
+    reconnect(s); reconnect(s);
+    s.restart();
+    frozen(s, 0, 2);
+    for (let i = 1; i <= 240; i++) { s.wait(0.25); s.time = from + i * 0.25; s.fire('timeupdate'); }
+    assert.equal(s.P.retryCount, 0, 'from ' + from);
+    assert.equal(!!s.P.restartAttempt, from > 0);
+  }
+});
+
+test('a play refused while reconnecting for a restart shows the controls, and pressing again plays', () => {
+  for (const refusal of ['throw', 'reject']) {
+    const s = playingAt('movie');
+    const play = s.v.play;
+    s.v.error = {code:2}; s.fire('error');
+    s.restart();
+    const kept = s.writes.length;
+    let reject;
+    s.v.play = function () {
+      this.paused = true;
+      if (refusal === 'throw') throw Error('play refused');
+      return {catch(fn) { reject = fn; }};
+    };
+    s.v.error = null;
+    s.runTimers();
+    if (reject) reject();
+    assert.equal(s.App.controls, 'p-play', refusal);
+    assert.equal(s.P.recovery.active, false, refusal);
+    assert.equal(s.P.spin.classList.contains('reconnecting'), false, refusal);
+    assert.equal(s.timers.size, 0, refusal + ': no further retry');
+    // Again before the metadata arrives: it plays, or says that it cannot.
+    s.App.controls = null;
+    s.restart();
+    if (reject) reject();
+    assert.equal(s.App.controls, 'p-restart', refusal);
+    assert.equal(s.P.pauseIcon.classList.contains('hidden'), false, refusal);
+    s.v.play = play;
+    const plays = count(s.calls, 'play'), loads = count(s.calls, 'load');
+    s.restart();
+    assert.equal(count(s.calls, 'play'), plays + 1, refusal);
+    assert.equal(count(s.calls, 'load'), loads, refusal + ': the same connection');
+    s.time = 0; s.fire('loadedmetadata'); s.fire('playing');
+    assert.equal(s.writes.length, kept, refusal);
+    s.advance(0.1); s.save(false);
+    assert.deepEqual(s.writes.at(-1), ['m1', 0.6], refusal);
+  }
+});
+
+test('a troubled restart keeps the exact copy, the tracks and the subtitle timing', () => {
+  const s = setup({progress:{m1:{t:300, dur:600}}, storage:alternateStore()});
+  s.v.ended = false;
+  startMovie(s);
+  s.advance(301);
+  const chosen = {subSel:1, subOffset:-1.5, subRate:1.04, offsetTrack:1, externalText:'fixture', externalLanguage:'en', timingChosen:true, manualSubtitle:true};
+  Object.assign(s.P, chosen);
+  const source = s.P.sourceItem, subtitleSource = s.P.subtitleSource;
+  const check = label => {
+    for (const key of Object.keys(chosen)) assert.equal(s.P[key], chosen[key], label + ' ' + key);
+    assert.equal(s.P.sourceItem, source, label); assert.equal(s.P.subtitleSource, subtitleSource, label);
+    assert.equal(source.id, 2, label);
+    assert.equal(s.relays.length, 1, label);
+    assert.equal(s.store.velvo_resume_sources_p1.entries.m1.id, 2, label);
+  };
+  s.restart(); frozen(s, 0); s.advance(301); check('old clock');
+  s.restart(); s.fire('waiting'); s.fire('playing'); s.fire('ended'); check('pressed again');
+  s.advance(0.1); s.fire('ended'); check('verified');
+  assert.equal(s.P.restartAttempt, null);
+});
+
+// Readings a fixed time apart, as native timeupdates report them.
+function readings(s, positions, gap = 0.25) {
+  for (const at of positions) { s.wait(gap); s.time = at; s.fire('timeupdate'); }
+}
+const running = (from, count = 12, gap = 0.25) => Array.from({length:count}, (_, i) => from + i * gap);
+
+test('the old clock returning to a start near zero after standing still never verifies the restart', () => {
+  const stale = {
+    zero(s, from) { s.restart(); frozen(s, 0); readings(s, running(from)); },
+    briefly(s, from) { s.restart(); frozen(s, 0, 2); readings(s, running(from)); },
+    origin(s, from) { s.restart(); frozen(s, from); readings(s, running(from + 0.25)); },
+    both(s, from) { s.restart(); frozen(s, 0, 20); frozen(s, from, 20); readings(s, running(from + 0.25)); },
+    zeroTwice(s, from) { s.restart(); frozen(s, 0, 20); s.restart(); frozen(s, 0, 20); readings(s, running(from)); },
+    originTwice(s, from) { s.restart(); frozen(s, from, 20); s.restart(); frozen(s, from, 20); readings(s, running(from + 0.25)); },
+    ignoredTwice(s, from) { s.restart(); frozen(s, from, 20); s.v.ignoreSeeks = true; s.restart(); readings(s, running(from + 0.25)); },
+    // Standing still again on the way.
+    again(s, from) { s.restart(); frozen(s, 0, 8); readings(s, running(from, 3)); frozen(s, from + 0.5); readings(s, running(from + 0.75)); },
+    sparse(s, from) { s.restart(); frozen(s, 0, 8); readings(s, running(from + 2, 4, 2), 2); },
+    // Nothing reported at all until the old clock runs on.
+    silent(s, from) { s.restart(); s.wait(10); readings(s, running(from)); },
+    waiting(s, from) { s.restart(); s.wait(10); s.fire('waiting'); s.fire('playing'); readings(s, running(from)); },
+    reload(s, from) {
+      s.restart(); s.v.error = {code:2}; s.fire('error'); s.runTimers(); s.v.error = null;
+      s.time = 0; s.fire('loadedmetadata'); s.fire('playing'); frozen(s, 0); readings(s, running(from));
+    }
+  };
+  for (const from of [0.1, 0.17, 0.4, 0.63, 1, 2, 3.3, 8]) {
+    for (const name of Object.keys(stale)) {
+      const s = playingAt('movie', from), kept = s.writes.length, label = from + ' ' + name;
+      stale[name](s, from);
+      assert.ok(s.P.restartAttempt, label);
+      s.save(false); s.fire('ended'); s.App.screens.player.leave();
+      assert.equal(s.writes.length, kept, label);
+      assert.equal(s.saved.m1.t, from, label);
+    }
+  }
+});
+
+test('a genuine restart verifies after standing still once the clock is seen moving short of its start', () => {
+  const verified = (s, label) => {
+    assert.equal(s.P.restartAttempt, null, label);
+    s.save(false);
+    assert.deepEqual(s.writes.at(-1), ['m1', s.time], label);
+  };
+  for (const from of [0.4, 1, 2, 8, 300]) {
+    for (const hold of [1, 3, 40]) {
+      const s = playingAt('movie', from);
+      s.restart(); frozen(s, 0, hold); readings(s, [0.25, 0.5]);
+      verified(s, from + ' after ' + hold);
+    }
+    // The seek lands late: the old position stands still or runs on first.
+    const late = playingAt('movie', from);
+    late.v.ignoreSeeks = true;
+    late.restart(); frozen(late, from); late.time = 0; late.fire('seeked'); readings(late, [0.25, 0.5]);
+    verified(late, from + ' late');
+    // The old clock came back; pressing again recovers.
+    const retry = playingAt('movie', from);
+    retry.restart(); frozen(retry, 0); readings(retry, running(from));
+    assert.ok(retry.P.restartAttempt, 'before the retry ' + from);
+    retry.restart(); frozen(retry, 0, 2); readings(retry, [0.25, 0.5]);
+    verified(retry, from + ' retry');
+  }
+  // Without standing still, elapsed time tells the two apart from any start.
+  for (const from of [0.1, 0.17, 0.4, 1]) {
+    for (const twice of [false, true]) {
+      const s = playingAt('movie', from);
+      s.restart(); if (twice) s.restart();
+      readings(s, [0.25, 0.5]);
+      verified(s, from + ' twice ' + twice);
+    }
+    const sparse = playingAt('movie', from);
+    sparse.restart(); readings(sparse, [2, 4], 2);
+    verified(sparse, from + ' sparse');
+  }
+  // From 0.1, 0.25 after standing still fits the old clock as well: the
+  // place is kept until a press whose clock does not stand still.
+  const tiny = playingAt('movie', 0.1), kept = tiny.writes.length;
+  tiny.restart(); frozen(tiny, 0); readings(tiny, running(0.25));
+  tiny.save(false);
+  assert.ok(tiny.P.restartAttempt);
+  assert.equal(tiny.writes.length, kept);
+  tiny.restart(); readings(tiny, [0.25, 0.5]);
+  verified(tiny, 'tiny retry');
+});
+
+test('a clock reported in steps verifies the restart, a jump beyond the steps does not', () => {
+  for (const from of [8, 300]) {
+    for (const every of [2, 4, 6, 8]) {
+      const s = playingAt('movie', from), step = every * 0.25;
+      s.restart();
+      readings(s, Array.from({length:60}, (_, i) => Math.floor((i + 1) / every) * step));
+      assert.equal(s.P.restartAttempt, null, from + ' step ' + step);
+      s.save(false);
+      assert.deepEqual(s.writes.at(-1), ['m1', s.time]);
+    }
+    const jump = playingAt('movie', from), kept = jump.writes.length;
+    jump.restart(); frozen(jump, 0); readings(jump, running(5));
+    jump.save(false);
+    assert.ok(jump.P.restartAttempt, 'jump from ' + from);
+    assert.equal(jump.writes.length, kept);
+  }
+});
+
+test('only seconds really played renew the automatic reconnects while a restart is pending', () => {
+  const spent = at => { const s = playingAt('movie', at); reconnect(s); reconnect(s); s.time = at; s.restart(); assert.equal(s.P.retryCount, 2); return s; };
+  const jumps = {
+    twice(s) { readings(s, [0, 100, 100.25, 135]); },
+    back(s) { readings(s, [0, 100, 0, 100, 135, 100, 170]); },
+    frozen(s) { readings(s, [0]); frozen(s, 100, 200); readings(s, [135]); },
+    paused(s) {
+      readings(s, [0, 100, 100.25]);
+      s.v.paused = true; s.fire('pause'); s.wait(60); s.v.paused = false; s.fire('playing');
+      readings(s, [135, 135.25]);
+    },
+    waiting(s) { readings(s, [0, 100, 100.25]); s.fire('waiting'); s.wait(60); s.fire('playing'); readings(s, [135, 135.25]); }
+  };
+  for (const name of Object.keys(jumps)) {
+    const s = spent(100);
+    jumps[name](s);
+    assert.ok(s.P.restartAttempt, name);
+    assert.equal(s.P.retryCount, 2, name);
+  }
+  // Thirty seconds of playback do, at the old place or at the beginning, sparse or not.
+  for (const gap of [0.25, 2]) {
+    for (const from of [0, 100]) {
+      const s = spent(100);
+      readings(s, [from]);
+      readings(s, running(from + gap, 28 / gap, gap), gap);
+      assert.equal(s.P.retryCount, 2, from + ' too early');
+      readings(s, running(from + 28 + gap, 4 / gap, gap), gap);
+      assert.equal(s.P.retryCount, 0, from + ' every ' + gap);
+      assert.equal(!!s.P.restartAttempt, from > 0);
+    }
+  }
+});
+
+test('an ended event on a live channel acts as before, whatever the element says', () => {
+  for (const ended of [false, true, undefined]) {
+    const s = setup();
+    s.App.__test.load({kind:'live', id:9, title:'Channel'});
+    s.v.ended = ended;
+    s.fire('ended');
+    assert.equal(count(s.calls, 'back'), 1, String(ended));
+  }
+});
+
+test('metadata reported at the old position is no arrival, with or without a reload', () => {
+  for (const from of [0.4, 1, 1.8, 8]) {
+    for (const reload of [false, true]) {
+      for (const pressed of [false, true]) {
+        const s = playingAt('movie', from), kept = s.writes.length, label = [from, reload, pressed].join(' ');
+        s.restart(); frozen(s, 0);
+        if (reload) { s.v.error = {code:2}; s.fire('error'); if (pressed) s.restart(); s.runTimers(); s.v.error = null; }
+        s.time = from; s.fire('loadedmetadata'); s.fire('playing');
+        readings(s, running(from + 0.25));
+        // Nor once it stood still at the beginning in between.
+        if (reload) { frozen(s, 0); readings(s, running(from)); }
+        s.save(false);
+        assert.ok(s.P.restartAttempt, label);
+        assert.equal(s.writes.length, kept, label);
+      }
+      // Media that really starts anew verifies, also from a first timestamp past zero.
+      for (const first of [0, 0.167]) {
+        const s = playingAt('movie', from);
+        s.restart(); frozen(s, 0);
+        if (reload) { s.v.error = {code:2}; s.fire('error'); s.runTimers(); s.v.error = null; }
+        s.time = first; s.fire('loadedmetadata'); s.fire('playing');
+        readings(s, running(first + 0.25, 3));
+        assert.equal(s.P.restartAttempt, null, [from, reload, first].join(' '));
+      }
+    }
+  }
+});
+
+test('a tiny tick or a reading the element cannot play from is no movement after standing still', () => {
+  const holds = {
+    tick(s) { frozen(s, 0); readings(s, [0.01]); },
+    small(s) { frozen(s, 0); readings(s, [0.05]); },
+    still(s) { frozen(s, 0.01); },
+    wobble(s) { readings(s, Array.from({length:41}, (_, i) => i % 2 * 0.01)); },
+    wideWobble(s) { readings(s, Array.from({length:41}, (_, i) => i % 2 * 0.05)); },
+    unready(s) { frozen(s, 0); s.v.readyState = 2; readings(s, [0.25]); s.v.readyState = 4; },
+    unreadyLong(s) { s.v.readyState = 2; frozen(s, 0.01); s.v.readyState = 4; s.fire('playing'); },
+    paused(s) { s.v.paused = true; frozen(s, 0.01); s.v.paused = false; s.fire('playing'); },
+    // Moved once, then stood still there.
+    midway(s) { frozen(s, 0); readings(s, [0.15]); frozen(s, 0.15); }
+  };
+  for (const from of [0.1, 0.4, 1, 2, 8]) {
+    for (const name of Object.keys(holds)) {
+      for (const first of [0, 0.25]) {
+        // Unready or paused throughout, the clock was never seen to stand
+        // still: from 0.1, a tenth of a second later is a plain start.
+        if (from === 0.1 && first === 0 && /Long|paused/.test(name) || from < 0.15 && name === 'midway') continue;
+        const s = playingAt('movie', from), kept = s.writes.length, label = [from, name, first].join(' ');
+        s.restart(); holds[name](s); readings(s, running(from + first));
+        s.save(false);
+        assert.ok(s.P.restartAttempt, label);
+        assert.equal(s.writes.length, kept, label);
+      }
+    }
+  }
+  // Movement short of the start is evidence, whatever preceded it.
+  for (const from of [0.4, 1, 2, 8]) {
+    for (const name of Object.keys(holds).filter(name => name !== 'midway')) {
+      const s = playingAt('movie', from);
+      s.restart(); holds[name](s); readings(s, [0.2, 0.45, 0.7]);
+      assert.equal(s.P.restartAttempt, null, from + ' genuine ' + name);
+    }
+  }
+});
+
+test('a restart whose old position stood still first verifies once the seek takes effect', () => {
+  for (const from of [0.4, 0.6, 1, 8]) {
+    for (const unready of [false, true]) {
+      for (const twice of [false, true]) {
+        const s = playingAt('movie', from);
+        s.restart(); if (twice) s.restart();
+        frozen(s, from);
+        if (unready) s.v.readyState = 2;
+        s.time = 0; s.fire('seeked');
+        s.v.readyState = 4; s.fire('playing');
+        readings(s, [0.25, 0.5, 0.75]);
+        assert.equal(s.P.restartAttempt, null, [from, unready, twice].join(' '));
+      }
+    }
+  }
+});
+
+test('a clock that moves slowly but steadily is not standing still', () => {
+  for (const from of [0.1, 0.4, 1, 8]) {
+    const s = playingAt('movie', from);
+    s.restart(); readings(s, Array.from({length:24}, (_, i) => (i + 1) * 0.08));
+    assert.equal(s.P.restartAttempt, null, String(from));
+  }
+});
+
+test('a first timestamp past zero verifies the restart, saves, and its real end counts', () => {
+  for (const twice of [false, true]) {
+    for (const readback of [false, true]) {
+      for (const from of [0.35, 0.5, 0.55, 0.6, 0.7, 1, 8]) {
+        const s = playingAt('movie', from), label = [from, twice, readback].join(' ');
+        s.v.seeking = !readback;         // whether the seek first reads back zero as done
+        s.restart(); if (twice) s.restart();
+        s.v.seeking = true;
+        s.fire('seeking'); s.fire('waiting');
+        s.v.seeking = false; s.time = 0.167; s.fire('timeupdate'); s.fire('seeked'); s.fire('playing');
+        readings(s, running(0.417, 3));
+        s.save(false);
+        assert.equal(s.P.restartAttempt, null, label);
+        assert.deepEqual(s.writes.at(-1), ['m1', s.time], label);
+        s.v.ended = true; s.time = 600; s.fire('ended');
+        assert.equal(count(s.calls, 'back'), 1, label);
+        // The same landing, then the old clock.
+        const stale = playingAt('movie', from), kept = stale.writes.length;
+        stale.v.seeking = !readback; stale.restart(); if (twice) stale.restart();
+        stale.v.seeking = false; stale.time = 0.167; stale.fire('timeupdate'); stale.fire('seeked'); stale.fire('playing');
+        readings(stale, running(from + 0.25)); stale.save(false);
+        assert.equal(stale.writes.length, kept, label + ' stale');
+      }
+    }
+  }
+  // The landing may read zero, and the first timestamp only show later.
+  for (const from of [0.35, 0.5, 0.6, 1]) {
+    const late = playingAt('movie', from);
+    late.restart(); readings(late, running(0.417));
+    assert.equal(late.P.restartAttempt, null, from + ' late');
+  }
+  // From 0.22, 0.167 is as likely the old place: it is kept.
+  const near = playingAt('movie', 0.22), kept = near.writes.length;
+  near.v.seeking = true; near.restart(); near.v.seeking = false;
+  readings(near, running(0.167)); near.save(false);
+  assert.equal(near.writes.length, kept);
+});
+
+test('a reading the element cannot play from interrupts the seconds that renew the reconnects', () => {
+  const gaps = {
+    unready(s) { s.v.readyState = 2; readings(s, [100]); s.wait(31); s.v.readyState = 4; },
+    unknown(s) { readings(s, [NaN]); s.wait(31); },
+    seeking(s) { s.v.seeking = true; readings(s, [100]); s.wait(31); s.v.seeking = false; }
+  };
+  for (const name of Object.keys(gaps)) {
+    const s = playingAt('movie', 100);
+    reconnect(s); reconnect(s); s.time = 100;
+    s.restart(); readings(s, [100]); gaps[name](s); readings(s, [135]);
+    assert.ok(s.P.restartAttempt, name);
+    assert.equal(s.P.retryCount, 2, name);
+    // Thirty consecutive playable seconds still do.
+    readings(s, running(135.25, 121));
+    assert.equal(s.P.retryCount, 0, name + ' played');
+  }
+});
+
+// Both automatic reconnects used, then restarted from this position.
+function spentAt(at) {
+  const s = playingAt('movie', at);
+  reconnect(s); reconnect(s); s.time = at;
+  s.restart();
+  assert.equal(s.P.retryCount, 2);
+  return s;
+}
+
+test('whichever reading completes the thirty healthy seconds renews the reconnects at once', () => {
+  for (const kind of ['movie', 'series']) for (const event of ['timeupdate', 'playing', 'ended']) for (const complete of [false, true]) {
+    const s = playingAt(kind, 100), label = [kind, event, complete].join(' ');
+    reconnect(s); reconnect(s); s.time = 100;
+    s.restart(); readings(s, running(100, 120));       // 29.75 seconds
+    assert.equal(s.P.retryCount, 2, label);
+    s.wait(0.25); s.time = complete ? 130 : 129.75; s.v.ended = false; s.fire(event);
+    assert.equal(s.P.retryCount, complete ? 0 : 2, label);
+    assert.ok(s.P.restartAttempt, label);
+    // An error right after it gets its reconnect, or none.
+    const loads = count(s.calls, 'load');
+    s.v.error = {code:2}; s.fire('error'); s.runTimers();
+    assert.equal(count(s.calls, 'load') > loads, complete, label);
+  }
+});
+
+test('a jump, a stall or an interruption starts the thirty healthy seconds anew', () => {
+  // The clock alternating between the beginning and the old place never plays on.
+  const jumps = spentAt(100);
+  readings(jumps, Array.from({length:245}, (_, i) => i % 2 ? 100 : 0));
+  assert.equal(jumps.P.retryCount, 2);
+  const loads = count(jumps.calls, 'load');
+  jumps.v.error = {code:2}; jumps.fire('error'); jumps.runTimers();
+  assert.equal(count(jumps.calls, 'load'), loads, 'no third automatic reconnect');
+  assert.equal(jumps.App.controls, 'p-play');
+
+  // Each break comes after twenty healthy seconds, playback then goes on from `to`.
+  const breaks = {
+    back:{to:100}, ahead:{to:150},
+    // Seen only by an event between two readings that would fit each other.
+    playingElsewhere:{to:120, act(s) { s.time = 0; s.fire('playing'); }},
+    seeked:{to:120, act(s) { s.fire('seeked'); }},
+    stalled:{to:120, act(s) { frozen(s, 120, 12); }},
+    waiting:{to:120, act(s) { s.fire('waiting'); s.fire('playing'); }},
+    play:{to:120, act(s) { s.fire('play'); s.fire('playing'); }},
+    ended:{to:120, act(s) { s.v.ended = true; s.fire('ended'); s.v.ended = false; s.fire('playing'); }},
+    endedElsewhere:{to:120, act(s) { s.v.ended = false; s.time = 0; s.fire('ended'); }},
+    paused:{to:120, act(s) { s.v.paused = true; s.fire('pause'); s.v.paused = false; s.fire('playing'); }},
+    unready:{to:120, act(s) { s.v.readyState = 2; readings(s, [120]); s.v.readyState = 4; }}
+  };
+  for (const name of Object.keys(breaks)) {
+    const s = spentAt(100), {to, act} = breaks[name];
+    readings(s, running(100, 81));
+    if (act) act(s);
+    readings(s, running(to + 0.25, 116));
+    assert.equal(s.P.retryCount, 2, name + ': twenty-nine seconds since');
+    readings(s, running(to + 29.25, 8));
+    assert.equal(s.P.retryCount, 0, name + ': thirty in a row');
+    assert.ok(s.P.restartAttempt, name);
+  }
+});
+
+test('tiny ticks between stalls do not make them healthy seconds', () => {
+  for (const gap of [0, 0.001, 0.01, 0.05, 0.1]) for (const tick of [0.001, 0.01, 0.05]) for (const event of ['timeupdate', 'playing']) {
+    const s = spentAt(100), label = [gap, tick, event].join(' ');
+    readings(s, running(100, 120));
+    let at = s.time;
+    for (let i = 0; i < 3; i++) {
+      readings(s, [at], 1.25);
+      at += tick; s.wait(gap); s.time = at; s.fire(event);
+    }
+    readings(s, running(at + 0.25, 4));
+    assert.equal(s.P.retryCount, 2, label);
+    const loads = count(s.calls, 'load');
+    s.v.error = {code:2}; s.fire('error'); s.runTimers();
+    assert.equal(count(s.calls, 'load'), loads, label + ': no third automatic reconnect');
+  }
+  // Short stalls that playback makes up for in between are none.
+  const s = spentAt(100);
+  let at = 100;
+  readings(s, [at]);
+  for (let i = 0; i < 16; i++) { readings(s, [at], 1.25); readings(s, running(at + 0.25, 8)); at += 2; }
+  assert.equal(s.P.retryCount, 0);
+});
+
+test('sparse, stepped and slow playback still renews the reconnects after thirty played seconds', () => {
+  // [seconds between readings, clock step, speed]
+  for (const [gap, step, speed] of [[0.25, 0, 1], [2, 0, 1], [5, 0, 1], [0.25, 1, 1], [0.25, 2, 1], [1.3, 2, 1], [0.25, 0, 1 / 3]]) {
+    const s = spentAt(100), label = [gap, step, speed].join();
+    const at = i => { const t = i * gap * speed; return 100 + (step ? Math.floor(t / step + 1e-9) * step : t); };
+    let i = 0;
+    while (i * gap * speed < 29 - gap) { readings(s, [at(i)], gap); if (i % 7 === 3) s.fire('playing'); i++; }
+    assert.equal(s.P.retryCount, 2, label + ' too early');
+    while (i * gap * speed < 36) { readings(s, [at(i)], gap); i++; }
+    assert.equal(s.P.retryCount, 0, label);
+  }
+});
+
+test('an impossible position seen by an event between two readings needs two new ones', () => {
+  for (const name of ['playing', 'waiting', 'seeked']) {
+    for (const unready of [false, true]) {
+      for (const from of [8, 100]) {
+        for (const other of [from, 0]) {
+          const s = playingAt('movie', from), label = [name, unready, from, other].join();
+          s.restart();
+          readings(s, [0.25]);
+          s.time = other;
+          if (unready) s.v.readyState = 2;
+          s.fire(name);
+          s.v.readyState = 4;
+          if (name === 'waiting' && other === 0) s.fire('playing');
+          const kept = s.writes.length;
+          readings(s, [0.5]);
+          assert.ok(s.P.restartAttempt, label);
+          s.save(false);
+          assert.equal(s.writes.length, kept, label);
+          assert.equal(s.saved.m1.t, from, label);
+          readings(s, [0.75]);           // the beginning really plays on
+          assert.equal(s.P.restartAttempt, null, label);
+          s.save(false);
+          assert.deepEqual(s.writes.at(-1), ['m1', 0.75], label);
+        }
+      }
+    }
+  }
+  // An event at a position that fits costs nothing. An interruption costs at
+  // most one more reading: what the clock moved across it was not seen as playback.
+  for (const name of ['playing', 'waiting', 'seeked']) {
+    for (const [at, ready] of [[0.25, 4], [0.25, 2], [0.35, 4], [0.35, 2]]) {
+      const s = playingAt('movie', 100);
+      s.restart(); readings(s, [0.25]);
+      s.wait(0.1); s.time = at; s.v.readyState = ready; s.fire(name); s.v.readyState = 4;
+      if (name === 'waiting') s.fire('playing');
+      s.wait(0.15); s.time = 0.5; s.fire('timeupdate');
+      if ((ready === 2 || name === 'waiting') && s.P.restartAttempt) readings(s, [0.75]);
+      assert.equal(s.P.restartAttempt, null, [name, at, ready].join());
+    }
+  }
+});
+
+// The element reports an event while it cannot play, or without a position.
+const unusable = {
+  unready(s) { s.v.readyState = 2; }, unknown(s) { s.time = NaN; }, paused(s) { s.v.paused = true; },
+  seeking(s) { s.v.seeking = true; }, error(s) { s.v.error = {code:2}; }
+};
+function usable(s) { Object.assign(s.v, {readyState:4, paused:false, seeking:false, error:null}); }
+
+test('time after an event the element cannot play from never makes room for the old clock', () => {
+  for (const name of ['playing', 'seeked']) for (const flag of Object.keys(unusable)) for (const times of [1, 3]) {
+    const s = playingAt('movie', 8), label = [name, flag, times].join(), kept = s.writes.length;
+    s.restart();
+    assert.equal(s.time, 0);
+    unusable[flag](s);
+    // Repeated reports, two or eight seconds apart, earn nothing either.
+    for (let i = 0; i < times; i++) { s.fire(name); s.wait(times > 1 ? 2 : 8); }
+    if (times > 1) s.wait(2);
+    usable(s);
+    readings(s, [8.25, 8.5, 8.75]);
+    assert.ok(s.P.restartAttempt, label);
+    s.save(false);
+    assert.equal(s.writes.length, kept, label);
+    assert.equal(s.saved.m1.t, 8, label);
+  }
+  // Nor does a press or a playing event whose position is unknown start it.
+  for (const press of [true, false]) {
+    const s = playingAt('movie', 8);
+    if (press) s.v.ignoreSeeks = true;
+    if (press) s.time = NaN;
+    s.restart();
+    if (!press) { s.fire('waiting'); s.time = NaN; s.fire('playing'); }
+    assert.equal(s.P.restartAttempt.runFrom, null, 'pressed ' + press);
+  }
+});
+
+const unplayable = {
+  unready(v) { v.readyState = 2; }, paused(v) { v.paused = true; }, seeking(v) { v.seeking = true; }, error(v) { v.error = {code:2}; }, unknown() {}
+};
+// An event the element cannot play from, at a position, then playable again,
+// announced by playing or not. A play rejected late is one as well.
+function unplayableEvent(s, event, flag, at, seconds, announced) {
+  s.time = flag === 'unknown' ? NaN : at;
+  unplayable[flag](s.v);
+  if (event === 'reject') s.reject(); else s.fire(event);
+  s.wait(seconds);
+  Object.assign(s.v, {readyState:4, paused:false, seeking:false, error:null});
+  if (announced) { s.time = at; s.fire('playing'); }
+}
+
+test('time before an event the element cannot play from never makes room for the old clock', () => {
+  for (const from of [2, 8, 30]) for (const event of ['playing', 'seeked', 'waiting', 'pause', 'timeupdate', 'seeking', 'reject'])
+    for (const flag of Object.keys(unplayable)) for (const at of [0, from]) for (const seconds of [0, 8]) for (const first of [0, 0.25]) for (const announced of [false, true]) {
+      const label = [from, event, flag, at, seconds, first, announced].join(' ');
+      const s = setup({progress:{m1:{t:300, dur:600}}});
+      startMovie(s); s.advance(301);
+      s.v.playResult = {catch(fn) { s.reject = fn; }};
+      s.time = from; s.restart();
+      assert.equal(s.time, 0);
+      s.wait(from);
+      unplayableEvent(s, event, flag, at, seconds, announced);
+      for (let t = from + first; t < from + 4; t += 0.25) {
+        s.wait(0.25); s.time = t; s.fire('timeupdate');
+      }
+      s.save(false); s.App.screens.player.leave();
+      assert.equal(s.writes.length, 0, label);
+      assert.equal(s.saved.m1.t, 300, label);
+    }
+});
+
+test('a short time before such an event never makes room for the old clock near the beginning', () => {
+  // Reads back zero, is interrupted before any reading showed it moving, and
+  // returns at the old position, announced or not, at once or a little later.
+  const events = {seeking:'seeking', unready:'waiting', unknown:'timeupdate', paused:'pause', reject:'reject'};
+  for (const kind of ['movie', 'series']) for (const from of [0.1, 0.25, 0.5, 0.6]) for (const before of [0.1, 0.35, 0.48])
+    for (const flag of Object.keys(events)) for (const back of ['seeked', 'playing', null]) for (const delay of [0, 0.25, 0.5]) {
+      const s = playingAt(kind, from), label = [kind, from, before, flag, back, delay].join(' ');
+      const kept = JSON.stringify(s.saved), writes = s.writes.length;
+      s.v.playResult = {catch(fn) { s.reject = fn; }};
+      s.restart();
+      assert.equal(s.time, 0);
+      s.wait(before);
+      unplayableEvent(s, events[flag], flag === 'reject' ? 'unknown' : flag, 0, 8, false);
+      s.time = from;
+      if (back) s.fire(back);
+      readings(s, [from + delay], delay);
+      readings(s, running(from + delay + 0.25, 4));
+      assert.ok(s.P.restartAttempt, label);
+      s.save(false); s.App.screens.player.leave();
+      assert.equal(s.writes.length, writes, label);
+      assert.equal(JSON.stringify(s.saved), kept, label);
+    }
+  // Short of the old position it is the restart, and then also past it.
+  for (const name of ['playing', 'seeked']) {
+    const s = playingAt('movie', 0.5);
+    s.restart(); s.wait(0.4);
+    unplayableEvent(s, 'waiting', 'unready', 0.4, 8, false);
+    s.fire(name);
+    readings(s, [0.65, 0.9]);
+    assert.equal(s.P.restartAttempt, null, name);
+    s.save(false);
+    assert.deepEqual(s.writes.at(-1), ['m1', 0.9], name);
+  }
+  // So is a sparse clock that nothing interrupted.
+  const s = playingAt('movie', 0.6);
+  s.restart(); readings(s, [0.75, 1.5], 0.75);
+  assert.equal(s.P.restartAttempt, null);
+  s.save(false);
+  assert.deepEqual(s.writes.at(-1), ['m1', 1.5]);
+});
+
+test('a landing after an interruption starts anew: the old place counts only after as much playback', () => {
+  // Read back zero, interrupted, and back at a position short of the old
+  // one. Then the old position follows, after no time, too little or as much
+  // as playing there takes.
+  const events = {seeking:'seeking', unknown:'seeked', reject:'reject'};
+  const report = (s, names, at) => { s.time = at; for (const name of names) s.fire(name); };
+  const verdict = (kind, from, before, flag, play) => {
+    const s = playingAt(kind, from), kept = JSON.stringify(s.saved), writes = s.writes.length;
+    s.v.playResult = {catch(fn) { s.reject = fn; }};
+    s.restart();
+    assert.equal(s.time, 0);
+    before(s);
+    unplayableEvent(s, events[flag], flag === 'reject' ? 'unknown' : flag, 0, 8, false);
+    play(s);
+    s.wait(0.25); report(s, ['timeupdate'], from + 0.25);
+    const verified = !s.P.restartAttempt;
+    s.save(false);
+    if (verified) assert.equal(place(s, kind), from + 0.25);
+    else {
+      s.App.screens.player.leave();
+      assert.equal(s.writes.length, writes);
+      assert.equal(JSON.stringify(s.saved), kept);
+    }
+    return verified;
+  };
+  const befores = {
+    unread(s) { s.wait(0.48); },
+    read(s) { s.wait(0.48); s.fire('timeupdate'); },
+    slow(s) { readings(s, [0.02, 0.04], 0.1); s.wait(0.2); }
+  };
+  const announced = [['seeked'], ['playing'], ['timeupdate'], ['seeked', 'playing', 'timeupdate', 'timeupdate']];
+  for (const kind of ['movie', 'series']) for (const flag of Object.keys(events)) for (const names of announced) {
+    for (const [from, at] of [[0.6, 0.15], [0.6, 0.29], [0.6, 0.4], [0.6, 0.5], [0.6, 0.57], [1, 0.38], [0.4, 0.12], [0.3, 0.1], [0.5, 0.4]]) {
+      for (const how of Object.keys(befores)) {
+        const label = [kind, flag, names, from, at, how].join(' ');
+        assert.equal(verdict(kind, from, befores[how], flag, s => { report(s, names, at); report(s, ['timeupdate'], from); }), false, label + ' at once');
+        if (from - at < 0.05) continue;
+        assert.equal(verdict(kind, from, befores[how], flag, s => {
+          report(s, names, at); s.wait((from - at) / 3); report(s, ['timeupdate'], from);
+        }), false, label + ' too early');
+        // Nor do more positions on the way add up to playback.
+        assert.equal(verdict(kind, from, befores[how], flag, s => {
+          report(s, names, at); report(s, ['timeupdate'], (at + from) / 2); report(s, ['timeupdate'], from);
+        }), false, label + ' stepwise');
+      }
+      // As much playback as it takes makes it the restart.
+      assert.equal(verdict(kind, from, befores.unread, flag, s => {
+        report(s, names, at); s.wait(from - at); report(s, ['timeupdate'], from);
+      }), true, [kind, flag, names, from, at, 'played'].join(' '));
+    }
+    // A position reported once before the interruption is no more evidence.
+    for (const at of [0.15, 0.4, 0.5]) {
+      assert.equal(verdict(kind, 0.6, s => { s.wait(0.48); report(s, ['timeupdate'], at); }, flag, s => report(s, names, 0.6)), false,
+        [kind, flag, names, at, 'before'].join(' '));
+    }
+    // Nor is a sample from before it, with one landing after it.
+    if (flag === 'reject') {
+      const s = playingAt(kind, 0.6), writes = s.writes.length;
+      s.restart(); readings(s, [0], 0.1); s.wait(0.38);
+      s.v.readyState = 2; s.fire('waiting'); s.wait(8); s.v.readyState = 4;
+      report(s, names, 0.29); report(s, ['timeupdate'], 0.29); s.save(false);
+      assert.equal(s.writes.length, writes, [kind, names, 'sample before'].join(' '));
+      report(s, ['timeupdate'], 0.6); readings(s, running(0.85, 4)); s.save(false);
+      assert.equal(s.writes.length, writes, [kind, names, 'sample before, old clock'].join(' '));
+    }
+    // Nor is a seek that first shows after the interruption.
+    const s = playingAt(kind, 0.5), writes = s.writes.length;
+    s.v.seeking = true; s.restart(); s.fire('seeking'); s.wait(8); s.v.seeking = false;
+    report(s, names, 0.24); s.wait(0.02); report(s, ['timeupdate'], 0.5);
+    s.wait(0.25); report(s, ['timeupdate'], 0.75); s.save(false);
+    assert.equal(s.writes.length, writes, [kind, flag, names, 'late landing'].join(' '));
+  }
+  // A clock reported in steps goes on being one after an interruption.
+  for (const from of [8, 300]) for (const flag of Object.keys(events)) {
+    const s = playingAt('movie', from);
+    s.v.playResult = {catch(fn) { s.reject = fn; }};
+    s.restart(); s.wait(1.9);
+    unplayableEvent(s, events[flag], flag === 'reject' ? 'unknown' : flag, 0, 3, false);
+    report(s, ['playing'], 0); s.wait(0.1);
+    report(s, ['timeupdate'], 2); s.wait(2); report(s, ['timeupdate'], 4);
+    assert.equal(s.P.restartAttempt, null, [from, flag, 'steps'].join(' '));
+  }
+});
+
+test('real playback verifies the restart through such events, at any usual reporting pace', () => {
+  function verifies(from, pace, label, play) {
+    const s = setup({progress:{m1:{t:300, dur:600}}});
+    startMovie(s); s.advance(301);
+    s.time = from; s.restart();
+    let at = 0;
+    const run = seconds => { s.wait(seconds); at += seconds; };
+    play(s, run, () => at);
+    for (let i = 0; i < 4; i++) { run(pace); s.time = at; s.fire('timeupdate'); }
+    s.save(false);
+    assert.deepEqual(s.writes, [['m1', at]], label);
+  }
+  for (const from of [0.5, 1, 2, 8, 300]) for (const pace of [0.25, 0.5]) for (const event of ['waiting', 'pause', 'timeupdate', 'seeking', 'seeked'])
+    for (const flag of Object.keys(unplayable)) for (const ticks of [0, 1]) for (const part of [0.2, 0.8]) {
+      verifies(from, pace, [from, pace, event, flag, ticks, part].join(' '), (s, run, at) => {
+        for (let i = 0; i < ticks; i++) { run(pace); s.time = at(); s.fire('timeupdate'); }
+        run(pace * part);
+        unplayableEvent(s, event, flag, at(), 3, true);
+        run(pace * (1 - part)); s.time = at(); s.fire('timeupdate');
+      });
+    }
+  // Reported seldom: short of the old position it can only be the restart.
+  for (const flag of Object.keys(unplayable)) {
+    for (const from of [14, 300]) verifies(from, 0.5, 'seldom ' + from + ' ' + flag, (s, run, at) => { run(8); unplayableEvent(s, 'timeupdate', flag, at(), 3, true); });
+    verifies(8, 0.5, 'reached after ' + flag, (s, run, at) => {
+      run(7); s.time = at(); s.fire('timeupdate');
+      run(0.7); unplayableEvent(s, 'timeupdate', flag, at(), 3, true);
+    });
+    // Reached unread before the interruption, it may be the old clock again:
+    // the place is kept.
+    const s = playingAt('movie', 8), writes = s.writes.length;
+    s.restart(); readings(s, [7], 7); s.wait(1);
+    unplayableEvent(s, 'timeupdate', flag, 8, 3, true);
+    readings(s, running(8.5, 4, 0.5), 0.5); s.save(false);
+    assert.equal(s.writes.length, writes, 'reached unread ' + flag);
+  }
+  verifies(8, 0.5, 'no event', (s, run) => run(8));
+});
+
+test('readings that arrive together verify the restart by the uninterrupted time before them', () => {
+  // Restarted from `from`, played for `wait` seconds, then all readings at once.
+  const burst = (kind, from, wait, positions, twice, between) => {
+    const s = playingAt(kind, from);
+    s.restart(); if (twice) s.restart();
+    s.wait(wait);
+    if (between) between(s);
+    readings(s, positions, 0);
+    return s;
+  };
+  const keeps = (s, kind, from, label) => {
+    const kept = JSON.stringify(playingAt(kind, from).saved), writes = s.writes.length;
+    assert.ok(s.P.restartAttempt, label);
+    s.save(false);
+    assert.equal(s.writes.length, writes, label);
+    assert.equal(JSON.stringify(s.saved), kept, label);
+  };
+  for (const kind of ['movie', 'series']) for (const from of [1, 8, 101]) for (const twice of [false, true]) {
+    for (const wait of [0.5, 1]) for (const positions of [[0, 0.2, from === 1 ? 0.45 : 0.5], [0, 0.1, 0.2, 0.3, 0.4]]) {
+      const s = burst(kind, from, wait, positions, twice), label = [kind, from, wait, positions, twice].join(' ');
+      assert.equal(s.P.restartAttempt, null, label);
+      s.save(false);
+      assert.equal(place(s, kind), positions.at(-1), label);
+    }
+    // No time to play them has passed since the press, or too little.
+    for (const [wait, positions] of [[0, [0, 0.2, 0.5, 1]], [0, [0, 0.2, 0.25, 0.3]], [0.1, [0, 0.2, 0.3, 0.35]]]) {
+      keeps(burst(kind, from, wait, positions, twice), kind, from, [kind, from, wait, positions, twice].join(' '));
+    }
+    // The time before an interruption still counts for nothing here.
+    const breaks = {
+      waiting(s) { s.fire('waiting'); s.fire('playing'); }, play(s) { s.fire('play'); s.fire('playing'); },
+      paused(s) { s.v.paused = true; s.fire('pause'); s.wait(5); s.v.paused = false; s.fire('playing'); },
+      seeking(s) { s.v.seeking = true; s.fire('seeking'); s.wait(5); s.v.seeking = false; s.fire('seeked'); },
+      unready(s) { s.v.readyState = 2; readings(s, [0]); s.wait(5); s.v.readyState = 4; }
+    };
+    for (const name of Object.keys(breaks)) {
+      const s = burst(kind, from, 0.5, [0, 0.2, 0.4], twice, breaks[name]), label = [kind, from, name, twice].join(' ');
+      keeps(s, kind, from, label);
+      // Neither does what was left when it came between the readings.
+      const late = burst(kind, from, 0.5, [0, 0.2], twice);
+      breaks[name](late); readings(late, [0.2, 0.4], 0);
+      keeps(late, kind, from, label + ' in between');
+      readings(s, [0.65, 0.9]);
+      assert.equal(s.P.restartAttempt, null, label + ' played on');
+    }
+  }
+  // Nor does the time before the first position count half way to the old one
+  // or further.
+  for (const kind of ['movie', 'series']) for (const wait of [0.5, 0.6, 1]) for (const twice of [false, true])
+    for (const positions of [[0, 0.2, 0.6], [0, 0.2, 0.4, 0.6], [0, 0.1, 0.5, 0.6], [0, 0.2, 0.6, 0.85], [0, 0.2, 0.24, 0.35], [0, 0.2, 0.24, 0.6]]) {
+      keeps(burst(kind, 0.6, wait, positions, twice), kind, 0.6, [kind, wait, positions, twice].join(' '));
+    }
+});
+
+test('the first position past the beginning counts only as far as there was time to play it', () => {
+  const starts = [0, 1, 8, 101];
+  const press = (kind, from, twice) => {
+    const s = playingAt(kind, from);
+    s.kept = JSON.stringify(s.saved); s.before = s.writes.length;
+    s.restart(); if (twice) s.restart();
+    return s;
+  };
+  const kept = (s, label) => {
+    assert.ok(s.P.restartAttempt, label);
+    s.save(false);
+    assert.equal(s.writes.length, s.before, label);
+    assert.equal(JSON.stringify(s.saved), s.kept, label);
+  };
+  const verified = (s, kind, at, label) => {
+    assert.equal(s.P.restartAttempt, null, label);
+    s.save(false);
+    assert.equal(place(s, kind), at, label);
+    if (kind === 'series') assert.deepEqual([s.saved.s5.epId, s.saved.s5.t], [11, at], label);
+  };
+  const breaks = {
+    waiting(s) { s.fire('waiting'); s.wait(4); s.fire('playing'); },
+    play(s) { s.fire('play'); s.wait(4); s.fire('playing'); },
+    paused(s) { s.v.paused = true; s.fire('pause'); s.wait(4); s.v.paused = false; s.fire('playing'); },
+    seeking(s) { s.v.seeking = true; s.fire('seeking'); s.wait(4); s.v.seeking = false; s.fire('seeked'); },
+    unready(s) { s.v.readyState = 2; s.fire('playing'); s.wait(4); s.v.readyState = 4; s.fire('playing'); }
+  };
+  for (const kind of ['movie', 'series']) for (const from of starts) for (const twice of [false, true]) {
+    const name = [kind, from, twice].join(' ');
+    // Zero, then a quarter of a second, in less time than that since the press.
+    for (const [wait, gap] of [[0, 0], [0, 0.001], [0, 0.01], [0, 0.1], [0, 0.2], [0, 0.24], [0.01, 0.01], [0.1, 0], [0.1, 0.1], [0.2, 0.01], [0.24, 0]]) {
+      const label = [name, wait, gap].join(' ');
+      const s = press(kind, from, twice);
+      readings(s, [0], wait); readings(s, [0.25], gap);
+      kept(s, label);
+      // The old clock coming back is not saved either, nor on leaving.
+      readings(s, [301.25], 0);
+      kept(s, label + ' old clock');
+      s.App.screens.player.leave();
+      assert.equal(JSON.stringify(s.saved), s.kept, label + ' left');
+      // Playback that really goes on from there is the restart.
+      const real = press(kind, from, twice);
+      readings(real, [0], wait); readings(real, [0.25], gap); readings(real, [0.5, 0.75]);
+      verified(real, kind, 0.75, label + ' played on');
+    }
+    // Neither do more positions on the way, or tiny gaps between them, help.
+    for (const [positions, gap] of [[[0, 0.001, 0.25], 0], [[0, 0.1, 0.25], 0.01], [[0, 0.05, 0.1, 0.15, 0.2, 0.25], 0.04], [[0, 0, 0, 0.25], 0.05]]) {
+      const s = press(kind, from, twice), label = [name, positions, gap].join(' ');
+      readings(s, [0], 0); readings(s, positions.slice(1), gap);
+      kept(s, label);
+      readings(s, [0.5, 0.75]);
+      verified(s, kind, 0.75, label + ' played on');
+    }
+    // A quarter of a second played verifies it, before, after or around zero.
+    for (const [wait, gap] of [[0, 0.25], [0.25, 0], [0.5, 0], [0.1, 0.15], [0.24, 0.01]]) {
+      const s = press(kind, from, twice);
+      readings(s, [0], wait); readings(s, [0.25], gap);
+      verified(s, kind, 0.25, [name, wait, gap].join(' '));
+    }
+    // The time before an interruption pays for nothing, and after it a quarter
+    // of a second is as long.
+    for (const key of Object.keys(breaks)) {
+      const label = name + ' ' + key;
+      const s = press(kind, from, twice);
+      s.wait(0.2); breaks[key](s); readings(s, [0], 0); readings(s, [0.25], 0.1);
+      kept(s, label);
+      const between = press(kind, from, twice);
+      readings(between, [0], 0.2); breaks[key](between); readings(between, [0.25], 0.1);
+      kept(between, label + ' in between');
+      const short = press(kind, from, twice);
+      breaks[key](short); readings(short, [0], 0.1); readings(short, [0.25], 0.1);
+      kept(short, label + ' too short after');
+      for (const held of [s, between, short]) {
+        readings(held, [0.5, 0.75]);
+        verified(held, kind, 0.75, label + ' played on');
+      }
+      const enough = press(kind, from, twice);
+      breaks[key](enough); readings(enough, [0], 0.1); readings(enough, [0.25], 0.15);
+      verified(enough, kind, 0.25, label + ' long enough after');
+    }
+  }
+  // Close to the old position the time before the first one pays for nothing.
+  for (const kind of ['movie', 'series']) for (const twice of [false, true]) for (const wait of [0, 0.5]) {
+    const s = press(kind, 0.6, twice);
+    readings(s, [0], wait); readings(s, [0.35, 0.6], 0);
+    kept(s, [kind, twice, wait, 'close'].join(' '));
+  }
+});
+
+test('suspending a clock touches nothing but its active time', () => {
+  // The seek history keeps its own guard on the same clock.
+  const s = setup(), {suspend, active} = s.App.__test;
+  const back = {active:2, runFrom:s.now, low:1.5, behind:0.5, playedAt:7, unread:null};
+  s.wait(3);
+  assert.equal(active(back), 5);
+  for (let i = 0; i < 2; i++) {
+    suspend(back);
+    assert.deepEqual(back, {active:5, runFrom:null, low:1.5, behind:0.5, playedAt:7, unread:null});
+    s.wait(4);
+    assert.equal(active(back), 5);
+  }
+  // Suspended before it ever ran, it stays as it was.
+  const idle = {active:0, runFrom:null, low:null};
+  suspend(idle);
+  assert.deepEqual(idle, {active:0, runFrom:null, low:null});
+});
+
+// Reads back zero, stands there (or ticks) until an event as long after the
+// press as the old position, then goes on from `next`, announced by playing.
+const boundaries = {
+  play(s) { s.fire('play'); },
+  'stale ended'(s) { s.v.ended = false; s.fire('ended'); },
+  'true ended'(s) { s.v.ended = true; s.fire('ended'); s.v.ended = false; },
+  playing(s) { s.fire('playing'); }, timeupdate(s) { s.fire('timeupdate'); }, seeked(s) { s.fire('seeked'); }
+};
+function acrossBoundary(kind, from, name, at, next, twice) {
+  const s = playingAt(kind, from), held = offerEnd(s, true);
+  s.restart(); if (twice) s.restart();
+  readings(s, [0], 0.1);
+  s.wait(from - 0.1); s.time = at; boundaries[name](s);
+  s.time = next; s.fire('playing'); s.fire('timeupdate');
+  readings(s, running(next + 0.25, 4));
+  assert.equal(held.asked.length, 0);
+  assert.equal(count(s.calls, 'back'), 0);
+  assert.equal(countdowns(s).length, 0);
+  return s;
+}
+
+test('the time before play, ended or a tiny tick never makes room for the old clock', () => {
+  for (const kind of ['movie', 'series']) for (const name of Object.keys(boundaries)) for (const from of [0.6, 1, 8])
+    for (const at of [0, 0.1]) for (const twice of [false, true]) {
+      const label = [kind, name, from, at, twice].join(' ');
+      const kept = JSON.stringify(playingAt(kind, from).saved);
+      const s = acrossBoundary(kind, from, name, at, from, twice), writes = s.writes.length;
+      assert.ok(s.P.restartAttempt, label);
+      s.save(false); s.App.screens.player.leave();
+      assert.equal(s.writes.length, writes, label);
+      assert.equal(JSON.stringify(s.saved), kept, label);
+      // Going on from there instead is the restart.
+      const real = acrossBoundary(kind, from, name, at, at, twice);
+      assert.equal(real.P.restartAttempt, null, label);
+      real.save(false);
+      assert.equal(place(real, kind), at + 1, label);
+    }
+});
+
+test('one position short of the old one never spends the time before it on reaching the old one', () => {
+  // Reads zero, then reports once short of the old position. From there the
+  // old position takes as much playback as any other.
+  const across = (kind, from, name, gap, at, via, twice) => {
+    const s = playingAt(kind, from);
+    s.restart(); if (twice) s.restart();
+    readings(s, [0], 0.1);
+    s.wait(gap); s.time = at; s.v.ended = false; s.fire(name);
+    for (const [wait, position] of via) { s.wait(wait); s.time = position; s.fire('playing'); s.fire('timeupdate'); }
+    return s;
+  };
+  for (const kind of ['movie', 'series']) for (const name of ['timeupdate', 'playing', 'seeked', 'ended'])
+    for (const gap of [0.2, 0.3, 0.4, 0.45, 0.5]) for (const at of [0.01, 0.1, 0.15, 0.2]) for (const twice of [false, true]) {
+      const stale = {
+        'at once':[[0, 0.6]], 'a little later':[[0.025, 0.6]], 'too early':[[0.1, 0.6]], 'seen in between':[[0, 0.4], [0.1, 0.6]],
+        'just short first':[[0, 0.5], [0.1, 0.6]], 'beyond':[[0.1, 0.7]], 'reported again':[[0, at], [0.1, 0.6]]
+      };
+      for (const how of Object.keys(stale)) {
+        const s = across(kind, 0.6, name, gap, at, stale[how], twice), label = [kind, name, gap, at, how, twice].join(' ');
+        const kept = JSON.stringify(playingAt(kind, 0.6).saved), writes = s.writes.length;
+        readings(s, running(s.time + 0.25, 4));
+        assert.ok(s.P.restartAttempt, label);
+        s.save(false); s.App.screens.player.leave();
+        assert.equal(s.writes.length, writes, label);
+        assert.equal(JSON.stringify(s.saved), kept, label);
+      }
+      // After as much time as playing there takes it is the restart. (A tiny
+      // tick is no movement, see above.)
+      if (at < 0.1) continue;
+      const real = across(kind, 0.6, name, gap, at, [[0.6 - at, 0.6], [0.25, 0.85]], twice);
+      assert.equal(real.P.restartAttempt, null, [kind, name, gap, at, twice].join(' '));
+      real.save(false);
+      assert.equal(place(real, kind), 0.85);
+    }
+  // So it does from a seek that first shows short of the old position.
+  for (const wait of [0, 0.1, 0.4]) {
+    const s = playingAt('movie', 0.6), writes = s.writes.length;
+    s.v.ignoreSeeks = true; s.restart();
+    s.time = 0.2; s.fire('seeked'); readings(s, [0.6], wait); readings(s, [0.85]); s.save(false);
+    assert.equal(s.writes.length > writes, wait === 0.4, 'landed ' + wait);
+  }
+});
+
+test('an ended left over from before the restart does not hold up its playback', () => {
+  // Nothing announces playback again after it, and the clock reports rarely.
+  for (const at of [0, 0.1]) for (const gap of [0.25, 1, 2]) {
+    const s = playingAt('movie', 300), label = at + ' ' + gap;
+    s.restart(); s.wait(at); s.time = at;
+    s.v.ended = false; s.fire('ended');
+    readings(s, [at + gap, at + gap * 2], gap);
+    assert.equal(s.P.restartAttempt, null, label);
+    s.save(false);
+    assert.deepEqual(s.writes.at(-1), ['m1', at + gap * 2], label);
+  }
+});
+
+test('a genuine restart verifies after events the element could not play from', () => {
+  for (const name of ['playing', 'seeked']) for (const flag of Object.keys(unusable)) for (const times of [1, 3]) {
+    // Playback announced again, by a sparse clock, or only seen by the clock.
+    for (const [announced, after] of [['playing', [2.1, 4.1]], ['seeked', [2.1, 4.1]], [null, [0.25, 0.5]]]) {
+      const s = playingAt('movie', 8), label = [name, flag, times, announced].join();
+      s.restart();
+      unusable[flag](s);
+      for (let i = 0; i < times; i++) { s.fire(name); s.wait(3); }
+      usable(s); s.time = 0;
+      if (announced) s.fire(announced);
+      readings(s, after, announced ? 2 : 0.25);
+      assert.equal(s.P.restartAttempt, null, label);
+      s.save(false);
+      assert.deepEqual(s.writes.at(-1), ['m1', after[1]], label);
+    }
+  }
+});
+
+test('an event the element cannot play from starts the thirty healthy seconds anew', () => {
+  for (const name of ['playing', 'seeked']) for (const flag of Object.keys(unusable)) for (const times of [1, 3]) {
+    const label = [name, flag, times].join(), broken = () => {
+      const s = spentAt(100);
+      readings(s, running(100, 81));     // twenty healthy seconds
+      s.time = 0; unusable[flag](s);
+      for (let i = 0; i < times; i++) s.fire(name);
+      usable(s);
+      return s;
+    };
+    const s = broken();
+    readings(s, running(120.25, 44));    // eleven more
+    assert.equal(s.P.retryCount, 2, label);
+    const loads = count(s.calls, 'load');
+    s.v.error = {code:2}; s.fire('error'); s.runTimers();
+    assert.equal(count(s.calls, 'load'), loads, label + ': no third automatic reconnect');
+    // Thirty in a row still renew them.
+    const played = broken();
+    readings(played, running(120.25, 121));
+    assert.equal(played.P.retryCount, 0, label + ' played');
+  }
+});
+
+// The real scrubber on the fake element, driven by the player's own keys.
+function withScrubber(s) {
+  const element = () => ({style:{}, textContent:'', classList:{add() {}, remove() {}}});
+  const panel = element(), parts = {'.frame-time':element(), '.destination':element()};
+  panel.querySelector = name => parts[name];
+  Object.assign(s.v, {classList:panel.classList, style:{}});
+  s.App.fmtTime = String;
+  vm.runInNewContext(fs.readFileSync('app/js/scrub.js', 'utf8'), {App:s.App, Date:{now:() => s.now}, isFinite, Math,
+    setTimeout:s.setTimer, clearTimeout(id) { s.timers.delete(id); }});
+  s.P.scrub = s.App.createScrubber(s.v, panel, () => {});
+  s.App.KEY = {ENTER:13, BACK:461, ESC:27, STOP:413, PLAY:415, PAUSE:19, PLAYPAUSE:10252, RW:412, FF:417, LEFT:37, RIGHT:39};
+  s.key = name => s.App.screens.player.onKey(s.App.KEY[name], {});
+  // Holds a seek key until the destination is reached, then lets it settle.
+  s.preview = (key, done) => {
+    do { s.key(key); s.wait(0.3); } while (!done(s.P.scrub.destination()));
+    for (const [id, entry] of Array.from(s.timers)) if (entry.delay < 1000) { s.timers.delete(id); entry.fn(); }
+  };
+  return s;
+}
+// A movie or the first of two queued episodes, 2000 s long, playing at 101 s.
+function playingLong(kind, paused) {
+  const s = withScrubber(playingAt(kind));
+  s.v.duration = 2000;
+  s.time = 101; s.save(false);
+  if (paused) { s.v.paused = true; s.fire('pause'); }
+  return s;
+}
+const countdowns = s => Array.from(s.timers.values()).filter(entry => entry.delay === 2500);
+function reachEnd(s) { s.v.ended = true; s.v.paused = true; s.time = 2000; s.fire('timeupdate'); s.fire('ended'); }
+// Nothing completed: no save, exit, countdown, announcement or next episode.
+function stays(s, before, label) {
+  assert.equal(count(s.calls, 'back'), 0, label + ': still in the player');
+  assert.equal(countdowns(s).length, 0, label + ': no countdown');
+  assert.equal(s.P.nextTimer, null, label);
+  assert.equal(s.relays.length, 1, label + ': nothing else loaded');
+  assert.equal(s.writes.length, before.writes, label + ': nothing saved');
+  assert.equal(s.toasts.length, before.toasts, label + ': nothing announced');
+}
+const snapshot = s => ({writes:s.writes.length, toasts:s.toasts.length});
+// The real end still leaves the movie or starts the next episode.
+function completes(s, kind, label) {
+  reachEnd(s);
+  if (kind === 'movie') { assert.equal(count(s.calls, 'back'), 1, label); return; }
+  assert.equal(s.saved.s5.epId, 12, label);
+  assert.equal(countdowns(s).length, 1, label);
+  countdowns(s)[0].fn();
+  assert.equal(s.P.item.id, 12, label);
+}
+
+test('an end reached during a seek preview completes nothing; a confirmed place near the end still ends', () => {
+  for (const kind of ['movie', 'series']) for (const paused of [false, true]) for (const finish of ['OK', 'Back']) {
+    const s = playingLong(kind, paused), label = [kind, paused, finish].join(' ');
+    s.preview('FF', to => to === 1997);
+    assert.equal(s.time, 1997, label);
+    const before = snapshot(s);
+    s.fire('seeked'); s.fire('timeupdate');
+    stays(s, before, label + ' timeupdate');
+    reachEnd(s); reachEnd(s);
+    stays(s, before, label + ' ended');
+    s.v.ended = false;
+    s.key(finish === 'OK' ? 'ENTER' : 'BACK');
+    assert.equal(s.time, finish === 'OK' ? 1997 : 101, label);
+    s.fire('ended');                     // reported late, after the choice
+    stays(s, before, label + ' late');
+    s.v.paused = false;
+    if (finish === 'OK') s.advance(1997.5);
+    // The seek history may watch the return for some seconds, in case the
+    // preview lands late: play on from there, past that, before the end.
+    else for (const at of running(101.25, 24)) { readings(s, [at]); stays(s, before, label + ' playing ' + at); }
+    completes(s, kind, label);
+  }
+});
+
+test('an end reached while the return from a preview is unresolved completes nothing until it is resolved', () => {
+  for (const kind of ['movie', 'series']) for (const paused of [false, true]) {
+    const s = playingLong(kind, paused), label = kind + ' ' + paused;
+    s.preview('FF', to => to === 1997);
+    s.v.ignoreSeeks = true;
+    s.key('BACK');
+    assert.equal(s.P.scrub.pending(), false);
+    // Owned by the seek history, which may keep its own notes on it.
+    const held = s.P.scrubReturn = {target:101}, before = snapshot(s);
+    s.v.paused = false;
+    for (const at of [1997.5, 1998.5, 1999.75, 2000]) { s.wait(1); s.time = at; s.fire('timeupdate'); }
+    stays(s, before, label + ' timeupdate');
+    s.v.seeking = true; reachEnd(s);
+    s.v.seeking = false; s.fire('seeked'); reachEnd(s);
+    s.wait(3); s.runTimers();
+    stays(s, before, label + ' ended');
+    assert.equal(s.P.scrubReturn, held, label + ': left to its owner');
+    // The return lands and is resolved.
+    s.v.ignoreSeeks = false; s.v.ended = false; s.time = 101; s.P.scrubReturn = null;
+    s.fire('seeked'); s.fire('ended');
+    stays(s, before, label + ' resolved');
+    s.v.paused = false; s.advance(102);
+    completes(s, kind, label);
+  }
+});
+
+test('leaving during a preview or an unresolved return works at once or later, and nothing follows', () => {
+  for (const kind of ['movie', 'series']) for (const state of ['preview', 'return']) for (const later of [false, true]) {
+    const s = playingLong(kind), label = [kind, state, later].join(' ');
+    s.preview('FF', to => to === 1997);
+    if (state === 'return') { s.v.ignoreSeeks = true; s.key('BACK'); s.P.scrubReturn = {target:101}; }
+    reachEnd(s);
+    if (later) { s.wait(10); s.runTimers(); s.fire('ended'); }
+    assert.equal(count(s.calls, 'back'), 0, label);
+    s.key('STOP');
+    assert.equal(count(s.calls, 'back'), 1, label);
+    if (state === 'preview') assert.equal(place(s, kind), 101, label);
+    const written = s.writes.length;
+    s.P.scrubReturn = null;
+    s.fire('ended'); s.runTimers();
+    assert.equal(count(s.calls, 'back'), 1, label);
+    assert.equal(s.relays.length, 1, label);
+    assert.equal(s.writes.length, written, label);
+  }
+});
+
+test('a preview started during the countdown cancels it for good, also for a callback already on its way', () => {
+  for (const finish of ['none', 'Back', 'unresolved', 'resolved', 'OK']) {
+    const s = playingLong('series');
+    reachEnd(s);
+    const late = countdowns(s)[0].fn;
+    s.preview('RW', to => to < 1900);
+    assert.equal(s.P.nextTimer, null, finish);
+    assert.equal(countdowns(s).length, 0, finish);
+    s.v.ended = false;
+    if (finish === 'OK') s.key('ENTER');
+    else if (finish !== 'none') {
+      s.key('BACK');
+      if (finish !== 'Back') s.P.scrubReturn = {target:2000};
+      if (finish === 'resolved') { s.fire('seeked'); s.P.scrubReturn = null; }
+    }
+    late(); s.runTimers();
+    assert.equal(s.relays.length, 1, finish + ': the next episode never loaded');
+    assert.equal(s.P.item.id, 11, finish);
+    // The end reached again counts again, and only that countdown.
+    if (finish !== 'OK') continue;
+    s.advance(1950);
+    reachEnd(s);
+    late();
+    assert.equal(s.P.item.id, 11);
+    countdowns(s)[0].fn();
+    assert.equal(s.P.item.id, 12);
+  }
+  // A key that cannot start a preview leaves the countdown alone.
+  const s = playingLong('series');
+  reachEnd(s);
+  s.v.duration = NaN;
+  s.key('FF');
+  assert.equal(s.P.scrub.pending(), false);
+  assert.equal(countdowns(s).length, 1);
+});
+
+test('the countdown itself starts nothing during a preview or an unresolved return, nor afterwards', () => {
+  for (const state of ['preview', 'return']) {
+    const s = playingLong('series');
+    reachEnd(s);
+    const timer = countdowns(s)[0].fn;
+    // Reached without the seek keys that would have cancelled it.
+    if (state === 'preview') s.P.scrub.step(-1, 1); else s.P.scrubReturn = {target:101};
+    timer();
+    assert.equal(s.relays.length, 1, state);
+    s.P.scrub.reset(); s.P.scrubReturn = null;
+    timer();
+    assert.equal(s.relays.length, 1, state + ' resolved');
+    assert.equal(s.P.item.id, 11, state);
+  }
+});
+
+test('an unresolved return never holds up a live channel', () => {
+  const s = setup();
+  s.App.__test.load({kind:'live', id:9, title:'Channel'});
+  s.P.scrubReturn = {target:101};
+  s.fire('ended');
+  assert.equal(count(s.calls, 'back'), 1);
+});
+
+// The seek history's guard, simulated from the agreed contract only: it may
+// offer acceptEnd(v), which clears the guard and returns true, or returns false.
+function offerEnd(s, accepts) {
+  const guard = {target:1997, asked:[], acceptEnd(v) {
+    assert.equal(this, guard); assert.equal(v, s.v); assert.equal(arguments.length, 1);
+    guard.asked.push({writes:s.writes.length, toasts:s.toasts.length, back:count(s.calls, 'back'), timer:s.P.nextTimer});
+    if (guard.accepts) s.P.scrubReturn = null;
+    return guard.accepts;
+  }, accepts};
+  return s.P.scrubReturn = guard;
+}
+// Lands at 1997 of 2000 s, by OK or by going back there, and plays to the end
+// while the guard is still held.
+function landsNearEnd(kind, finish, guard) {
+  const s = playingLong(kind);
+  if (finish === 'Back') s.time = 1997;
+  s.preview(finish === 'OK' ? 'FF' : 'RW', finish === 'OK' ? to => to === 1997 : to => to < 1900);
+  s.key(finish === 'OK' ? 'ENTER' : 'BACK');
+  assert.equal(s.time, 1997);
+  const held = guard(s);
+  s.v.paused = false; s.fire('seeked');
+  for (const at of [1997.5, 1998.5, 1999.75]) { s.wait(1); s.time = at; s.fire('timeupdate'); }
+  return {s, held};
+}
+
+test('a real end the held return accepts completes at once, asked once and before anything else happens', () => {
+  for (const kind of ['movie', 'series']) for (const finish of ['OK', 'Back']) {
+    const label = kind + ' ' + finish, {s, held} = landsNearEnd(kind, finish, s => offerEnd(s, true));
+    assert.equal(held.asked.length, 0, label + ': never asked by timeupdate');
+    const before = snapshot(s);
+    completes(s, kind, label);
+    assert.deepEqual(held.asked, [{...before, back:0, timer:null}], label);
+    assert.equal(s.P.scrubReturn, null, label);
+  }
+});
+
+test('a held return that declines the end, or cannot tell, completes nothing and is left to its owner', () => {
+  for (const kind of ['movie', 'series']) for (const finish of ['OK', 'Back']) {
+    const label = kind + ' ' + finish, {s, held} = landsNearEnd(kind, finish, s => offerEnd(s, false));
+    const before = snapshot(s);
+    reachEnd(s); s.wait(3); s.runTimers();
+    stays(s, before, label + ' declined');
+    assert.equal(held.asked.length, 1, label);
+    assert.equal(s.P.scrubReturn, held, label);
+    // Each end reported is judged anew.
+    held.accepts = true;
+    completes(s, kind, label);
+    assert.equal(held.asked.length, 2, label);
+
+    const missing = landsNearEnd(kind, finish, s => s.P.scrubReturn = {target:1997});
+    const kept = snapshot(missing.s);
+    reachEnd(missing.s); missing.s.runTimers();
+    stays(missing.s, kept, label + ' missing');
+    assert.equal(missing.s.P.scrubReturn, missing.held, label);
+  }
+});
+
+test('the held return is not asked about an end that cannot count anyway', () => {
+  const cases = {
+    preview(s) { s.preview('RW', to => to < 1900); },
+    stale(s) { s.staleEnd = true; },
+    restart(s) { s.restart(); },
+    resume(s) { s.P.resumeAttempt = {target:300}; },
+    start(s) { s.P.advanceCheck = {}; },
+    reconnecting(s) { s.v.error = {code:2}; s.fire('error'); s.v.error = null; assert.ok(s.P.recovery); },
+    suspended(s) { s.P.suspended = true; },
+    loading(s) { s.P.startingMedia = true; },
+    profile(s) { s.App.profileId = 'p2'; }
+  };
+  for (const kind of ['movie', 'series']) for (const name of Object.keys(cases)) {
+    const s = playingLong(kind), label = kind + ' ' + name;
+    s.time = 1997;
+    cases[name](s);
+    const held = offerEnd(s, true), before = snapshot(s);
+    s.v.ended = !s.staleEnd; s.time = 2000;
+    s.fire('ended');
+    stays(s, before, label);
+    assert.equal(held.asked.length, 0, label);
+    assert.equal(s.P.scrubReturn, held, label);
+  }
+  const left = playingLong('series');
+  left.key('STOP');
+  const after = offerEnd(left, true), written = left.writes.length;
+  reachEnd(left); left.runTimers();
+  assert.equal(after.asked.length, 0);
+  assert.equal(left.writes.length, written);
+  assert.equal(left.relays.length, 1);
+  // Live leaves as before, without asking.
+  const live = setup();
+  live.App.__test.load({kind:'live', id:9, title:'Channel'});
+  const held = offerEnd(live, true);
+  live.fire('ended');
+  assert.equal(count(live.calls, 'back'), 1);
+  assert.equal(held.asked.length, 0);
+});
+
+test('an accepted end lets no other countdown through, and a countdown never asks', () => {
+  // A return that begins during the countdown stops it, whatever it would accept.
+  const s = landsNearEnd('series', 'OK', s => offerEnd(s, true)).s;
+  reachEnd(s);
+  const timer = countdowns(s)[0].fn, later = offerEnd(s, true);
+  timer();
+  assert.equal(later.asked.length, 0);
+  assert.equal(s.P.scrubReturn, later);
+  s.P.scrubReturn = null; timer();
+  assert.equal(s.relays.length, 1);
+  assert.equal(s.P.item.id, 11);
+
+  // A countdown cancelled by a preview stays cancelled after a later accepted end.
+  const again = playingLong('series');
+  reachEnd(again);
+  const cancelled = countdowns(again)[0].fn;
+  again.preview('RW', to => to < 1900);
+  again.v.ended = false;
+  again.key('BACK');
+  offerEnd(again, true);
+  reachEnd(again);
+  cancelled();
+  assert.equal(again.P.item.id, 11);
+  assert.equal(countdowns(again).length, 1);
+  countdowns(again)[0].fn();
+  assert.equal(again.P.item.id, 12);
 });

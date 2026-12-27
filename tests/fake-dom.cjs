@@ -117,9 +117,10 @@ class Node {
 
 // Load core.js and the screen definitions with an empty rail and screen host.
 // scripts: other app files to run before the screens, such as 'discovery'.
-// globals: extra or replaced globals. clock: {now} in milliseconds, for a
+// globals: extra or replaced globals. patch(name, source): the source to run
+// for one of scripts, for a consumer not in the app yet. clock: {now} in milliseconds, for a
 // manual Date.now that also stamps timers and intervals with when they run.
-function loadApp({scripts = [], globals = {}, clock = null} = {}) {
+function loadApp({scripts = [], globals = {}, clock = null, patch = (name, source) => source} = {}) {
   const body = new Node('body'), rail = body.appendChild(new Node('div')), host = body.appendChild(new Node('div'));
   rail.setAttribute('id', 'rail');
   rail.className = 'rail-zone';
@@ -149,7 +150,7 @@ function loadApp({scripts = [], globals = {}, clock = null} = {}) {
     node.setAttribute('data-go', key);
     rail.appendChild(node);
   });
-  scripts.forEach(name => vm.runInContext(fs.readFileSync('app/js/' + name + '.js', 'utf8'), context));
+  scripts.forEach(name => vm.runInContext(patch(name, fs.readFileSync('app/js/' + name + '.js', 'utf8')), context));
   if (!A.movieRatings) A.movieRatings = {enabled: () => false};
   A.streamUrl = () => '';
   const source = fs.readFileSync('app/js/screens.js', 'utf8').split('  // ---------------------------------------------------------------- başlangıç')[0] + '}(App));';

@@ -80,19 +80,25 @@
     stopPreview = null;
   };
 
-  function previewTracks(url, ext, render) {
+  // Whose tracks a scan reads, so the frame size in the same header can
+  // label that copy: see A.scanOrigin.
+  function scanOrigin(kind, item, source) {
+    return A.scanOrigin ? A.scanOrigin(kind, item, source) : null;
+  }
+
+  function previewTracks(url, ext, render, origin) {
     A.cancelTrackPreview();
     var token = previewToken;
     stopPreview = A.probe(url, ext, function (result) {
       if (token === previewToken) render(result);
-    });
+    }, null, origin);
   }
 
   function canWarmPlayback(ext) {
     return A.warmVod && /^(mp4|mkv)$/i.test(ext) && window.webOS && window.webOS.service;
   }
 
-  function preparePlayback(url, ext, seconds, render, prepared) {
+  function preparePlayback(url, ext, seconds, render, prepared, origin) {
     var resumeAt = isFinite(seconds) && +seconds > 30 ? +seconds : 0;
     if (prepared && prepared.url === url && prepared.ext === String(ext || '').toLowerCase() &&
         prepared.resumeAt === resumeAt && prepared.attach(render)) return prepared;
@@ -102,7 +108,7 @@
       return;
     }
     if (!canWarmPlayback(ext)) {
-      if (render) previewTracks(url, ext, render);
+      if (render) previewTracks(url, ext, render, origin);
       return;
     }
     A.cancelTrackPreview();
@@ -112,7 +118,7 @@
       var callback = listener;
       listener = null;
       if (result) callback(result);
-      else previewTracks(url, ext, callback);
+      else previewTracks(url, ext, callback, origin);
     }
     var job = {
       url:url, ext:String(ext || '').toLowerCase(), resumeAt:resumeAt,
@@ -130,13 +136,14 @@
         completed = true;
         result = tracks;
         deliver();
-      });
+      }, origin);
     } catch (e) { completed = true; }
     if (render) job.attach(render);
     return job;
   }
 
-  function trackCard(card, kind, item, prefix) {
+  // series: the show of an episode card, kind 'series'.
+  function trackCard(card, kind, item, prefix, series) {
     var badge = h('span', 'track-availability hidden nt');
     (A.$('.im', card) || card).appendChild(badge);
     function show(result, label) {
@@ -147,7 +154,8 @@
     function check(media, label) {
       if (!card.offsetParent || F.cur !== card) return;
       var url = A.streamUrl(kind === 'show' ? 'series' : kind, media.id, media.ext);
-      if (url) previewTracks(url, media.ext, function (result) { show(result, label); });
+      if (url) previewTracks(url, media.ext, function (result) { show(result, label); },
+        kind === 'movie' ? scanOrigin('movie', item, media) : scanOrigin('series', kind === 'show' ? item : series, media));
     }
     if (kind !== 'show') {
       var url = A.streamUrl(kind, item.id, item.ext);
@@ -291,7 +299,7 @@
         var series = c.type === 'series';
         var source = series ? c : movieResumeSource(c, movieResumeAt(c));
         var url = A.streamUrl(series ? 'series' : 'movie', series ? c.epId : source.id, source.ext);
-        if (url) preparePlayback(url, source.ext, c.t);
+        if (url) preparePlayback(url, source.ext, c.t, null, null, scanOrigin(series ? 'series' : 'movie', c, series ? {id:c.epId, ext:c.ext} : source));
       }, 650);
     };
     e.onblurx = A.cancelTrackPreview;
@@ -834,7 +842,7 @@
     if (A.translateTree && root) A.translateTree(root);
   }
 
-  function addLangBadges(box, url, ext, seconds, episodeLabel, prepared, changed) {
+  function addLangBadges(box, url, ext, seconds, episodeLabel, prepared, changed, origin) {
     box.innerHTML = '<span class="badge line">Ses ve altyazı okunuyor…</span>';
     preparePlayback(url, ext, seconds, function (pr) {
       if (!box.offsetParent) return;
@@ -851,7 +859,7 @@
         badges.map(function (b) { return '<span class="badge' + (b.tr ? ' ok' : '') + '">' + esc(b.text) + '</span>'; }).join('');
       translate(box);
       if (changed) changed();
-    }, prepared);
+    }, prepared, origin);
   }
 
   function movieResumeAt(saved) {
@@ -892,7 +900,7 @@
           var earlySource = movieResumeSource({id:p.id, ext:base.ext, year:base.year, imdbId:base.imdbId}, earlyResume, p.pickedCopy);
           if (canWarmPlayback(earlySource.ext)) {
             var earlyUrl = A.streamUrl('movie', earlySource.id, earlySource.ext);
-            if (earlyUrl) moviePreparation = preparePlayback(earlyUrl, earlySource.ext, earlyResume);
+            if (earlyUrl) moviePreparation = preparePlayback(earlyUrl, earlySource.ext, earlyResume, null, null, scanOrigin('movie', listingOf(base, p.id), earlySource));
           }
         }
         A.api({ action: 'get_vod_info', vod_id: p.id }, function (err, d) {
@@ -999,7 +1007,7 @@
         addRemoveButton(btns, 'm' + it.id);
         anchorActions(btns);
         var source = movieResumeSource(it, resumeAt, p.pickedCopy);
-        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', source.id, source.ext), source.ext, resumeAt, null, moviePreparation, keepFocusVisible);
+        addLangBadges(A.$('.langbox', body), A.streamUrl('movie', source.id, source.ext), source.ext, resumeAt, null, moviePreparation, keepFocusVisible, scanOrigin('movie', it, source));
         // benzer içerikler: aynı kategoriden
         var catId = md.category_id || base.cat;
         if (catId) {
@@ -1048,7 +1056,7 @@
         addRemoveButton(btns, 's' + s.id);
         anchorActions(btns);
         var target = cont || first;
-        if (target) addLangBadges(A.$('.langbox', body), A.streamUrl('series', target.id, target.ext), target.ext, cont && pr.t, 'S' + target.season + 'E' + target.num, null, keepFocusVisible);
+        if (target) addLangBadges(A.$('.langbox', body), A.streamUrl('series', target.id, target.ext), target.ext, cont && pr.t, 'S' + target.season + 'E' + target.num, null, keepFocusVisible, scanOrigin('series', s, target));
 
         // sezon sekmeleri + bölümler
         var area = A.$('.eparea', body);
@@ -1076,7 +1084,7 @@
               '<div class="pl clamp2 nt">' + esc(e.plot || '') + '</div></div>' +
               (pct >= 95 ? '<span class="done">' + A.icon.check + '</span>' : '') +
               (pct > 0 && pct < 95 ? '<span class="bar"><i style="width:' + pct + '%"></i></span>' : ''));
-            trackCard(card, 'series', e);
+            trackCard(card, 'series', e, undefined, s);
             A.fc(card, 'ep-' + e.id, function () { A.playSeries(s, e.id, false, d); });
             track.appendChild(card);
           });

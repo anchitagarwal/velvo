@@ -1112,12 +1112,14 @@
   // with a size the TV itself decoded this session deciding that episode's
   // frame size, never its scan. A size stored on an earlier launch is one
   // more claim. Either counts only while Details, when cached, still list
-  // the episode in the same container. Rows repeating an episode ID must agree. Returns
+  // the episode in the same container, as does the size a scan read in the
+  // episode's header (scanned, see copyQuality), one more claim too. Rows
+  // repeating an episode ID must agree. Returns
   // the distinct qualities of the episodes, their explicit claims, whether
   // rows of one episode conflict and whether every row Details list has a
   // valid ID (a finite number or a non-blank string, trimmed) and a
   // quality. Without Details the episodes the TV played are only samples.
-  function episodeQualities(item, stored) {
+  function episodeQualities(item, stored, scanned) {
     var episodes = Object.create(null), rows = 0, unmeasured = false, data = A.cachedMediaDetails ? A.cachedMediaDetails('series', item.id) : null;
     var seasons = data && data.episodes && typeof data.episodes === 'object' ? data.episodes : {};
     function entry(id) { return episodes[id] || (episodes[id] = {explicit:[], measured:[], unknown:false, exts:[]}); }
@@ -1141,6 +1143,15 @@
       var size = kept[id], tier = sameStored(size, identity) ? measuredQuality(size.width, size.height) : '';
       if (!tier || rows && !(episodes[id] && episodes[id].exts.every(function (ext) { return ext === size.ext; }))) return;
       var known = entry(id);
+      known.measured.push(tier);
+      known.unknown = false;
+    });
+    // Details that list no episode at all leave a header's episode out too.
+    var listed = data && data.episodes && typeof data.episodes === 'object' && Object.keys(seasons).every(function (season) { return Array.isArray(seasons[season]); });
+    var headers = scanned && A.seriesScannedVideo(item, containers || (listed ? Object.create(null) : null));
+    if (headers) Object.keys(headers).forEach(function (id) {
+      var tier = measuredQuality(headers[id].width, headers[id].height), known = tier && entry(id);
+      if (!known) return;
       known.measured.push(tier);
       known.unknown = false;
     });
@@ -1191,8 +1202,10 @@
   // 1080i with measured 1080-line frames stays 1080i, as for one copy. A
   // frame size series Details give for the show is such a sample too. A
   // category names the quality only when nothing else does, and only when
-  // the record's categories name one.
-  function copyQuality(item, type, has, stored) {
+  // the record's categories name one. scanned: also count the frame size a
+  // track scan of this session read in the header of this exact copy, or of
+  // episodes, as one more measured claim like a stored size.
+  function copyQuality(item, type, has, stored, scanned) {
     var series = type === 'series', unknown = {quality:'', sampled:false}, quality, own;
     var data = A.cachedMediaDetails ? A.cachedMediaDetails(type, item.id) : null;
     var parts = data && A.mediaDetailsParts ? A.mediaDetailsParts(type, data) : [];
@@ -1210,10 +1223,12 @@
       if (kept && kept.ext === openedContainer(detailsContainer(data) || item.ext) && sameStored(kept, A.sizeIdentity(item, 'movie'))) {
         measured.push(measuredQuality(kept.width, kept.height));
       }
+      var header = scanned && A.movieScannedVideo(item);
+      if (header) measured.push(measuredQuality(header.width, header.height));
     }
     own = claimedQuality(claimed, measured);
     if (series) {
-      var episodes = episodeQualities(item, stored), found = episodes.list;
+      var episodes = episodeQualities(item, stored, scanned), found = episodes.list;
       recordClaims(parts.map(function (part) { return {video:part.video}; }), true).measured.forEach(function (sample) {
         if (sample && found.indexOf(sample) < 0) found.push(sample);
       });
@@ -1261,7 +1276,9 @@
     var explicit = badges.concat([tags]).map(function (text) { return ' ' + tagWords(text) + ' '; });
     function has(term) { return explicit.some(function (text) { return text.indexOf(' ' + term + ' ') >= 0; }); }
     function tier(list, within) { return list.filter(function (entry) { return entry[entry.length - 1].some(within); }); }
-    var found = copyQuality(item, type, has, stored);
+    // A size from a header alone changes the label, never the order.
+    var ranked = copyQuality(item, type, has, stored), scan = type === 'series' ? A.seriesScannedVideo : A.movieScannedVideo;
+    var found = scan && scan(item) ? copyQuality(item, type, has, stored, true) : ranked;
     var rip = tier(prerelease, has).pop();
     var hints = taggedLanguageHints(item, tags);
     var language = languageLabel(hints);
@@ -1269,7 +1286,7 @@
     var source = sources.filter(function (entry) { return entry[1].some(has); })[0];
     var ext = resumeContainer(item);
     return {
-      quality:found.quality, sampled:!!found.quality && found.sampled, score:qualityScore(found.quality), rip:rip ? rip[0] : '', ripRank:rip ? rip[1] : 0,
+      quality:found.quality, sampled:!!found.quality && found.sampled, score:qualityScore(ranked.quality), rip:rip ? rip[0] : '', ripRank:rip ? rip[1] : 0,
       hdr:has('dolby vision') || has('dovi') ? 'Dolby Vision' : has('hdr') || has('hdr10') ? 'HDR' : '',
       language:language, audio:language,
       cut:cut ? cut[1] : '', source:source ? source[0] : '', ext:ext ? ext.toUpperCase() : ''

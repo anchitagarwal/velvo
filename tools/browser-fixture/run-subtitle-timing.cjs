@@ -4,7 +4,8 @@
 // headless Chrome: the layout at 1920x1080 in English and Turkish, native
 // focus and blur of the text field, dragging, unusable text, the order of
 // TV keyboard and key events, hidden controls under the pointer, and automatic
-// sync with its messages, speed conversion and Undo. The video clock is simulated and the network is blocked.
+// sync with its messages, speed conversion and Undo. Also held OK, FF and RW
+// with native key repeats. The video clock is simulated and the network is blocked.
 // Usage: node tools/browser-fixture/run-subtitle-timing.cjs [screenshot directory]
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -13,7 +14,7 @@ const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {launch} = require('./cdp.cjs');
 
-const OK = 13, LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, BACK = 461, ESC = 27;
+const OK = 13, LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, BACK = 461, ESC = 27, FF = 417, RW = 412;
 const out = path.resolve(process.argv[2] || path.join(os.tmpdir(), 'velvo-subtitle-timing'));
 const helpers = `window.__fx = {
   key: function () { return App.focus.cur && App.focus.cur.getAttribute('data-key'); },
@@ -179,6 +180,31 @@ const helpers = `window.__fx = {
     assert.deepEqual([(await state()).controls, (await state()).calls], [false, 'pause']);
     await c.key(ESC);
     assert.equal(await c.evaluate('App.router.top().name'), 'before');
+
+    // Held keys, with real repeats and timers.
+    const preview = () => c.evaluate(`(function () { var p = document.querySelector('.scrub-panel'); return p.classList.contains('hidden') ? null : p.querySelector('.destination').textContent.split('   ')[1]; }())`);
+    for (const flagged of [true, false]) {
+      await open(); await c.move(5, 5);
+      if ((await state()).controls) await c.key(BACK);
+      await c.hold(OK, 600, {flagged});
+      now = await state();
+      assert.deepEqual([now.controls, now.key, now.calls], [true, 'p-play', ''], 'opens the controls only');
+      await c.hold(OK, 600, {flagged});
+      assert.equal((await state()).calls, 'pause');
+      await c.evaluate('window.__video.calls = []; App.focus.set(__fx.node("p-fwd"))');
+      await c.hold(OK, 600, {flagged}); await c.sleep(400);
+      assert.equal(await preview(), '+10s');
+      assert.equal((await state()).calls, 'pause,seek');
+      await c.hold(OK, 600, {flagged});
+      assert.deepEqual([await preview(), (await state()).calls], [null, 'pause,seek,play'], 'confirmed once');
+      for (const [code, label] of [[FF, '+5m'], [RW, '−5m']]) {
+        await c.evaluate('window.__video.time = 3000');
+        await c.hold(code, 8600, {flagged});
+        assert.equal(await preview(), label);
+        await c.key(BACK);
+        assert.deepEqual([await preview(), await c.evaluate('window.__video.time'), (await state()).route], [null, 3000, 'player']);
+      }
+    }
 
     // Automatic sync against synthetic built-in tracks, with real timers.
     const hint = () => c.evaluate(`document.querySelector('.st-hint').textContent`);
