@@ -16,8 +16,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 56px 0; }
 </style></head><body><main>
 <svg class="mark" viewBox="0 0 512 512" aria-hidden="true"><rect width="512" height="512" rx="112" fill="#1c0812"/><path d="M150 112 L256 300 L362 112" fill="none" stroke="#e6005c" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/><rect x="136" y="356" width="240" height="30" rx="15" fill="#fff"/><rect x="186" y="408" width="140" height="30" rx="15" fill="#fff" fill-opacity=".55"/></svg>
 <h1 id="velvo-privacy-policy">Velvo Privacy Policy</h1>
-<p><i>Effective date: 3 October 2026</i> · <a href="#velvo-gizlilik-politikasi">Türkçe</a></p>
-<p><b>Short version: Velvo collects no data. Everything you enter stays on your TV.</b></p>
+<p><i>Effective date: 27 December 2026</i> · <a href="#velvo-gizlilik-politikasi">Türkçe</a></p>
+<p><b>Velvo has no server or analytics. It stores your settings on your TV.</b></p>
 <h2 id="what-is-stored-on-your-tv">What is stored on your TV</h2>
 <p>The app keeps the following in its own local storage on the TV:</p>
 <ul>
@@ -29,14 +29,18 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 56px 0; }
 <li>Profiles: name and color</li>
 <li>Your preferences: interface language, preferred audio and subtitle language, subtitle style and home screen rows</li>
 <li>Watch progress, My List, and the audio/subtitle choice you made for each series</li>
+<li>For Xtream accounts, the picture size of up to 200 movies and episodes you played, per profile: their ID numbers in your playlist, file container, width and height, and hashes of the title with its year and of the IMDb ID. Velvo uses them to label versions and does not send them anywhere.</li>
+<li>An optional OMDb API key and cached movie ratings</li>
+<li>An optional OpenSubtitles API key and downloaded subtitles</li>
 </ul>
-<p>None of this is sent to the Velvo developers or anyone else.</p>
 <h2 id="where-the-app-connects">Where the app connects</h2>
 <p>Velvo has no server of its own. It only connects to:</p>
 <ol>
-<li><b>The server or playlist you entered</b>, and the streams it lists. When you open an MKV file, Velvo downloads the first ~1.5 MB of it from that server to read the list of audio and subtitle tracks.</li>
+<li><b>The server or playlist you entered</b>, and the streams it lists. Velvo checks track information while you browse. For supported MP4 and MKV files, opening details or focusing a Continue Watching tile can load the index and up to 4 MiB near the playback position. The local relay keeps one completed MP4 index in TV memory for up to five minutes.</li>
 <li><b>Image addresses provided by your playlist</b>, such as posters and channel logos. These may be hosted by third parties, for example TMDB (<code>image.tmdb.org</code>).</li>
 <li><b>The YouTube app.</b> If you press the trailer button, the TV's YouTube app opens with that video.</li>
+<li><b>OMDb</b>, if you save an OMDb API key in Settings. To find movie ratings, Velvo sends that key and either the movie's IMDb ID or its title and release year to OMDb. If a lookup fails, Velvo can check your playlist provider's movie details and search OMDb again for a match.</li>
+<li><b>OpenSubtitles</b>, when you request subtitles. The search can include a title, year, language, episode numbers, a file fingerprint and file size. The app uses your API key to search and download subtitles.</li>
 </ol>
 <p>These services are run by your provider or by third parties, and their own privacy policies apply.</p>
 <h2 id="what-velvo-does-not-do">What Velvo does not do</h2>
@@ -49,8 +53,9 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 56px 0; }
 <p>Velvo uses webOS system services on the TV to select subtitle and audio tracks and to open the YouTube app. These requests are handled by the TV itself. LG's own privacy policy covers the TV and its services.</p>
 <h2 id="deleting-your-data">Deleting your data</h2>
 <ul>
-<li><b>Settings → IPTV account → Sign out</b> removes your playlist details.</li>
-<li><b>Deleting a profile</b> removes that profile's preferences, progress, list and track choices.</li>
+<li><b>Settings → IPTV account → Sign out</b> removes your playlist details. Signing out or changing accounts also stops Velvo from using the saved picture sizes, but they stay on the TV until new ones replace them, the profile is deleted or Velvo is uninstalled.</li>
+<li><b>Settings → Movie Ratings → Remove key</b> removes the OMDb key and clears cached scores.</li>
+<li><b>Deleting a profile</b> removes that profile's preferences, progress, list, track choices and saved picture sizes.</li>
 <li><b>Uninstalling Velvo</b> removes everything it stored.</li>
 </ul>
 <h2 id="children">Children</h2>
@@ -59,8 +64,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 56px 0; }
 <p>Changes to this policy are published in this repository with a new effective date. Questions can be asked through the project's <a href="https://github.com/FTanBorn/velvo/issues">GitHub issues</a>.</p>
 <hr>
 <h1 id="velvo-gizlilik-politikasi">Velvo Gizlilik Politikası</h1>
-<p><i>Yürürlük tarihi: 3 Ekim 2026</i> · <a href="#velvo-privacy-policy">English</a></p>
-<p><b>Kısaca: Velvo hiçbir veri toplamaz. Girdiğin her şey TV'nde kalır.</b></p>
+<p><i>Yürürlük tarihi: 27 Aralık 2026</i> · <a href="#velvo-privacy-policy">English</a></p>
+<p><b>Velvo'nun sunucusu veya analiz hizmeti yoktur. Ayarların TV'nde saklanır.</b></p>
 <h2 id="tv-nde-saklananlar">TV'nde saklananlar</h2>
 <p>Uygulama aşağıdakileri TV'deki kendi yerel depolamasında tutar:</p>
 <ul>
@@ -72,14 +77,18 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 56px 0; }
 <li>Profiller: ad ve renk</li>
 <li>Tercihlerin: arayüz dili, tercih edilen ses ve altyazı dili, altyazı görünümü ve ana sayfa satırları</li>
 <li>İzleme ilerlemesi, Listem ve her dizi için yaptığın ses/altyazı seçimi</li>
+<li>Xtream hesaplarında, her profil için oynattığın en fazla 200 film ve bölümün görüntü boyutu: listendeki kimlik numaraları, dosya türü, genişlik ve yükseklik ile yıl dahil adın ve IMDb kimliğinin karma (hash) değerleri. Velvo bunları sürümleri etiketlemek için kullanır ve hiçbir yere göndermez.</li>
+<li>İsteğe bağlı OMDb API anahtarı ve önbelleğe alınan film puanları</li>
+<li>İsteğe bağlı OpenSubtitles API anahtarı ve indirilen altyazılar</li>
 </ul>
-<p>Bunların hiçbiri Velvo geliştiricilerine ya da başka birine gönderilmez.</p>
 <h2 id="uygulamanin-baglandigi-yerler">Uygulamanın bağlandığı yerler</h2>
 <p>Velvo'nun kendine ait bir sunucusu yoktur. Uygulama yalnızca şunlara bağlanır:</p>
 <ol>
-<li><b>Girdiğin sunucu ya da liste</b> ve listedeki yayınlar. Bir MKV dosyasını açtığında Velvo, ses ve altyazı kanallarını okumak için dosyanın ilk ~1,5 MB'ını bu sunucudan indirir.</li>
+<li><b>Girdiğin sunucu ya da liste</b> ve listedeki yayınlar. Velvo, gezinirken ses ve altyazı bilgilerini kontrol eder. Desteklenen MP4 ve MKV dosyalarında ayrıntıları açtığında veya Kaldığın Yerden Devam Et satırındaki bir içeriğe odaklandığında dizini ve oynatma noktasına yakın en fazla 4 MiB veriyi önceden yükleyebilir. Yerel hizmet tek bir tamamlanmış MP4 dizinini TV belleğinde en fazla beş dakika tutar.</li>
 <li><b>Listenin verdiği görsel adresleri</b> (afişler, kanal logoları). Bunlar üçüncü taraf sunucularda olabilir, örneğin TMDB (<code>image.tmdb.org</code>).</li>
 <li><b>YouTube uygulaması.</b> Fragman düğmesine basarsan TV'nin YouTube uygulaması o videoyla açılır.</li>
+<li><b>OMDb</b>, Ayarlar'da bir OMDb API anahtarı kaydedersen kullanılır. Film puanlarını bulmak için anahtar ve filmin IMDb kimliği veya adı ve çıkış yılı OMDb'ye gönderilir. Eşleşme bulunamazsa Velvo, yayın sağlayıcından film ayrıntılarını alıp OMDb'de yeniden arama yapabilir.</li>
+<li><b>OpenSubtitles</b>, altyazı istediğinde kullanılır. Aramalarda başlık, yıl, dil, bölüm numaraları, dosya parmak izi ve boyutu gönderilebilir. Arama ve indirme için API anahtarın kullanılır.</li>
 </ol>
 <p>Bu hizmetleri sağlayıcın ya da üçüncü taraflar işletir ve kendi gizlilik politikaları geçerlidir.</p>
 <h2 id="velvo-nun-yapmadiklari">Velvo'nun yapmadıkları</h2>
@@ -92,8 +101,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 56px 0; }
 <p>Velvo; altyazı ve ses kanalını seçmek ve YouTube uygulamasını açmak için TV'deki webOS sistem servislerini kullanır. Bu istekleri TV'nin kendisi işler. TV ve servisleri için LG'nin kendi gizlilik politikası geçerlidir.</p>
 <h2 id="verilerini-silmek">Verilerini silmek</h2>
 <ul>
-<li><b>Ayarlar → IPTV hesabı → Hesaptan çık</b>, liste bilgilerini siler.</li>
-<li><b>Bir profili silmek</b>, o profilin tercihlerini, ilerlemesini, listesini ve kanal seçimlerini siler.</li>
+<li><b>Ayarlar → IPTV hesabı → Hesaptan çık</b>, liste bilgilerini siler. Hesaptan çıktığında veya hesabı değiştirdiğinde Velvo kayıtlı görüntü boyutlarını da artık kullanmaz; ancak bunlar yenileriyle değiştirilene, profil silinene veya Velvo kaldırılana kadar TV'de kalır.</li>
+<li><b>Bir profili silmek</b>, o profilin tercihlerini, ilerlemesini, listesini, kanal seçimlerini ve kayıtlı görüntü boyutlarını siler.</li>
 <li><b>Velvo'yu kaldırmak</b>, uygulamanın sakladığı her şeyi siler.</li>
 </ul>
 <h2 id="cocuklar">Çocuklar</h2>

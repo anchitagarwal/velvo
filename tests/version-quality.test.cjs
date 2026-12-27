@@ -31,7 +31,8 @@ function details(s, type, id, data) {
 }
 const movie = (App, id, name, fields = {}) => App.toItem.movie(Object.assign({stream_id:id, name, container_extension:'mp4', category_id:'1'}, fields));
 const show = (App, id, name, fields = {}) => App.toItem.series(Object.assign({series_id:id, name, category_id:'1'}, fields));
-const labels = (App, copies, type) => Array.from(App.discovery.versionOptions(copies, null, type), option => [option.item.id, option.label]);
+// These tests read quality only: an unknown movie copy counts as such whatever else describes it.
+const labels = (App, copies, type) => Array.from(App.discovery.versionOptions(copies, null, type), option => [option.item.id, option.detail || option.label]);
 
 test('a resolution or quality the listing states survives conversion for movies and shows; anything else is dropped', () => {
   const {App} = setup();
@@ -45,16 +46,16 @@ test('a resolution or quality the listing states survives conversion for movies 
   }
 });
 
-test('cached Details frame sizes label untagged copies; the rest stay explicitly unknown and individually selectable', () => {
+test('cached Details frame sizes label untagged copies; the rest stay explicitly unknown', () => {
   const s = setup(), App = s.App;
   const copies = [1, 2, 3, 4].map(id => movie(App, id, 'Sparse Film (2024)'));
-  assert.deepEqual(labels(App, copies), [[1, 'Quality unknown'], [2, 'Quality unknown · Copy 2'], [3, 'Quality unknown · Copy 3'], [4, 'Quality unknown · Copy 4']]);
+  assert.deepEqual(labels(App, copies), [[1, 'Quality unknown'], [2, 'Quality unknown'], [3, 'Quality unknown'], [4, 'Quality unknown']]);
   details(s, 'movie', 2, {info:{video:{width:3840, height:1600}}});
   details(s, 'movie', 3, {info:{video:{width:1280, height:534}}});
   details(s, 'movie', 4, {info:{video:[]}});
   const requests = s.requests.length;
   // Higher resolutions first; the unknown copies keep catalog order.
-  assert.deepEqual(labels(App, copies), [[2, '4K'], [3, '720p'], [1, 'Quality unknown'], [4, 'Quality unknown · Copy 2']]);
+  assert.deepEqual(labels(App, copies), [[2, '4K'], [3, '720p'], [1, 'Quality unknown'], [4, 'Quality unknown']]);
   assert.equal(s.requests.length, requests, 'labels read only cached Details');
 });
 
@@ -72,7 +73,7 @@ test('tags, the listing field and Details must agree; a conflict keeps the quali
   details(s, 'movie', 12, {info:{video:{width:1920, height:1080}}});
   details(s, 'movie', 13, {info:{video:{width:1920, height:1080}}});
   details(s, 'movie', 15, {info:{video:{width:3840, height:2160}}});
-  assert.deepEqual(labels(App, copies), [[16, '4K'], [12, '1080p'], [13, '1080i'], [14, '1080p · Copy 2'], [11, 'Quality unknown'], [15, 'Quality unknown · Copy 2']]);
+  assert.deepEqual(labels(App, copies), [[16, '4K'], [12, '1080p'], [13, '1080i'], [14, '1080p · Copy 2'], [11, 'Quality unknown'], [15, 'Quality unknown']]);
 });
 
 test('a size the TV decoded after this copy advanced decides for that copy only', () => {
@@ -113,7 +114,7 @@ test('a category names the quality only when the record\'s categories name exact
     movie(App, 42, 'Category Film (2019)', {category_id:'2', category_ids:['2', '3']}),
     movie(App, 43, 'Category Film (2019)', {category_id:'1'})
   ];
-  assert.deepEqual(labels(App, copies), [[41, '4K'], [42, 'Quality unknown'], [43, 'Quality unknown · Copy 2']]);
+  assert.deepEqual(labels(App, copies), [[41, '4K'], [42, 'Quality unknown'], [43, 'Quality unknown']]);
   const titled = [movie(App, 51, 'Cam (2020)'), movie(App, 52, 'HD Hunters (2020)'), movie(App, 53, 'The 1080p Affair (2020)')];
   assert.deepEqual(labels(App, titled).map(([, label]) => label.replace(/ · Copy \d$/, '')), ['Quality unknown', 'Quality unknown', 'Quality unknown']);
 });
@@ -181,7 +182,7 @@ test('conflicting claims stay unknown: several tags, several listing fields and 
   ];
   // A size the TV decoded for this copy still decides.
   App.movieWorkedVideo = item => item.id === 75 ? {width:1280, height:720} : null;
-  assert.deepEqual(labels(App, copies), [[74, '4K'], [73, '1080p'], [75, '720p'], [71, 'Quality unknown'], [72, 'Quality unknown · Copy 2']]);
+  assert.deepEqual(labels(App, copies), [[74, '4K'], [73, '1080p'], [75, '720p'], [71, 'Quality unknown'], [72, 'Quality unknown']]);
   App.movieWorkedVideo = null;
 
   // Repeated catalog rows of one listing: every row's claims count.
@@ -195,7 +196,7 @@ test('conflicting claims stay unknown: several tags, several listing fields and 
   let catalog;
   App.discovery.load('movie', (err, result) => { assert.ifError(err); catalog = result; });
   const byId = id => catalog.items.find(item => item.id === id);
-  assert.deepEqual(labels(App, [byId(91), byId(92), byId(93)]), [[93, '1080p'], [91, 'Quality unknown'], [92, 'Quality unknown · Copy 2']]);
+  assert.deepEqual(labels(App, [byId(91), byId(92), byId(93)]), [[93, '1080p'], [91, 'Quality unknown'], [92, 'Quality unknown']]);
 });
 
 test('measured sizes keep conventional tiers for cropped frames and show other sizes as measured', () => {
@@ -286,9 +287,9 @@ test('explicit 1080i and 1080p conflict; a measured 1080-line frame keeps an exp
     [153, '1080i'],                // the listing's size agrees with the tag
     [154, '1080i · Copy 2'],       // a decoded 1080-line frame keeps the tag's scan
     [151, 'Quality unknown'],      // conflicting fields
-    [152, 'Quality unknown · Copy 2'], // conflicting title tags
-    [155, 'Quality unknown · Copy 3'], // a decoded frame does not settle the scan
-    [157, 'Quality unknown · Copy 4']  // a tag against a field, despite a measured 1080 frame
+    [152, 'Quality unknown'], // conflicting title tags
+    [155, 'Quality unknown'], // a decoded frame does not settle the scan
+    [157, 'Quality unknown']  // a tag against a field, despite a measured 1080 frame
   ]);
   App.movieWorkedVideo = null;
 
@@ -322,7 +323,7 @@ test('cached movie_data sizes count like info sizes, disagreeing parts stay unkn
   const requests = s.requests.length;
   // Verified playback of copy 184 decides between its parts.
   App.movieWorkedVideo = item => item.id === 184 ? {width:1280, height:720} : null;
-  assert.deepEqual(labels(App, copies), [[181, '4K'], [182, '1080p'], [184, '720p'], [183, 'Quality unknown'], [185, 'Quality unknown · Copy 2']]);
+  assert.deepEqual(labels(App, copies), [[181, '4K'], [182, '1080p'], [184, '720p'], [183, 'Quality unknown'], [185, 'Quality unknown']]);
   assert.equal(s.requests.length, requests, 'labels read only cached Details');
   App.movieWorkedVideo = null;
 
@@ -340,4 +341,148 @@ test('cached movie_data sizes count like info sizes, disagreeing parts stay unkn
     [192, 'HD · Copy 2'],
     [193, 'HD · Copy 3']           // null (JSON's NaN), object and boolean IDs
   ]);
+});
+
+test('explicit values are read strictly: whole known names, sizes and line counts of a resolution field', () => {
+  const {App} = setup();
+  const read = (fields, frame) => App.qualityEvidence(fields, frame);
+  assert.equal(read({resolution:'4K UHD', video_quality:'FullHD'}), '4K,1080p');
+  assert.equal(read({resolution:1080, video_resolution:'720'}), '1080,720');
+  assert.equal(read({video:{width:'1920', height:'800'}}, true), '1920x800');
+  for (const height of [undefined, null, '']) assert.equal(read({video:{width:1920, height}}, true), '1920x0', 'no height stated');
+  assert.equal(read({video:{width:1920, height:1080}}), '', 'only where a probed video is expected');
+  for (const junk of [{quality:1080}, {quality:'Best 1080p'}, {resolution:'8000 kbps'}, {resolution:'1081'}, {quality:['1080p']}, {quality:true},
+    {video:[{width:1920, height:1080}]}, {video:{width:[1920], height:1080}}, {video:{width:true}}, {video:{width:1920, height:'abc'}},
+    {resolution:'1920x000'}, {video_resolution:'3840x000'}, {video:{width:1920, height:0}}, {video:{width:'3840', height:'000'}},
+    {video:{width:1920, height:40}}, {video:{width:50, height:1080}}, {video:{bit_rate:8000000}}, {video:'1920x1080'}]) {
+    assert.equal(read(junk, true), '', JSON.stringify(junk));
+  }
+  // A bare line count does not state the scan type.
+  const copies = [movie(App, 1, 'Lines Film (2020) | 1080i', {resolution:'1080'}), movie(App, 2, 'Lines Film (2020)', {resolution:'1080'}),
+    movie(App, 3, 'Lines Film (2020) | 720p', {resolution:'1080'})];
+  assert.deepEqual(labels(App, copies), [[1, '1080i'], [2, '1080p'], [3, 'Quality unknown']]);
+});
+
+test('resolution and quality fields in cached movie Details label untagged copies and keep every conflict', () => {
+  const s = setup(), App = s.App;
+  const names = {201:'', 202:'', 203:' | 1080i', 204:' | 4K', 205:'', 206:' | 1080p', 207:'', 208:''};
+  const copies = Object.keys(names).map(id => movie(App, +id, 'Stated Film (2022)' + names[id]));
+  details(s, 'movie', 201, {info:{resolution:'3840x2160', video:[]}});
+  details(s, 'movie', 202, {movie_data:{stream_id:202, quality:'FHD'}});
+  details(s, 'movie', 203, {info:{video_quality:'1080p'}});              // scan conflict with the tag
+  details(s, 'movie', 204, {info:{quality:'720p'}});
+  details(s, 'movie', 205, {info:{quality:'1080p'}, movie_data:{stream_id:205, resolution:'1280x720'}});
+  details(s, 'movie', 206, {info:{quality:'1080i'}});
+  details(s, 'movie', 207, {info:{name:'Stated Film 4K', bitrate:25000, quality:'Excellent'}});
+  details(s, 'movie', 208, {info:{quality:'1080i'}, movie_data:{stream_id:208, quality:'1080p'}});
+  App.movieWorkedVideo = item => item.id === 206 || item.id === 208 ? {width:1920, height:1080} : null;
+  const found = Object.fromEntries(labels(App, copies));
+  assert.deepEqual(found, {201:'4K', 202:'1080p', 203:'Quality unknown', 204:'Quality unknown', 205:'Quality unknown',
+    206:'Quality unknown', 207:'Quality unknown', 208:'Quality unknown'});
+});
+
+test('episode rows and series Details may state a quality; samples stay samples and scan conflicts stay unknown', () => {
+  const s = setup(), App = s.App;
+  const ep = (id, info, fields) => Object.assign({id, info:info || {}}, fields);
+  const size = (width, height) => ({video:{width, height}});
+  const cases = {
+    211:['', {}, [ep(1, {resolution:'1080p'}), ep(2, null, {quality:'FHD'})], '1080p'],
+    212:['', {}, [ep(1, {quality:'720p'}), ep(2)], '720p (sampled)'],
+    213:['', {}, [ep(1, {quality:'1080i'}), ep(2, {quality:'1080p'})], 'Quality unknown'],
+    214:[' | 1080p', {}, [ep(1, {quality:'1080i'})], 'Quality unknown'],
+    215:['', {}, [ep(1, {quality:'HD'}), ep(2, size(1280, 720))], 'HD'],                    // one episode never narrows another
+    216:['', {}, [ep(1, {quality:'HD'}), ep(1, size(1280, 720))], '720p'],                  // two rows of one episode do
+    217:['', {}, [ep(1, Object.assign({quality:'4K'}, size(1280, 720)))], 'Quality unknown'],
+    218:['', {quality:'1080p'}, [ep(1)], '1080p'],                                          // the show's own claim
+    219:['', {quality:'1080p'}, [ep(1, {quality:'720p'})], 'Quality unknown'],
+    220:['', size(1920, 1080), [ep(1)], '1080p (sampled)'],                                 // a probed file, not the whole show
+    221:['', size(1920, 1080), [ep(1, size(1280, 720))], 'Quality unknown'],
+    222:[' | 720p', {}, [ep(1, {quality:'1080i'}), ep(2, size(1920, 1080))], 'Quality unknown'],
+    // Measured 1080 lines agree with 1080i: the tier stays, in any order.
+    224:['', {}, [ep(1, size(1920, 1080)), ep(2, {quality:'1080i'})], '1080i'],
+    225:['', {}, [ep(1, {quality:'1080i'}), ep(2, size(1920, 800))], '1080i'],
+    226:['', {}, [ep(1, size(1920, 1080)), ep(2, {quality:'1080i'}), ep(3)], '1080i (sampled)'],
+    227:['', {}, [ep(1, size(1920, 1080)), ep(2, {quality:'1080p'})], '1080p'],
+    228:['', {}, [ep(1, size(1920, 1080)), ep(2, {quality:'1080i'}), ep(3, {quality:'1080p'})], 'Quality unknown'],
+    229:['', {}, [ep(1, size(1920, 1080)), ep(2, {quality:'1080i'}), ep(3, {quality:'HD'})], 'HD'],   // HD is not narrowed
+    230:['', {}, [ep(1, size(1920, 1080)), ep(2, size(1280, 720))], 'Quality unknown'],
+    231:[' | HD', {}, [ep(1, size(1920, 1080)), ep(2, {quality:'1080i'}), ep(3)], 'HD'],
+    // The show's own frame size or lines against its episodes.
+    232:['', size(1920, 1080), [ep(1, {quality:'1080i'})], '1080i'],
+    233:['', size(1920, 1080), [ep(1, {quality:'1080i'}), ep(2)], '1080i (sampled)'],
+    234:['', {resolution:'1920x1080'}, [ep(1, {quality:'1080i'})], '1080i'],
+    235:['', {resolution:'1920x1080'}, [ep(1, {quality:'1080i'}), ep(2)], '1080i (sampled)'],
+    236:['', {quality:'1080i'}, [ep(1, size(1920, 1080)), ep(2)], '1080i'],
+    237:['', {quality:'1080p'}, [ep(1, size(1920, 1080)), ep(2, {quality:'1080i'})], 'Quality unknown'],
+    238:['', size(1920, 1080), [ep(1, {quality:'HD'})], 'HD']
+  };
+  for (const id of Object.keys(cases)) {
+    const [tags, info, rows, expected] = cases[id];
+    details(s, 'series', +id, {info, episodes:{1:rows}});
+    assert.deepEqual(labels(App, [show(App, +id, 'Stated Show (2021)' + tags)], 'series'), [[+id, expected]]);
+  }
+  // A decoded episode decides its frame size but not its scan type.
+  details(s, 'series', 223, {info:{}, episodes:{1:[ep(1, {quality:'1080i'}), ep(2, {quality:'1080p'})]}});
+  App.seriesWorkedVideo = () => ({1:{width:1920, height:1080}});
+  assert.deepEqual(labels(App, [show(App, 223, 'Stated Show (2021)')], 'series'), [[223, 'Quality unknown']]);
+});
+
+test('file names and labels state a quality only through technical release tokens, and never reach the catalog', () => {
+  const {App} = setup(), read = fields => App.qualityEvidence(fields, true);
+  const cases = {
+    'Some.Film.2020.1080p.WEB-DL.x264-GROUP.mkv':'1080p', 'Some Film (2020) 2160p HDR.mkv':'4K', 'Film.2020.4K.WEB-DL.mkv':'4K',
+    'Film.2020.1080i.HDTV.ts':'1080i', 'Show.S01E02.720p.mkv':'720p', 'Film.1920x800.x264.mp4':'1920x800', 'फ़िल्म.1080p.mkv':'1080p',
+    '/movies/Some.Film.2020.720p.mkv':'720p', '2012.1080p.mkv':'1080p',
+    'Film.2020.1080p.BluRay.720p.mkv':'1080p,720p',        // two claims, kept to conflict
+    'Film.2020.1080p.BluRay.4K.Remastered.mkv':'1080p',    // the master, not the file
+    'The.1080p.Affair.2020.mkv':'', '4K.Story.2020.mkv':'', '1080p.mkv':'', 'HD.Hunters.2020.mkv':'', 'Film.2020.UHD.BluRay.mkv':'',
+    '/4K/x264/Some.Film.2020.mkv':'', 'C:\\1080p\\Film.2020.mkv':'', 'http://fixture.invalid/Film.2020.1080p.mkv':'', '//host/a.2020.1080p.mkv':'',
+    'Film.2020.mkv?quality=1080p':'', 'Film.2020.mkv#1080p':'', 'x%2FFilm.2020.1080p.mkv':'', 'Film.2020.1920x000.mkv':'', 'Film 1080 minutes.mkv':''
+  };
+  for (const name of Object.keys(cases)) {
+    assert.equal(read({filename:name}), cases[name], name);
+    assert.equal(read({file_name:name}), cases[name], name);
+  }
+  assert.equal(read({label:'1080p'}), '1080p');
+  assert.equal(read({label:'Some Film 720p HEVC'}), '720p');
+  for (const label of ['1080p / 4K', 'The 1080p Affair', ['1080p'], 1080, 'Best']) assert.equal(read({label}), '');
+  assert.equal(read({filename:'Film.2020.720p.mkv', quality:'1080p'}), '1080p,720p');
+  // A listing keeps only the names found; one file never speaks for a show.
+  const item = movie(App, 1, 'Some Film (2020)', {filename:'/private-dir/Secret.Name.2020.1080p.WEB.mkv', label:'Private 1080p'});
+  assert.equal(item.resolution, '1080p');
+  assert.ok(!/Secret|private/i.test(JSON.stringify(item)));
+  assert.equal(show(App, 2, 'Some Show (2020)', {filename:'Some.Show.2020.1080p.mkv'}).resolution, undefined);
+});
+
+test('cached Details and episode rows add file name evidence that must agree with every other claim', () => {
+  const s = setup(), App = s.App;
+  details(s, 'movie', 301, {info:{}, movie_data:{stream_id:301, filename:'Named.Film.2020.1080p.WEB.mkv'}});
+  details(s, 'movie', 302, {info:{file_name:'Named.Film.2020.1080p.WEB.mkv', video:{width:1280, height:720}}});
+  details(s, 'movie', 303, {info:{filename:'Named.Film.2020.1080p.WEB.mkv'}});
+  assert.deepEqual(labels(App, [movie(App, 301, 'Named Film (2020)'), movie(App, 302, 'Named Film (2020)'), movie(App, 303, 'Named Film (2020) | 1080i')]),
+    [[301, '1080p'], [302, 'Quality unknown'], [303, 'Quality unknown']]);
+  details(s, 'series', 304, {info:{filename:'Named.Show.2020.720p.mkv'}, episodes:{1:[{id:1, info:{filename:'Named.Show.S01E01.1080p.WEB.mkv'}}, {id:2, info:{}}]}});
+  assert.deepEqual(labels(App, [show(App, 304, 'Named Show (2020)')], 'series'), [[304, '1080p (sampled)']]);
+});
+
+test('every adjacent quality token counts, so a run that disagrees stays unknown instead of its last value', () => {
+  const s = setup(), App = s.App, read = fields => App.qualityEvidence(fields, true);
+  const names = {
+    'Film.1080p.720p.mkv':'1080p,720p', 'Film.1080i.1080p.mkv':'1080i,1080p', 'Film.2020.1080p.720p.GROUP.mkv':'1080p,720p', 'Film.720p.4K.WEB-DL.mkv':'720p,4K',
+    'Film.WEB.1080p.720p.GROUP.mkv':'1080p,720p', 'Film.1920x1080.720p.mkv':'1920x1080,720p', 'Film.1080p.1080p.mkv':'1080p', '1080p.720p.mkv':'1080p,720p',
+    'Film.2020.1080p.4K.Remastered.mkv':'1080p',             // the master, not the file
+    'The.1080p.720p.Affair.2020.mkv':'', '1080p.720p.Story.2020.mkv':'', '/1080p/720p/Film.2020.mkv':'', '1080p.WEB-DL.mkv':'', '1080p.mkv':''
+  };
+  for (const name of Object.keys(names)) assert.equal(read({filename:name}), names[name], name);
+  const stated = {
+    '1080p 720p':'1080p,720p', '1080i 1080p':'1080i,1080p', '1080p WEB-DL':'1080p', '4K HDR':'4K', '4K HDR10 HEVC':'4K', 'UHD HDR':'4K', '1080p UHD':'1080p,4K',
+    '1080p UHD BluRay':'1080p', '1080p WEB 720p':'1080p,720p', 'WEB-DL x264':'',
+    '1080p Affair':'', '4K Story HDR':'', '4K Remaster':'', '4K Remastered HDR':'', '1080p/WEB-DL':'', 'http://fixture.invalid/1080p WEB':'', '//1080p WEB':''
+  };
+  for (const label of Object.keys(stated)) assert.equal(read({label}), stated[label], label);
+  details(s, 'movie', 402, {info:{}, movie_data:{label:'1080p 720p'}});
+  assert.deepEqual(labels(App, [movie(App, 401, 'Run Film (2020)', {filename:'Film.1080p.720p.mkv'}), movie(App, 402, 'Run Film (2020)'),
+    movie(App, 403, 'Run Film (2020)', {filename:'Film.1080i.1080p.mkv'}), movie(App, 404, 'Run Film (2020)', {label:'1080p WEB-DL'}),
+    movie(App, 405, 'Run Film (2020) | 720p', {label:'4K HDR'})]),
+  [[404, '1080p'], [401, 'Quality unknown'], [402, 'Quality unknown'], [403, 'Quality unknown'], [405, 'Quality unknown']]);
 });

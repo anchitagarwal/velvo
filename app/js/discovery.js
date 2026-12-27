@@ -104,6 +104,14 @@
     ['ml', 'Malayalam', 'mal'], ['kn', 'Kannada', 'kan']
   ];
 
+  // A language's long names count anywhere in a label, its short codes only
+  // alone or before a word such as audio.
+  resumeLanguages.forEach(function (language) {
+    var longNames = [words(language[1])].concat(language.slice(2).filter(function (alias) { return alias.length > 3; }));
+    var shortNames = [language[0]].concat(language.slice(2).filter(function (alias) { return alias.length <= 3; }));
+    language.pattern = new RegExp('(?:^| )(?:' + longNames.join('|') + ')(?: |$)|^(?:' + shortNames.join('|') + ')(?: (?:audio|dubbed|dub|movies?|films?))?$');
+  });
+
   function resumeLanguageHints(item) {
     var labels = (Array.isArray(item.badges) ? item.badges.slice() : []).concat([
       item.language || '', item.audioLanguage || '', item.audio_language || '', item.audioLanguages || '', item.languages || '', item.catName || ''
@@ -114,17 +122,51 @@
       if (!text || /\b(?:subtitles?|subbed|subs?|altyazi|sdh|captions?)\b/.test(text)) return;
       if (/\b(?:multi(?: audio| language)?|dual(?: audio)?|multiple languages|cok dilli)\b/.test(text)) multiple = true;
       resumeLanguages.forEach(function (language) {
-        var longName = words(language[1]);
-        var longAliases = language.slice(2).filter(function (alias) { return alias.length > 3; });
-        var shortAliases = [language[0]].concat(language.slice(2).filter(function (alias) { return alias.length <= 3; }));
-        if ([longName].concat(longAliases).some(function (name) { return (' ' + text + ' ').indexOf(' ' + name + ' ') >= 0; }) ||
-            shortAliases.some(function (alias) {
-              return text === alias || new RegExp('^' + alias + ' (?:audio|dubbed|dub|movies?|films?)$').test(text);
-            })) known[language[0]] = true;
+        if (language.pattern.test(text)) known[language[0]] = true;
       });
     });
     return {known:known, multiple:multiple};
   }
+
+  // Every single word that alone names an audio language, as the bit of its
+  // place in the list above, or several unnamed ones. Any other single word
+  // names none, so only longer labels need the patterns.
+  var MULTI_AUDIO = 1 << resumeLanguages.length, audioWords = Object.create(null);
+  audioWords.multi = audioWords.dual = MULTI_AUDIO;
+  resumeLanguages.forEach(function (language, i) {
+    language.forEach(function (alias) { audioWords[words(alias)] = 1 << i; });
+  });
+
+  function audioLabel(text) {
+    var word = text.trim().toLowerCase();
+    if (!/[^a-z0-9]/.test(word)) return audioWords[word] || 0;
+    var hints = resumeLanguageHints({badges:[text]}), found = hints.multiple ? MULTI_AUDIO : 0;
+    resumeLanguages.forEach(function (language, i) { if (hints.known[language[0]]) found |= 1 << i; });
+    return found;
+  }
+
+  function audioField(value) {
+    if (!value) return 0;
+    if (Array.isArray(value)) return value.reduce(function (found, text) { return found | (typeof text === 'string' ? audioField(text) : 0); }, 0);
+    if (typeof value !== 'string') return 0;
+    if (audioWords[value]) return audioWords[value];
+    if (/:\/\/|^\s*\/|\\|[?=]/.test(value)) return 0;
+    for (var labels = value.slice(0, 80).split(/[,;|\/+&]/), found = 0, i = 0; i < labels.length; i++) found |= audioLabel(labels[i]);
+    return found;
+  }
+
+  // The audio languages a record names in explicit audio language fields, by
+  // their names above, with 'Multi audio' for several unnamed ones, or null.
+  // Subtitle and general language fields, paths and addresses are not read,
+  // and the provider's own text is never kept. Every listing of a catalog
+  // is read, so blank fields and plain names or codes stay cheap.
+  A.audioLanguages = function (raw) {
+    var found = audioField(raw.audio_language) | audioField(raw.audioLanguage) | audioField(raw.audio_languages) | audioField(raw.audioLanguages);
+    if (!found) return null;
+    for (var names = [], i = 0; i < resumeLanguages.length; i++) if (found & 1 << i) names.push(resumeLanguages[i][1]);
+    if (found & MULTI_AUDIO) names.push('Multi audio');
+    return names;
+  };
 
   function resumeContainer(item) {
     var ext = String(item.ext || '').toLowerCase();
@@ -952,17 +994,33 @@
     return pixels > 4100 * 2200 ? 5.5 : pixels > 2050 * 1100 ? 4.5 : pixels > 1300 * 740 ? 3.5 : 2.5;
   }
 
-  // The listing's own resolution or quality fields, kept by A.toItem, as
-  // claims: named qualities are explicit, frame sizes are measurements.
+  // Resolution or quality values kept by A.qualityEvidence, as claims:
+  // named qualities are explicit, frame sizes and line counts are
+  // measurements, which say nothing about scanning.
+  var lineTiers = {2160:'4K', 1080:'1080p', 720:'720p', 576:'SD', 480:'SD'};
   function listedQualities(value) {
     var listed = {explicit:[], measured:[]};
-    (typeof value === 'string' ? value.split(',') : []).forEach(function (text) {
-      var size = /^(\d{3,5})x(\d{3,5})$/.exec(text);
+    (typeof value === 'string' && value ? value.split(',') : []).forEach(function (text) {
+      var size = /^(\d{3,5})x(\d{1,5})$/.exec(text);
       if (size) listed.measured.push(measuredQuality(size[1], size[2]));
+      else if (/^\d+$/.test(text)) listed.measured.push(lineTiers[text] || '');
       else listed.explicit.push(/^(?:4K|1080p|1080i|720p|HD|SD)$/.test(text) ? text : text === '2160p' ? '4K' :
         /^(?:576|480|360)[pi]$/.test(text) ? 'SD' : '');
     });
     return listed;
+  }
+
+  // The claims of several records, or parts of one, together. frame: their
+  // probed video sizes count too.
+  function recordClaims(records, frame) {
+    var claims = {explicit:[], measured:[]};
+    records.forEach(function (record) {
+      if (!record || typeof record !== 'object' || Array.isArray(record) || !A.qualityEvidence) return;
+      var listed = listedQualities(A.qualityEvidence(record, frame));
+      claims.explicit = claims.explicit.concat(listed.explicit);
+      claims.measured = claims.measured.concat(listed.measured);
+    });
+    return claims;
   }
 
   // HD covers 720p and 1080p. A measured size agrees only with itself. A
@@ -988,40 +1046,123 @@
     return result;
   }
 
-  // Frame sizes of episodes: cached series Details by episode ID, with a
-  // size the TV itself decoded deciding that episode. Rows repeating an
-  // episode ID must agree. Returns the agreed tier ('' without sizes, null
-  // when episodes or rows of one episode disagree) and whether every row
-  // Details list has a valid ID (a finite number or a non-blank string,
-  // trimmed) and a size. Without
-  // Details the episodes the TV played are only samples.
-  function episodeQuality(item) {
-    var sizes = Object.create(null), rows = 0, unmeasured = false, data = A.cachedMediaDetails ? A.cachedMediaDetails('series', item.id) : null;
+  // The quality explicit claims and measured sizes of one copy or episode
+  // agree on, '' with none or null on a conflict. Explicit claims first, so
+  // a measured frame never changes or settles their scan.
+  function claimedQuality(explicit, measured) {
+    var named = agreedQuality(explicit, true), size = agreedQuality(measured);
+    return named === null || size === null ? null : agreedQuality([named, size]);
+  }
+
+  // Scan types claims name, 1080p and 1080i. Two of them conflict.
+  function namedScans(claims) {
+    return ['1080p', '1080i'].filter(function (name) { return claims.indexOf(name) >= 0; });
+  }
+
+  // The container movie_data in a movie's cached Details names, exactly as
+  // stated, or ''. Playback opens that one, else the listing's, and never
+  // one info names. An unfamiliar one still counts: it is another file.
+  function detailsContainer(data) {
+    var part = data && data.movie_data;
+    return part && typeof part === 'object' && part.container_extension ? String(part.container_extension) : '';
+  }
+
+  // The container playback opens for a stated extension: MP4 when none is
+  // stated, as in A.streamUrl, and '', which matches nothing, for one that
+  // is not known. For comparing files only, never for a label.
+  function openedContainer(ext) { return resumeContainer({ext:ext || 'mp4'}); }
+
+  // The film or show a decoded size belongs to, read the same way when
+  // playback notes the size and when a menu uses it. item is a listing, or
+  // what playback knows of one. title (without release tags), year and imdb
+  // are '' when unknown. Details already in the session cache fill in a
+  // missing year or IMDb ID and name a movie's container (ext, see
+  // detailsContainer); nothing is requested. conflict: the listing
+  // contradicts itself. years and imdbs are every value the listing and
+  // Details state, so a later contradiction between them shows. key and
+  // imdbKey are the hashes kept across launches; key is '' without both a
+  // title and a year, or when the listing and Details contradict themselves
+  // or each other.
+  A.sizeIdentity = function (item, type) {
+    var imdb = versionImdb(item), identity = resumeIdentity({title:releaseTags(item.title).title, year:item.year});
+    var data = A.cachedMediaDetails ? A.cachedMediaDetails(type, item.id) : null;
+    var found = {title:identity ? identity.title : '', year:'', imdb:'', ext:type === 'movie' ? detailsContainer(data).toLowerCase() : '',
+      conflict:!!(item.yearConflict || item.imdbConflict) || imdb === null || !identity, years:[], imdbs:[]};
+    function add(list, value) { if (value && list.indexOf(value) < 0) list.push(value); }
+    add(found.years, identity && identity.year);
+    add(found.imdbs, A.imdbKey(item.versionImdb));
+    add(found.imdbs, A.imdbKey(item.imdbId));
+    (data ? A.mediaDetailsParts(type, data) : []).forEach(function (part) {
+      A.imdbEvidence(part).ids.forEach(function (id) { add(found.imdbs, id); });
+      A.itemYears({title:'', year:''}, part).forEach(function (stated) { add(found.years, stated); });
+    });
+    found.year = found.years[0] || '';
+    found.imdb = found.imdbs[0] || '';
+    var clash = found.conflict || found.years.length > 1 || found.imdbs.length > 1;
+    found.key = !clash && found.title && found.year ? hashText(found.title + '|' + found.year) : '';
+    found.imdbKey = found.imdb ? hashText(found.imdb) : '';
+    return found;
+  };
+
+  function sameStored(size, identity) {
+    return !!identity.key && size.key === identity.key && (!size.imdb || !identity.imdbKey || size.imdb === identity.imdbKey);
+  }
+
+  // What episodes say about a show: cached series Details by episode ID,
+  // with a size the TV itself decoded this session deciding that episode's
+  // frame size, never its scan. A size stored on an earlier launch is one
+  // more claim. Either counts only while Details, when cached, still list
+  // the episode in the same container. Rows repeating an episode ID must agree. Returns
+  // the distinct qualities of the episodes, their explicit claims, whether
+  // rows of one episode conflict and whether every row Details list has a
+  // valid ID (a finite number or a non-blank string, trimmed) and a
+  // quality. Without Details the episodes the TV played are only samples.
+  function episodeQualities(item, stored) {
+    var episodes = Object.create(null), rows = 0, unmeasured = false, data = A.cachedMediaDetails ? A.cachedMediaDetails('series', item.id) : null;
     var seasons = data && data.episodes && typeof data.episodes === 'object' ? data.episodes : {};
+    function entry(id) { return episodes[id] || (episodes[id] = {explicit:[], measured:[], unknown:false, exts:[]}); }
     Object.keys(seasons).forEach(function (season) {
       (Array.isArray(seasons[season]) ? seasons[season] : []).forEach(function (episode) {
         rows++;
-        var video = episode && episode.info && episode.info.video;
-        var tier = video && typeof video === 'object' ? measuredQuality(video.width, video.height) : '';
         var id = !episode ? '' : typeof episode.id === 'number' ? isFinite(episode.id) ? String(episode.id) : '' :
           typeof episode.id === 'string' ? episode.id.trim() : '';
         if (!id) { unmeasured = true; return; }
-        (sizes[id] || (sizes[id] = [])).push(tier);
+        var claims = recordClaims([episode, episode.info], true), known = entry(id);
+        if (!claims.explicit.concat(claims.measured).some(Boolean)) known.unknown = true;
+        known.explicit = known.explicit.concat(claims.explicit);
+        known.measured = known.measured.concat(claims.measured);
+        known.exts.push(openedContainer(episode.container_extension));
       });
     });
-    var native = A.seriesWorkedVideo ? A.seriesWorkedVideo(item) : null;
+    var containers = rows ? Object.create(null) : null;
+    if (rows) Object.keys(episodes).forEach(function (id) { containers[id] = episodes[id].exts; });
+    var kept = stored && stored.series[String(item.id)], identity = kept && A.sizeIdentity(item, 'series');
+    if (kept) Object.keys(kept).forEach(function (id) {
+      var size = kept[id], tier = sameStored(size, identity) ? measuredQuality(size.width, size.height) : '';
+      if (!tier || rows && !(episodes[id] && episodes[id].exts.every(function (ext) { return ext === size.ext; }))) return;
+      var known = entry(id);
+      known.measured.push(tier);
+      known.unknown = false;
+    });
+    var native = A.seriesWorkedVideo ? A.seriesWorkedVideo(item, containers) : null;
     if (native) Object.keys(native).forEach(function (id) {
-      var measured = native[id] && measuredQuality(native[id].width, native[id].height);
-      if (measured) sizes[id] = [measured];
+      var tier = native[id] && measuredQuality(native[id].width, native[id].height);
+      if (!tier) return;
+      var known = entry(id);
+      known.explicit = tier === '1080p' ? namedScans(known.explicit) : [];
+      known.measured = [tier];
+      known.unknown = false;
     });
-    var tiers = [], conflict = false;
-    Object.keys(sizes).forEach(function (id) {
-      var known = sizes[id].filter(Boolean), agreed = agreedQuality(known);
-      if (known.length < sizes[id].length) unmeasured = true;
-      if (agreed === null) conflict = true;
-      else if (agreed) tiers.push(agreed);
+    var found = {list:[], explicit:[], conflict:false, complete:false};
+    Object.keys(episodes).forEach(function (id) {
+      var known = episodes[id], quality = claimedQuality(known.explicit, known.measured);
+      if (known.unknown) unmeasured = true;
+      if (quality === null) found.conflict = true;
+      else if (quality && found.list.indexOf(quality) < 0) found.list.push(quality);
+      found.explicit = found.explicit.concat(known.explicit);
     });
-    return {quality:conflict ? null : agreedQuality(tiers), complete:rows > 0 && !unmeasured};
+    found.complete = rows > 0 && !unmeasured;
+    return found;
   }
 
   // Quality tags of the listing: badges and release tags trailing the
@@ -1034,46 +1175,56 @@
   // The quality of one copy and whether it rests on sampled episodes.
   // Every explicit tag (badges and release tags trailing the title of any
   // row of the listing, never other title words), every value of the
-  // listing's resolution fields and the frame size cached Details report
-  // must agree, or the quality stays unknown. Explicit claims must also
-  // agree on scanning: 1080i and 1080p together are unknown, while a 1080i
-  // claim on a measured 1920×1080 frame stays 1080i. For a movie, the size
-  // the TV decoded once this copy's clock advanced in this session decides
-  // the frame size, never the scan type: with explicit 1080i and 1080p
-  // claims a decoded 1080-line frame stays unknown. A
-  // show's episodes are samples: unless every episode Details list has a
-  // size they never narrow or replace the listing's own claim, only
-  // contradict it, and alone they are shown as sampled. A category names
-  // the quality only when nothing else does, and only when the record's
-  // categories name one.
-  function copyQuality(item, type, has) {
-    var listed = listedQualities(item.resolution), claimed = taggedQualities(item, has).concat(listed.explicit);
-    var measured = listed.measured, quality, own;
-    var unknown = {quality:'', sampled:false};
-    if (type !== 'series') {
+  // listing's and cached Details' resolution and quality fields and every
+  // measured frame size must agree, or the quality stays unknown. Explicit
+  // claims must also agree on scanning: 1080i and 1080p together are
+  // unknown, while a 1080i claim on a measured 1920×1080 frame stays 1080i.
+  // For a movie, the size the TV decoded once this copy's clock advanced in
+  // this session decides the frame size, never the scan type: with explicit
+  // 1080i and 1080p claims a decoded 1080-line frame stays unknown. Decoded
+  // sizes count only while the listing keeps the same identity and
+  // container. One stored on an earlier launch is just one more measured
+  // claim, since an old size cannot tell a wrong tag from a replaced file. A show's episodes
+  // are samples: unless every episode Details list has a quality they never
+  // narrow or replace the listing's own claim, only contradict it, and alone
+  // they are shown as sampled. Episodes that agree only as HD show as HD;
+  // 1080i with measured 1080-line frames stays 1080i, as for one copy. A
+  // frame size series Details give for the show is such a sample too. A
+  // category names the quality only when nothing else does, and only when
+  // the record's categories name one.
+  function copyQuality(item, type, has, stored) {
+    var series = type === 'series', unknown = {quality:'', sampled:false}, quality, own;
+    var data = A.cachedMediaDetails ? A.cachedMediaDetails(type, item.id) : null;
+    var parts = data && A.mediaDetailsParts ? A.mediaDetailsParts(type, data) : [];
+    var listed = listedQualities(item.resolution), stated = recordClaims(parts, !series);
+    var claimed = taggedQualities(item, has).concat(listed.explicit, stated.explicit), measured = listed.measured.concat(stated.measured);
+    if (!series) {
       var native = A.movieWorkedVideo ? A.movieWorkedVideo(item) : null;
       var decoded = native ? measuredQuality(native.width, native.height) : '';
       if (decoded && decoded !== '1080p') return {quality:decoded, sampled:false};
       if (decoded) {
-        var scans = ['1080p', '1080i'].filter(function (name) { return claimed.indexOf(name) >= 0; });
+        var scans = namedScans(claimed);
         return scans.length > 1 ? unknown : {quality:scans[0] || decoded, sampled:false};
       }
-      // Frame sizes cached movie Details give in info, movie_data or both.
-      var data = A.cachedMediaDetails ? A.cachedMediaDetails('movie', item.id) : null;
-      measured = measured.concat((data && A.mediaDetailsParts ? A.mediaDetailsParts('movie', data) : []).map(function (part) {
-        return part.video && typeof part.video === 'object' ? measuredQuality(part.video.width, part.video.height) : '';
-      }));
+      var kept = stored && stored.movies[String(item.id)];
+      if (kept && kept.ext === openedContainer(detailsContainer(data) || item.ext) && sameStored(kept, A.sizeIdentity(item, 'movie'))) {
+        measured.push(measuredQuality(kept.width, kept.height));
+      }
     }
-    // Explicit claims first, so a measured frame never changes their scan.
-    own = agreedQuality(claimed, true);
-    var size = agreedQuality(measured);
-    own = own === null || size === null ? null : agreedQuality([own, size]);
-    if (type === 'series') {
-      var episodes = episodeQuality(item);
-      if (episodes.quality === null || own === null) return unknown;
-      if (episodes.complete) quality = agreedQuality([own, episodes.quality]);
-      else if (episodes.quality && own) quality = compatibleQuality(own, episodes.quality) ? own : null;
-      else if (episodes.quality) return {quality:episodes.quality, sampled:true};
+    own = claimedQuality(claimed, measured);
+    if (series) {
+      var episodes = episodeQualities(item, stored), found = episodes.list;
+      recordClaims(parts.map(function (part) { return {video:part.video}; }), true).measured.forEach(function (sample) {
+        if (sample && found.indexOf(sample) < 0) found.push(sample);
+      });
+      if (own === null || episodes.conflict || namedScans(claimed.concat(episodes.explicit)).length > 1 || found.some(function (name, i) {
+        return own && !compatibleQuality(own, name) || found.slice(i + 1).some(function (other) { return !compatibleQuality(name, other); });
+      })) return unknown;
+      var lines = found.every(function (name) { return /^1080[pi]$/.test(name); });
+      var shared = lines ? agreedQuality(found) : found.length > 1 ? 'HD' : found[0];
+      if (episodes.complete) quality = agreedQuality([own, shared]);
+      // A show known only by 1080 lines takes a scan from episodes as a sample.
+      else if (shared && (!own || own === '1080p' && shared === '1080i')) return {quality:shared, sampled:true};
       else quality = own;
     } else quality = own;
     if (quality === null) return unknown;
@@ -1085,8 +1236,8 @@
           if (entry[2].some(function (term) { return text.indexOf(' ' + term + ' ') >= 0; })) named[entry[0]] = true;
         });
       });
-      var found = Object.keys(named);
-      if (found.length === 1) quality = found[0];
+      var names = Object.keys(named);
+      if (names.length === 1) quality = names[0];
     }
     return {quality:quality, sampled:false};
   }
@@ -1105,24 +1256,56 @@
 
   // Labels read explicit tags: provider badges and release tags trailing the
   // title, never other words of the title. See copyQuality for the quality.
-  function versionTraits(item, type) {
+  function versionTraits(item, type, stored) {
     var badges = Array.isArray(item.badges) ? item.badges : [], tags = releaseTags(item.title).tags;
     var explicit = badges.concat([tags]).map(function (text) { return ' ' + tagWords(text) + ' '; });
     function has(term) { return explicit.some(function (text) { return text.indexOf(' ' + term + ' ') >= 0; }); }
     function tier(list, within) { return list.filter(function (entry) { return entry[entry.length - 1].some(within); }); }
-    var found = copyQuality(item, type, has);
+    var found = copyQuality(item, type, has, stored);
     var rip = tier(prerelease, has).pop();
     var hints = taggedLanguageHints(item, tags);
-    var names = resumeLanguages.filter(function (language) { return hints.known[language[0]]; }).map(function (language) { return language[1]; });
+    var language = languageLabel(hints);
     var cutText = tagWords(badges.concat([tags]).join(' ')), cut = cuts.filter(function (entry) { return entry[0].test(cutText); })[0];
     var source = sources.filter(function (entry) { return entry[1].some(has); })[0];
     var ext = resumeContainer(item);
     return {
       quality:found.quality, sampled:!!found.quality && found.sampled, score:qualityScore(found.quality), rip:rip ? rip[0] : '', ripRank:rip ? rip[1] : 0,
       hdr:has('dolby vision') || has('dovi') ? 'Dolby Vision' : has('hdr') || has('hdr10') ? 'HDR' : '',
-      language:names.length > 1 ? names.slice(0, 2).join(' / ') : hints.multiple ? 'Multi-audio' : names[0] || '',
+      language:language, audio:language,
       cut:cut ? cut[1] : '', source:source ? source[0] : '', ext:ext ? ext.toUpperCase() : ''
     };
+  }
+
+  // What tells a movie copy of unknown quality apart, all from data already
+  // loaded: the container playback would open (see detailsContainer), the
+  // audio languages it is tagged with or else
+  // that its explicit fields or the cached tracks of this exact source
+  // name (never subtitles), and a bitrate cached Details state with a
+  // unit. A bare number may be any unit, so it is not shown, and no bitrate
+  // suggests a quality.
+  function describeUnknown(trait, item) {
+    var data = A.cachedMediaDetails ? A.cachedMediaDetails('movie', item.id) : null;
+    var parts = data ? A.mediaDetailsParts('movie', data) : [], names = (item.audioNames || []).slice(), rates = [];
+    var ext = detailsContainer(data) || item.ext;
+    parts.forEach(function (part) {
+      names = names.concat(A.audioLanguages(part) || []);
+      [part.bitrate, part.bit_rate, part.video_bitrate].forEach(function (value) {
+        var match = typeof value === 'string' && /^(\d{1,6}(?:\.\d{1,3})?)\s*([kKmM])(?:bps|bits?\/s|b\/s)$/.exec(value.trim());
+        var rate = match ? +match[1] * (/m/i.test(match[2]) ? 1000 : 1) : 0;
+        if (rate >= 100 && rate <= 200000 && rates.indexOf(rate) < 0) rates.push(rate);
+      });
+    });
+    trait.ext = resumeContainer({ext:ext}).toUpperCase();
+    trait.bitrate = rates.length !== 1 ? '' : rates[0] < 1000 ? Math.round(rates[0]) + ' kbps' : Math.round(rates[0] / 100) / 10 + ' Mbps';
+    if (trait.audio) return;
+    var probe = A.peekProbe && A.streamUrl ? A.peekProbe(A.streamUrl('movie', item.id, ext)) : null;
+    (probe && Array.isArray(probe.audio) ? probe.audio : []).forEach(function (track) { if (track && track.lang) names.push(String(track.lang)); });
+    if (names.length) trait.audio = languageLabel(resumeLanguageHints({badges:names}));
+  }
+
+  function languageLabel(hints) {
+    var names = resumeLanguages.filter(function (language) { return hints.known[language[0]]; }).map(function (language) { return language[1]; });
+    return names.length > 1 ? names.slice(0, 2).join(' / ') : hints.multiple ? 'Multi-audio' : names[0] || '';
   }
 
   // Short labels for the version menu: quality first, then only the details
@@ -1130,14 +1313,26 @@
   // mark is {id, recent}: the copy that last advanced this session (recent),
   // or a stored verified alternate whose time is unknown. type 'series'
   // reads show listings; anything else reads movie copies.
+  // Among several movie copies, one of unknown quality leads with what tells
+  // it apart (describeUnknown), numbered whenever that is the same for
+  // several, and detail says that its quality is unknown. copy is the
+  // number that ends the label, or ''.
   function versionOptions(copies, mark, type) {
     copies = copies || [];
-    var traits = copies.map(function (item) { return versionTraits(item, type === 'series' ? 'series' : 'movie'); });
+    // Decoded sizes of earlier launches, read from storage once per menu.
+    var stored = A.decodedSizes ? A.decodedSizes() : null;
+    var traits = copies.map(function (item) { return versionTraits(item, type === 'series' ? 'series' : 'movie', stored); });
     function varies(name) {
       return traits.some(function (trait) { return trait[name] !== traits[0][name]; });
     }
-    var show = {language:varies('language'), cut:varies('cut'), source:varies('source')};
-    var parts = traits.map(function (trait) {
+    var described = traits.map(function (trait, i) {
+      if (type === 'series' || copies.length < 2 || trait.quality || trait.rip) return false;
+      describeUnknown(trait, copies[i]);
+      return true;
+    });
+    var show = {audio:varies('audio'), language:varies('language'), cut:varies('cut'), source:varies('source')};
+    var parts = traits.map(function (trait, i) {
+      if (described[i]) return [trait.ext, trait.hdr, show.audio && trait.audio, show.cut && trait.cut, show.source && trait.source].filter(Boolean);
       var list = trait.rip ? [trait.rip] : [trait.quality ? trait.quality + (trait.sampled ? ' (sampled)' : '') : 'Quality unknown'];
       if (!trait.rip && trait.hdr) list.push(trait.hdr);
       if (show.language && trait.language) list.push(trait.language);
@@ -1148,6 +1343,7 @@
     // Add the container only where it separates copies with the same label.
     var exts = Object.create(null);
     parts.forEach(function (list, i) {
+      if (described[i]) return;
       var text = list.join(' · '), known = exts[text];
       exts[text] = known == null || known === traits[i].ext ? traits[i].ext : false;
     });
@@ -1158,14 +1354,16 @@
     var options = copies.map(function (item, index) {
       var text = parts[index].join(' · '), trait = traits[index], marked = markId != null && String(item.id) === markId;
       seen[text] = (seen[text] || 0) + 1;
-      return {item:item, label:counts[text] > 1 && seen[text] > 1 ? text + ' · Copy ' + seen[text] : text,
+      var copy = counts[text] > 1 && (described[index] || seen[text] > 1) ? 'Copy ' + seen[text] : '', unknown = described[index];
+      var detail = unknown ? [text || copy ? 'Quality unknown' : '', trait.bitrate].filter(Boolean).join(' · ') : '';
+      return {item:item, label:[text, copy].filter(Boolean).join(' · ') || 'Quality unknown', copy:copy, detail:detail,
         tag:marked ? (mark.recent ? 'Last worked' : 'Verified') : '', marked:marked ? 1 : 0,
         rip:trait.ripRank, score:trait.score, hdr:trait.hdr ? 1 : 0, index:index};
     });
     options.sort(function (a, b) {
       return b.marked - a.marked || a.rip - b.rip || b.score - a.score || b.hdr - a.hdr || a.index - b.index;
     });
-    return options.map(function (option) { return {item:option.item, label:option.label, tag:option.tag, prerelease:option.rip > 0}; });
+    return options.map(function (option) { return {item:option.item, label:option.label, copy:option.copy, detail:option.detail, tag:option.tag, prerelease:option.rip > 0}; });
   }
 
   function clear() { states = {}; account = A.creds; versionCache = Object.create(null); }

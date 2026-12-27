@@ -50,6 +50,15 @@
   add('Fixture Nebula (2021)', {stream_id: 951, rating: '7.1', category_id: '3'});
   add('Fixture Orbit (2024)', {stream_id: 952, rating: '7.4', category_id: '2', genre: ''});
 
+  // Six copies as sparse as the C3 sample: two containers, no quality or
+  // file name anywhere, and Details with bitrates of no stated unit.
+  var bitrates = {961: 1800, 962: 4200, 963: 1800, 964: 6100, 965: 4200, 966: 6100};
+  Object.keys(bitrates).forEach(function (id) {
+    var mkv = id === '962' || id === '965';
+    add('Fixture Hollow (2016)', {stream_id: +id, rating: '6.0', category_id: '4', container_extension: mkv ? 'mkv' : 'mp4',
+      audio_language: mkv ? 'eng, hin' : ''});
+  });
+
   // Details report frame sizes that agree with each copy's tags. The
   // untagged Lowland copy is measured 1920x800; other untagged copies
   // report none.
@@ -75,13 +84,13 @@
     api: function (params) {
       switch (params.action) {
         case 'get_vod_categories': return [{category_id: '1', category_name: 'Action Movies'}, {category_id: '2', category_name: 'Drama Movies'},
-          {category_id: '3', category_name: 'Sci-Fi Movies'}];
+          {category_id: '3', category_name: 'Sci-Fi Movies'}, {category_id: '4', category_name: 'Horror Movies'}];
         case 'get_vod_streams': return params.category_id ? streams.filter(function (s) { return s.category_id === params.category_id; }) : streams;
         case 'get_vod_info':
           var s = byId(params.vod_id);
           return s ? {info: {name: s.name, plot: 'Synthetic plot for an offline fixture.',
-            genre: s.stream_id === 952 ? 'Drama, Science Fiction' : s.category_id === '3' ? 'Science Fiction' : 'Action', duration_secs: 5400,
-            cover_big: s.stream_icon, video: video(s)}, movie_data: {stream_id: s.stream_id, name: s.name,
+            genre: s.stream_id === 952 ? 'Drama, Science Fiction' : s.category_id === '3' ? 'Science Fiction' : s.category_id === '4' ? 'Horror' : 'Action', duration_secs: 5400,
+            cover_big: s.stream_icon, video: video(s), bitrate: bitrates[s.stream_id]}, movie_data: {stream_id: s.stream_id, name: s.name,
             container_extension: s.container_extension, category_id: s.category_id}} : null;
         default: return [];
       }

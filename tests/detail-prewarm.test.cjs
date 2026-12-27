@@ -301,3 +301,17 @@ test('Details opened without the menu intent never carries the conflict flag',()
  s.button('d-play').onok();
  assert.equal('detailsConflict' in s.routes[0].params.item,false);
 });
+
+test('Start over leaves the saved place to the player, so an early exit still resumes there',()=>{
+ for(const pickedCopy of [false,true]){
+  const saved={t:180,dur:1800}, puts=[], store={m7:saved};
+  const s=setup({pickedCopy,overrides:{progress:{get:key=>store[key]||null,continueList:()=>[],put:(key,value)=>{puts.push(key);store[key]=value;}}}});
+  s.respond();s.flush();
+  s.button('d-restart').onok();
+  assert.deepEqual(puts,[]);
+  assert.equal(store.m7,saved);
+  assert.equal(s.routes.length,1);
+  assert.equal(s.routes[0].params.item.resume,false);
+  assert.equal('pickedCopy' in s.routes[0].params.item,pickedCopy);
+ }
+});

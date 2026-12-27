@@ -184,7 +184,10 @@
 
   A.openVodRelay = function (url, container, onReady, fastStart, resumeAt, onInvalidResume) {
     var record = currentStartup(), claimed = !!(warm && warm.url === url && warm.resumeAt === resumeTarget(resumeAt));
-    var close, canceled = false, retried = false;
+    var close, canceled = false, retried = false, account = A.creds, profile = A.profileId;
+    // A relay opened for an account or profile that is no longer active is
+    // closed, never retried and reported to no one.
+    function stop() { canceled = true; if (close) close(); }
     function milestone(name, stamp, values) {
       if (canceled || !record || currentStartup() !== record) return;
       var method = ATTEMPTS[name] === true ? 'attempt' : name === 'delivery:index' || name === 'delivery:refill' ? 'delivery' : 'mark';
@@ -194,6 +197,7 @@
     }
     function ready(source, hit, kind, front, diagnostics, failure) {
       if (canceled) return;
+      if (A.creds !== account || A.profileId !== profile) { stop(); return; }
       // After a service wake-up timeout, give a saved MP4 resume one fresh
       // subscription before falling back to the ordinary native stream.
       if (!source && failure === 'timeout' && container === 'mp4' && resumeTarget(resumeAt) && !retried) {
@@ -221,6 +225,6 @@
       if (warm) warm.stop();
       close = open(url, container, ready, fastStart, resumeAt || undefined, onInvalidResume, milestone);
     }
-    return function () { canceled = true; if (close) close(); };
+    return stop;
   };
 }(App));

@@ -324,10 +324,11 @@
   // contradictory Details for that playback only and is never stored.
   // detailsImdb is the one valid IMDb ID Details named under any alias,
   // already normalized; it joins only the chosen copy's recovery identity.
+  // m.listing and s.listing: see listingOf.
   A.playMovie = function (m, resume, pickedCopy, detailsConflict, detailsImdb) {
     var activation = A.startupNow ? A.startupNow() : null;
     var item = { kind: 'movie', id: m.id, ext: m.ext, title: m.title, year: m.year, imdbId: m.imdbId, badges: m.badges, sub: [m.year, A.fmtDuration(m.durSec)].filter(Boolean).join(' · '),
-      poster: m.poster, backdrop: m.backdrop, resume: resume };
+      poster: m.poster, backdrop: m.backdrop, resume: resume, listing: m.listing || listingOf(m, m.id) };
     if (pickedCopy) item.pickedCopy = true;
     if (pickedCopy && detailsConflict) item.detailsConflict = true;
     // The listing's grouping-only IMDb ID, so recovery reads the chosen copy
@@ -337,6 +338,14 @@
     if (pickedCopy && recoveryImdb) item.versionImdb = recoveryImdb;
     R.go('player', { activation: activation, item: item });
   };
+
+  // What the catalog listing itself states, for the identity of a decoded
+  // size (A.sizeIdentity) only: Details may show another title or year.
+  // It is never stored or sent as it is.
+  function listingOf(item, id) {
+    return { id: id, title: item.title, year: item.year, ext: item.ext, imdbId: item.imdbId, versionImdb: item.versionImdb,
+      yearConflict: item.yearConflict, imdbConflict: item.imdbConflict };
+  }
 
   A.playLive = function (ch, list) {
     list = list || [ch];
@@ -374,13 +383,15 @@
       R.go('player', {
         activation: activation,
         item: { kind: 'series', id: ep.id, ext: ep.ext, title: s.title, sub: ep.season + '. Sezon · ' + ep.num + '. Bölüm · ' + ep.title,
-          seriesId: s.id, season: ep.season, epNum: ep.num, epTitle: ep.title, poster: s.poster, backdrop: s.backdrop, resume: !fromStart },
+          seriesId: s.id, listing: s.listing || listingOf(s, s.id), season: ep.season, epNum: ep.num, epTitle: ep.title, poster: s.poster, backdrop: s.backdrop, resume: !fromStart },
         queue: q, qi: qi
       });
     }
     if (info) { go(info); return; }
     A.toast('Bölümler yükleniyor…');
+    var account = A.creds, profile = A.profileId;
     A.api({ action: 'get_series_info', series_id: s.id }, function (err, inf) {
+      if (A.creds !== account || A.profileId !== profile) return;
       if (err) { A.toast('Dizi bilgisi alınamadı'); return; }
       go(inf);
     });
@@ -916,7 +927,7 @@
         var c = A.clean(md.name || i.name || base.title);
         var ratingItem = A.movieRatings.fromDetails(base, d);
         var it = A.extend({}, base, { type: 'movie', id: p.id, title: c.title || base.title, year: ratingItem.year || base.year,
-          imdbId: ratingItem.imdbId,
+          imdbId: ratingItem.imdbId, listing: listingOf(base, p.id),
           ext: md.container_extension || base.ext, poster: i.cover_big || i.movie_image || base.poster, backdrop: (i.backdrop_path || [])[0] || base.backdrop,
           durSec: +i.duration_secs || 0, rating: c.rating || (i.rating ? (+i.rating).toFixed(1) : base.rating), badges: c.badges.length ? c.badges : (base.badges || []) });
         if (it.backdrop) bg.style.backgroundImage = 'url("' + A.img(it.backdrop, 'w1280') + '")';
@@ -955,7 +966,8 @@
         var btns = A.$('.dbtns', body);
         var resumeAt = movieResumeAt(pr), resumable = resumeAt > 30;
         btns.appendChild(btn(A.icon.play, resumable ? 'Devam et · ' + A.fmtTime(pr.t) : 'İzle', 'd-play', function () { A.playMovie(it, true, p.pickedCopy, conflict, found.imdb); }, 'acc'));
-        if (resumable) btns.appendChild(btn(A.icon.replay, 'Baştan izle', 'd-restart', function () { A.progress.put('m' + it.id, null); A.playMovie(it, false, p.pickedCopy, conflict, found.imdb); }));
+        // The saved place stays until the player sees the new start advance.
+        if (resumable) btns.appendChild(btn(A.icon.replay, 'Baştan izle', 'd-restart', function () { A.playMovie(it, false, p.pickedCopy, conflict, found.imdb); }));
         if (i.youtube_trailer) btns.appendChild(trailerBtn(i.youtube_trailer));
         btns.appendChild(favBtn(it));
         addRemoveButton(btns, 'm' + it.id);
@@ -979,7 +991,7 @@
       function renderSeries(d) {
         var info = d.info || {}, q = A.seriesQueue(d);
         var c = A.clean(info.name || base.title);
-        var s = A.extend({}, base, { type: 'series', id: p.id, title: c.title || base.title, poster: info.cover || base.poster,
+        var s = A.extend({}, base, { type: 'series', id: p.id, title: c.title || base.title, listing: listingOf(base, p.id), poster: info.cover || base.poster,
           backdrop: (info.backdrop_path || [])[0] || base.backdrop, year: String(info.releaseDate || base.year || '').slice(0, 4),
           rating: info.rating && +info.rating ? (+info.rating).toFixed(1) : base.rating, badges: c.badges.length ? c.badges : (base.badges || []) });
         if (s.backdrop) bg.style.backgroundImage = 'url("' + A.img(s.backdrop, 'w1280') + '")';
@@ -1471,8 +1483,12 @@
       panel.appendChild(h('div', 'version-head', '<div class="version-title nt">' + esc(group.item.title) + '</div>' +
         '<div class="version-count nt">' + esc(options.length + ' versions') + '</div>'));
       var buttons = options.map(function (option, i) {
-        var button = A.fc(h('div', 'version-opt' + (option.tag ? ' last' : '') + (option.prerelease ? ' camera' : ''),
-          '<span class="version-label nt">' + esc(option.label) + '</span>' +
+        // The copy number stays visible when a long label is cut short.
+        var name = option.copy ? option.label.slice(0, -option.copy.length) : option.label;
+        var button = A.fc(h('div', 'version-opt' + (option.detail ? ' detailed' : '') + (option.tag ? ' last' : '') + (option.prerelease ? ' camera' : ''),
+          '<span class="version-label nt"><span class="version-name">' + esc(name) + '</span>' +
+          (option.copy ? '<span class="version-copy">' + esc(option.copy) + '</span>' : '') + '</span>' +
+          (option.detail ? '<span class="version-detail nt">' + esc(option.detail) + '</span>' : '') +
           (option.tag ? '<span class="version-tag nt">' + esc(option.tag) + '</span>' : '')),
           'version-' + option.item.id, function () { choose(key, option.item); });
         button.setAttribute('role', 'option');

@@ -83,7 +83,7 @@ test('version labels lead with quality and add only the details that tell copies
     movie(App, 8, 'Fixture Peak (2024) | SD')
   ];
   assert.deepEqual(labels(App, peak), [[4, '4K · HDR'], [2, '1080p · Hindi'], [6, '1080p · MKV'], [7, '1080p · MP4'],
-    [3, '720p'], [8, 'SD'], [5, 'Quality unknown'], [1, 'CAM Rip']]);
+    [3, '720p'], [8, 'SD'], [5, 'MP4'], [1, 'CAM Rip']]);
   // A marked copy leads; otherwise the order above applies. Recent session
   // evidence reads "Last worked", a stored verified alternate "Verified".
   assert.deepEqual(labels(App, peak, {id:3, recent:true}).slice(0, 2), [[3, '720p'], [4, '4K · HDR']]);
@@ -104,8 +104,8 @@ test('version labels lead with quality and add only the details that tell copies
     movie(App, 6, 'Cut Fixture (2021) | WEB-DL | 1080p'),
     movie(App, 7, 'Cut Fixture (2021) | BluRay | 1080p')
   ];
-  assert.deepEqual(labels(App, cuts), [[2, '4K · HDR'], [6, '1080p · WEB'], [7, '1080p · Blu-ray'], [1, 'Quality unknown'],
-    [3, 'Quality unknown · Extended'], [4, 'Quality unknown · English'], [5, 'Quality unknown · Hindi']]);
+  assert.deepEqual(labels(App, cuts), [[2, '4K · HDR'], [6, '1080p · WEB'], [7, '1080p · Blu-ray'], [1, 'MP4'],
+    [3, 'MP4 · Extended'], [4, 'MP4 · English'], [5, 'MP4 · Hindi']]);
 });
 
 test('labels stay truthful: explicit tags win, and distinct sources, scans and cuts keep their own names', () => {
@@ -117,7 +117,7 @@ test('labels stay truthful: explicit tags win, and distinct sources, scans and c
     movie(App, 3, 'Mixed Fixture (2023)', {catName:'4K UHD Movies'}),
     movie(App, 4, 'Mixed Fixture (2023) | 1080p', {catName:'4K UHD Movies'})
   ];
-  assert.deepEqual(labels(App, mixed), [[3, '4K'], [4, '1080p'], [1, '720p'], [2, 'Quality unknown']]);
+  assert.deepEqual(labels(App, mixed), [[3, '4K'], [4, '1080p'], [1, '720p'], [2, 'MP4']]);
   const kinds = [
     movie(App, 1, 'Kind Fixture (2023) | 1080p | Remux'),
     movie(App, 2, 'Kind Fixture (2023) | 1080p | BluRay'),
@@ -129,12 +129,12 @@ test('labels stay truthful: explicit tags win, and distinct sources, scans and c
     movie(App, 8, 'Kind Fixture (2023) | HDTS'),
     movie(App, 9, 'Kind Fixture (2023) | TS')
   ];
-  assert.deepEqual(labels(App, kinds), [[1, '1080p · Remux'], [2, '1080p · Blu-ray'], [3, '1080i'], [4, 'Quality unknown · Uncut'],
-    [5, 'Quality unknown · Unrated'], [9, 'Quality unknown'], [6, 'Telecine'], [8, 'Telesync'], [7, 'CAM Rip']]);
+  assert.deepEqual(labels(App, kinds), [[1, '1080p · Remux'], [2, '1080p · Blu-ray'], [3, '1080i'], [4, 'MP4 · Uncut'],
+    [5, 'MP4 · Unrated'], [9, 'MP4'], [6, 'Telecine'], [8, 'Telesync'], [7, 'CAM Rip']]);
   // A title that contains a cut's name is not that cut.
   const cut = [movie(App, 1, 'The Final Cut (2004)'), movie(App, 2, 'The Final Cut (2004) | 1080p'), movie(App, 3, 'The Final Cut (2004) | Extended')];
   assert.deepEqual(groups(App, cut), [[1, 2, 3]]);
-  assert.deepEqual(labels(App, cut), [[2, '1080p'], [1, 'Quality unknown'], [3, 'Quality unknown · Extended']]);
+  assert.deepEqual(labels(App, cut), [[2, '1080p'], [1, 'MP4'], [3, 'MP4 · Extended']]);
 });
 
 test('trailing release tags label and group copies even when every copy has them, without eating title words', () => {
@@ -146,7 +146,7 @@ test('trailing release tags label and group copies even when every copy has them
   const bracketed = [movie(App, 1, 'Bracket Fixture (2022) [4K]'), movie(App, 2, 'Bracket Fixture (2022) [1080p]'),
     movie(App, 3, 'Bracket Fixture (2022) [Hindi]'), movie(App, 4, 'Bracket Fixture (2023) [1080p]')];
   assert.deepEqual(groups(App, bracketed), [[1, 2, 3], [4]]);
-  assert.deepEqual(labels(App, bracketed.slice(0, 3)), [[1, '4K'], [2, '1080p'], [3, 'Quality unknown · Hindi']]);
+  assert.deepEqual(labels(App, bracketed.slice(0, 3)), [[1, '4K'], [2, '1080p'], [3, 'MP4 · Hindi']]);
   // Title words that look like tags stay: a lone "Cam", "HD" or "Final Cut",
   // a tag before the title's last word, and part numbers.
   const kept = [
@@ -156,7 +156,7 @@ test('trailing release tags label and group copies even when every copy has them
     movie(App, 10, '1080p (2016)'), movie(App, 11, '1080p (2016) | 720p')
   ];
   assert.deepEqual(groups(App, kept), [[1, 2], [3], [4, 6], [5], [7, 9], [8], [10, 11]]);
-  assert.deepEqual(labels(App, [kept[0], kept[1]]), [[2, '1080p'], [1, 'Quality unknown']]);
+  assert.deepEqual(labels(App, [kept[0], kept[1]]), [[2, '1080p'], [1, 'MP4']]);
 });
 
 test('contradictory years and placeholder IDs never group, while the display year and other matching stay unchanged', () => {
@@ -219,7 +219,7 @@ test('labels do not guess from words of a shared title', () => {
   const App = discovery();
   const words = [movie(App, 1, 'The Cam HD Story (2020)'), movie(App, 2, 'The Cam HD Story (2020) | 720p')];
   assert.deepEqual(groups(App, words), [[1, 2]]);
-  assert.deepEqual(labels(App, words), [[2, '720p'], [1, 'Quality unknown']]);
+  assert.deepEqual(labels(App, words), [[2, '720p'], [1, 'MP4']]);
 });
 
 // ---------------------------------------------------------------- genre screen
@@ -910,4 +910,98 @@ test('string category IDs are trimmed before lookup and dedup; numeric IDs stay 
     {series_id:3, name:'Trim Saga | 720p', ...base}
   ]);
   assert.deepEqual(genreCards(App, catalog, 'series'), [[1, [1, 3]], [2, [2]]]);
+});
+
+test('movie copies of unknown quality lead with what tells them apart, numbered, and still say the quality is unknown', () => {
+  const App = discovery();
+  const read = (copies, mark, type) => Array.from(App.discovery.versionOptions(copies, mark, type), option => [option.item.id, option.label, option.detail, option.tag]);
+  const unknown = 'Quality unknown';
+  const six = [1, 2, 3, 4, 5, 6].map(id => movie(App, id, 'Sparse Fixture (2024)', {container_extension:id === 2 || id === 5 ? 'mkv' : 'mp4'}));
+  assert.deepEqual(read(six), [[1, 'MP4 · Copy 1', unknown, ''], [2, 'MKV · Copy 1', unknown, ''], [3, 'MP4 · Copy 2', unknown, ''],
+    [4, 'MP4 · Copy 3', unknown, ''], [5, 'MKV · Copy 2', unknown, ''], [6, 'MP4 · Copy 4', unknown, '']]);
+  // A mark moves a copy first without renumbering any.
+  assert.deepEqual(read(six, {id:4, recent:true}).slice(0, 2), [[4, 'MP4 · Copy 3', unknown, 'Last worked'], [1, 'MP4 · Copy 1', unknown, '']]);
+  assert.deepEqual(read(six, {id:5, recent:false})[0], [5, 'MKV · Copy 2', unknown, 'Verified']);
+  // Explicit audio language fields count, subtitle and general ones do not, and known labels never change.
+  const spoken = [movie(App, 1, 'Spoken Fixture (2024)', {container_extension:'mkv', audio_language:'hin, eng'}),
+    movie(App, 2, 'Spoken Fixture (2024)', {audioLanguages:['Hindi'], subtitles:'English'}),
+    movie(App, 3, 'Spoken Fixture (2024)', {language:'French', subtitle_language:'English', audio_language:'English subtitles'}),
+    movie(App, 4, 'Spoken Fixture (2024) | 1080p', {audio_language:'Tamil'}),
+    movie(App, 5, 'Spoken Fixture (2024) | CAM'), movie(App, 6, 'Spoken Fixture (2024)', {container_extension:''})];
+  assert.deepEqual(read(spoken).map(entry => entry.slice(0, 3)), [[4, '1080p', ''], [1, 'MKV · English / Hindi', unknown], [2, 'MP4 · Hindi', unknown],
+    [3, 'MP4', unknown], [6, unknown, ''], [5, 'CAM Rip', '']]);
+  const bare = [1, 2].map(id => movie(App, id, 'Bare Fixture (2024)', {container_extension:''}));
+  assert.deepEqual(read(bare).map(entry => entry.slice(0, 3)), [[1, 'Copy 1', unknown], [2, 'Copy 2', unknown]]);
+  // A single copy and series listings keep their labels.
+  assert.deepEqual(read(six.slice(0, 1)), [[1, unknown, '', '']]);
+  assert.deepEqual(read([show(App, 1, 'Sparse Saga (2024)'), show(App, 2, 'Sparse Saga (2024)')], null, 'series').map(entry => entry.slice(0, 3)),
+    [[1, unknown, ''], [2, unknown + ' · Copy 2', '']]);
+});
+
+test('cached Details and cached tracks of the exact source describe an unknown copy; bitrates need a stated unit', () => {
+  const App = discovery(), copies = [1, 2, 3, 4, 5, 6, 7].map(id => movie(App, id, 'Cached Fixture (2024)'));
+  const cached = {1:{info:{bitrate:4500}}, 2:{info:{bitrate:'4500'}}, 3:{info:{bitrate:'4500 kbps'}}, 4:{info:{bitrate:'4.5 Mbps'}, movie_data:{bitrate:'9 Mbps'}},
+    5:{info:{bitrate:'4 MB/s'}}, 6:{info:{bitrate:'800 kb/s', audio_languages:'Hindi'}, movie_data:{container_extension:'mkv'}}};
+  App.cachedMediaDetails = (type, id) => type === 'movie' && cached[id] || null;
+  App.streamUrl = (kind, id, ext) => kind + '/' + id + '.' + ext;
+  const looked = [];
+  App.peekProbe = url => { looked.push(url); return url === 'movie/7.mp4' ? {audio:[{lang:'tam'}, {lang:'und'}], subs:[{lang:'eng'}]} : undefined; };
+  App.probe = App.warmVod = App.api = () => { throw Error('a menu requests nothing'); };
+  assert.deepEqual(Array.from(App.discovery.versionOptions(copies), option => [option.item.id, option.label, option.detail]), [
+    [1, 'MP4 · Copy 1', 'Quality unknown'], [2, 'MP4 · Copy 2', 'Quality unknown'], [3, 'MP4 · Copy 3', 'Quality unknown · 4.5 Mbps'],
+    [4, 'MP4 · Copy 4', 'Quality unknown'],                // two different bitrates
+    [5, 'MP4 · Copy 5', 'Quality unknown'],                // bytes
+    [6, 'MKV · Hindi', 'Quality unknown · 800 kbps'], [7, 'MP4 · Tamil', 'Quality unknown']
+  ]);
+  assert.ok(looked.includes('movie/7.mp4'));
+});
+
+test('an unknown copy is described by the container playback opens: movie_data, else the listing, never info', () => {
+  const App = discovery(), looked = [];
+  const copies = [1, 2, 3, 4].map(id => movie(App, id, 'Container Fixture (2024)', {container_extension:'mkv'}));
+  const cached = {1:{info:{container_extension:'mp4'}, movie_data:{container_extension:'mkv'}}, 2:{info:{container_extension:'mp4'}},
+    3:{info:{}, movie_data:{container_extension:'mp4'}}, 4:{info:{container_extension:'mp4'}, movie_data:{container_extension:'FLV'}}};
+  App.cachedMediaDetails = (type, id) => cached[id] || null;
+  App.streamUrl = (kind, id, ext) => id + '.' + ext;
+  App.peekProbe = url => { looked.push(url); return url === '1.mkv' ? {audio:[{lang:'hin'}]} : url === '1.mp4' ? {audio:[{lang:'tam'}]} : undefined; };
+  assert.deepEqual(labels(App, copies), [[1, 'MKV · Hindi'], [2, 'MKV'], [3, 'MP4'], [4, 'Quality unknown']]);
+  assert.deepEqual(looked, ['1.mkv', '2.mkv', '3.mp4', '4.FLV'], 'one cached lookup for the exact source');
+});
+
+test('opening the menu again never changes the catalog, and evicted tracks leave no audio behind', () => {
+  const App = discovery();
+  const copies = [movie(App, 1, 'Repeat Fixture (2024)', {audio_language:'Klingon, Hindi'}), movie(App, 2, 'Repeat Fixture (2024)', {audio_language:'Klingon'}),
+    movie(App, 3, 'Repeat Fixture (2024)')];
+  // Any list a listing carries is only read.
+  copies[2].audioNames = [];
+  let tracks = {audio:[{lang:'tam'}, {lang:'eng'}]};
+  App.streamUrl = (kind, id, ext) => id + '.' + ext;
+  App.peekProbe = () => tracks;
+  const before = JSON.stringify(copies), first = labels(App, copies);
+  assert.deepEqual(first, [[1, 'MP4 · English / Hindi'], [2, 'MP4 · English / Tamil · Copy 1'], [3, 'MP4 · English / Tamil · Copy 2']]);
+  for (let i = 0; i < 5; i++) assert.deepEqual(labels(App, copies), first);
+  assert.equal(JSON.stringify(copies), before);
+  tracks = undefined;
+  assert.deepEqual(labels(App, copies), [[1, 'MP4 · Hindi'], [2, 'MP4 · Copy 1'], [3, 'MP4 · Copy 2']]);
+  assert.equal(JSON.stringify(copies), before);
+});
+
+test('listings keep only the names of audio languages, never the provider text, a path or an address', () => {
+  const App = discovery(), names = fields => { const kept = movie(App, 1, 'Audio Fixture (2024)', fields).audioNames; return kept && Array.from(kept); };
+  assert.deepEqual(names({audio_language:'hin, eng'}), ['English', 'Hindi']);
+  assert.deepEqual(names({audioLanguages:['Hindi 5.1', 'Dual Audio']}), ['Hindi', 'Multi audio']);
+  // Codes, names and longer labels read alike, in any case and field, and keep the usual order.
+  for (const [value, expected] of [['eng', ['English']], [' HIN ', ['Hindi']], ['İngilizce', ['English']], ['Türkçe / Hintçe', ['Hindi', 'Turkish']],
+    ['hin|eng;hin', ['English', 'Hindi']], ['kan+mal&tel', ['Telugu', 'Malayalam', 'Kannada']], ['eng audio, Hindi subtitles', ['English']],
+    ['Multi, tam', ['Tamil', 'Multi audio']], ['dual', ['Multi audio']], [['', null, 7, ['hin'], 'ger'], ['German']]]) {
+    assert.deepEqual(names({audio_language:value}), expected, JSON.stringify(value));
+  }
+  assert.deepEqual(names({audio_language:'', audioLanguage:'tam', audio_languages:['hin'], audioLanguages:'eng'}), ['English', 'Hindi', 'Tamil']);
+  for (const value of ['   ', ',;', 'und', 'pol', 'subs', 'eng hin', 'constructor', '__proto__', '/eng', 'eng=1', 0, 7, true, {eng:1}, [], [' ']]) {
+    assert.equal(names({audio_language:value}), undefined, JSON.stringify(value));
+  }
+  for (const text of ['http://fixture.invalid/private/English/file', '/private/English/file.mkv', 'C:\\private\\hin', 'Private Studio', 'English subtitles', '']) {
+    assert.equal(names({audio_language:text}), undefined, text);
+  }
+  assert.ok(!/private|fixture\.invalid/i.test(JSON.stringify(movie(App, 1, 'Audio Fixture (2024)', {audio_language:['Private Track, Hindi', '//fixture.invalid/hin']}))));
 });

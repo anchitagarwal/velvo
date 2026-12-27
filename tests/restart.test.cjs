@@ -28,7 +28,7 @@ function setup({progress = {}, storage = {}} = {}) {
     }};
   const code = fs.readFileSync('app/js/player.js', 'utf8').replace('}(App));',
     'updateBar=labels=armHide=applyPrefs=function(){};showControls=function(key){App.controls=key;};' +
-    'App.__test={load:load,bindVideo:bindVideo,saveProgress:saveProgress,restart:restartFromBeginning,playQueue:playQueue,P:P};}(App));');
+    'App.__test={load:load,bindVideo:bindVideo,saveProgress:saveProgress,restart:restartFromBeginning,playQueue:playQueue,rememberTracks:rememberTracks,selectSub:selectSub,P:P};}(App));');
   vm.runInNewContext(code, {App, window:{}, document:{removeEventListener() {}}, Uint8Array, Date:{now:() => wall},
     setTimeout(fn, delay) { timers.set(++clock, {fn, delay}); return clock; }, clearTimeout(id) { timers.delete(id); }, clearInterval() {}});
   App.probe = (url, ext, cb, prepare) => { prepare('mp4', () => {}); return () => calls.push(['cancelProbe']); };
@@ -1050,4 +1050,337 @@ test('pressing again before a restart is verified keeps its origin', () => {
   retry.wait(0.25); retry.time = 0.5; retry.fire('timeupdate');
   assert.equal(retry.P.restartAttempt, null);
   assert.ok(retry.App.movieWorkedOrder({id:1}) > 0);
+});
+
+const alternateStore = () => ({velvo_resume_account_scope:'fixture-scope-0001',
+  velvo_resume_sources_p1:{scope:'fixture-scope-0001', entries:{m1:{id:2, ext:'mp4', year:2020}}}});
+const startEpisode = (s, fields = {}) => {
+  s.App.__test.load(Object.assign({kind:'series', id:11, seriesId:5, season:1, epNum:1, ext:'mp4', title:'Show', resume:false}, fields));
+  s.ready(); s.fire('loadedmetadata');
+};
+
+test('a start from the beginning that is left, buffers or fails before it advances keeps the saved place and alternate', () => {
+  const interruptions = {
+    exit() {},
+    sample(s) { s.time = 0.1; s.fire('timeupdate'); },
+    playing(s) { s.fire('playing'); s.fire('seeked'); },
+    buffering(s) { s.time = 0.1; s.fire('timeupdate'); interrupt(s, 'waiting', 10); s.time = 0.2; s.fire('timeupdate'); },
+    paused(s) { s.v.paused = true; s.fire('pause'); s.time = 5; s.fire('timeupdate'); },
+    seek(s) { s.fire('seeking'); s.v.seeking = true; s.time = 580; s.fire('timeupdate'); },
+    ended(s) { s.time = 600; s.fire('ended'); },
+    error(s) { s.v.error = {code:2}; s.fire('error'); s.runTimers(); s.v.error = null; s.fire('loadedmetadata'); s.fire('playing'); s.fire('timeupdate'); }
+  };
+  for (const name of Object.keys(interruptions)) {
+    for (const pickedCopy of [true, undefined]) {
+      const s = setup({progress:{m1:{t:300, dur:600}}, storage:alternateStore()});
+      startMovie(s, {resume:false, pickedCopy});
+      assert.equal(s.relays[0].url, 'movie-1');
+      interruptions[name](s);
+      s.save(false); s.App.screens.player.leave();
+      assert.deepEqual(s.writes, [], name);
+      assert.equal(s.saved.m1.t, 300, name);
+      assert.equal(s.App.movieWorkedOrder({id:1}), 0, name);
+      assert.equal(s.store.velvo_resume_sources_p1.entries.m1.id, 2, name);
+      assert.equal(s.App.resumeMovieSource({id:1, year:'2020'}).id, 2, name);
+    }
+    const show = setup({progress:{e11:{t:300, dur:600}, s5:{type:'series', id:5, epId:11, t:300, dur:600}}});
+    startEpisode(show);
+    interruptions[name](show);
+    show.save(false); show.App.screens.player.leave();
+    assert.deepEqual(show.writes, [], 'episode ' + name);
+  }
+});
+
+test('a start that advances saves as usual; a plain one then gives up the alternate, a chosen copy keeps it', () => {
+  for (const pickedCopy of [true, undefined]) {
+    const s = setup({progress:{m1:{t:300, dur:600}}, storage:alternateStore()});
+    startMovie(s, {resume:false, pickedCopy});
+    interrupt(s, 'waiting', 10);
+    s.advance(0);
+    s.save(false);
+    assert.deepEqual(s.writes, [['m1', 0.5]]);
+    assert.equal(!!s.store.velvo_resume_sources_p1.entries.m1, !!pickedCopy);
+    s.App.screens.player.leave();
+    assert.deepEqual(s.writes.at(-1), ['m1', 0.5]);
+  }
+  // Play from beginning taking over an unverified plain start, twice.
+  const s = setup({progress:{m1:{t:300, dur:600}}, storage:alternateStore()});
+  startMovie(s, {resume:false});
+  s.time = 0.1; s.fire('timeupdate');
+  s.restart(); s.restart();
+  assert.equal(s.store.velvo_resume_sources_p1.entries.m1.id, 2);
+  s.advance(0);
+  assert.equal(s.P.restartAttempt, null);
+  assert.equal(s.store.velvo_resume_sources_p1.entries.m1, undefined);
+  // A next episode opened from the queue and left at once keeps the show where it was.
+  const queue = setup();
+  queue.P.queue = [{id:11, season:1, num:1, title:'One', ext:'mp4'}, {id:12, season:1, num:2, title:'Two', ext:'mp4'}];
+  queue.P.qi = 0;
+  startEpisode(queue);
+  queue.advance(100);
+  queue.App.__test.playQueue(1);
+  queue.ready(); queue.fire('loadedmetadata');
+  const written = queue.writes.length;
+  queue.App.screens.player.leave();
+  assert.equal(queue.writes.length, written);
+  assert.equal(queue.saved.s5.epId, 11);
+  assert.equal(queue.saved.e11.t, 100.5);
+});
+
+test('a restart that replaces a pending resume records the decoded size of the playing source and nothing else', () => {
+  const s = setup({progress:{m1:{t:300, dur:600}}, storage:alternateStore()});
+  startMovie(s);
+  assert.equal(s.P.sourceItem.id, 2);
+  s.v.videoWidth = 1920; s.v.videoHeight = 1080;
+  s.restart();
+  assert.equal(s.App.movieWorkedVideo({id:2}), null, 'not before the restart is verified');
+  s.advance(0);
+  assert.equal(s.P.restartAttempt, null);
+  assert.deepEqual({...s.App.movieWorkedVideo({id:2})}, {width:1920, height:1080});
+  assert.equal(s.App.movieWorkedVideo({id:1}), null);
+  assert.equal(s.App.movieWorkedOrder({id:2}), 0, 'not last worked');
+  assert.deepEqual(s.store.velvo_resume_sources_p1.entries, {m1:{id:2, ext:'mp4', year:2020}}, 'the preference is unchanged');
+  const show = setup({progress:{e11:{t:300, dur:600}}});
+  startEpisode(show, {resume:true});
+  show.v.videoWidth = 1280; show.v.videoHeight = 720;
+  show.restart(); show.advance(0);
+  assert.deepEqual(JSON.parse(JSON.stringify(show.App.seriesWorkedVideo({id:5}))), {11:{width:1280, height:720}});
+  assert.equal(show.App.seriesWorkedOrder({id:5}), 0);
+});
+
+test('a size reported after the clock was verified is read from later advancing playback of the same source only', () => {
+  const s = setup({progress:{m1:{t:300, dur:600}}});
+  startMovie(s);
+  s.advance(301);
+  const order = s.App.movieWorkedOrder({id:1});
+  assert.ok(order > 0);
+  assert.equal(s.App.movieWorkedVideo({id:1}), null);
+  s.v.videoWidth = 1920; s.v.videoHeight = 1080;
+  s.v.seeking = true; s.fire('timeupdate');
+  assert.equal(s.App.movieWorkedVideo({id:1}), null, 'not while seeking');
+  s.v.seeking = false; s.fire('timeupdate');
+  assert.deepEqual({...s.App.movieWorkedVideo({id:1})}, {width:1920, height:1080});
+  assert.equal(s.App.movieWorkedOrder({id:1}), order);
+  // Never carried over to the next title, or to a profile switched to meanwhile.
+  const next = setup();
+  startMovie(next, {resume:false});
+  next.advance(0);
+  next.App.__test.load({kind:'movie', id:3, title:'Other', ext:'mp4', resume:false});
+  next.ready(); next.v.videoWidth = 1920; next.v.videoHeight = 1080; next.time = 0; next.fire('timeupdate');
+  assert.equal(next.App.movieWorkedVideo({id:1}), null);
+  assert.equal(next.App.movieWorkedVideo({id:3}), null);
+  const other = setup();
+  startMovie(other, {resume:false});
+  other.advance(0);
+  other.App.profileId = 'p2';
+  other.v.videoWidth = 1920; other.v.videoHeight = 1080; other.fire('timeupdate');
+  assert.equal(other.App.movieWorkedVideo({id:1}), null);
+});
+
+test('an episode that ends before its start is verified saves nothing and never starts the next one', () => {
+  const s = setup({progress:{e11:{t:300, dur:600}}});
+  s.P.queue = [{id:11, season:1, num:1, title:'One', ext:'mp4'}, {id:12, season:1, num:2, title:'Two', ext:'mp4'}];
+  s.P.qi = 0;
+  startEpisode(s);
+  s.time = 0.1; s.fire('timeupdate');
+  s.time = 600; s.fire('ended');
+  assert.equal(s.P.nextTimer, null);
+  s.runTimers();
+  assert.equal(s.P.item.id, 11);
+  assert.equal(s.relays.length, 1);
+  assert.deepEqual(s.writes, []);
+  assert.equal(count(s.calls, 'back'), 0);
+  // Once it has advanced the countdown runs as usual.
+  s.advance(0);
+  s.time = 600; s.fire('ended');
+  assert.ok(s.P.nextTimer);
+  s.runTimers();
+  assert.equal(s.P.item.id, 12);
+  // The last episode or a movie does not leave the player either.
+  const movie = setup();
+  startMovie(movie, {resume:false});
+  movie.fire('ended');
+  assert.equal(count(movie.calls, 'back'), 0);
+  movie.advance(0); movie.fire('ended');
+  assert.equal(count(movie.calls, 'back'), 1);
+});
+
+test('playback never touches another profile or account that became active meanwhile', () => {
+  const queue = [{id:11, season:1, num:1, title:'One', ext:'mp4'}, {id:12, season:1, num:2, title:'Two', ext:'mp4'}];
+  const switches = {
+    profile(s) { s.App.profileId = 'p2'; },
+    account(s) { s.App.creds = {...account, user:'another-user'}; s.store.iptv_creds = {...s.App.creds}; }
+  };
+  const verify = s => s.advance(s.P.item.resume ? 301 : 0);
+  // prepare runs for the owner, late after the switch.
+  const cases = {
+    'plain start':{late:verify},
+    resume:{item:{resume:true}, late:verify},
+    'chosen copy resume':{item:{resume:true, pickedCopy:true}, late:verify},
+    restart:{prepare(s) { s.restart(); }, late:verify},
+    verified:{prepare:verify, late:verify},
+    ended:{prepare:verify, late(s) { s.time = 600; s.fire('ended'); }},
+    'invalid resume':{item:{resume:true}, late(s) { s.relays[0].invalid(300); }},
+    'invalid chosen copy':{item:{resume:true, pickedCopy:true}, late(s) { s.relays[0].invalid(300); }},
+    'invalid episode':{series:true, item:{resume:true}, late(s) { s.relays[0].invalid(300); }},
+    'other runtime':{item:{resume:true}, late(s) { s.v.duration = 6000; s.fire('loadedmetadata'); }},
+    'unavailable copy':{item:{resume:true}, late(s) { s.P.usingRelay = false; s.v.error = {code:4}; s.fire('error'); }},
+    recovery:{prepare:verify, late(s) { s.v.error = {code:2}; s.fire('error'); s.runTimers(); s.v.error = null; s.fire('loadedmetadata'); s.advance(1); }},
+    'pending recovery':{prepare(s) { verify(s); s.v.error = {code:2}; s.fire('error'); }, late() {}, loads:0},
+    'episode start':{series:true, late:verify},
+    'episode ended':{series:true, prepare:verify, late(s) { s.time = 600; s.fire('ended'); }},
+    'episode countdown':{series:true, prepare(s) { verify(s); s.time = 600; s.fire('ended'); }, late() {}},
+    'next episode pressed':{series:true, prepare:verify, late(s) { s.App.__test.playQueue(1); }}
+  };
+  for (const change of Object.keys(switches)) for (const name of Object.keys(cases)) {
+    const {series, item = {}, prepare, late, loads} = cases[name], label = change + ', ' + name;
+    const s = setup({progress:{m1:{t:300, dur:600}, e11:{t:300, dur:600}}, storage:alternateStore()});
+    let searched = 0;
+    s.App.findResumeCopies = () => { searched++; };
+    s.App.sizeIdentity = () => ({title:'', year:'', imdb:'', key:'k', imdbKey:''});
+    s.v.videoWidth = 1920; s.v.videoHeight = 1080;
+    if (series) { s.P.queue = queue; s.P.qi = 0; startEpisode(s, item); }
+    else startMovie(s, Object.assign({resume:false}, item));
+    if (prepare) prepare(s);
+    switches[change](s);
+    // What the new owner has when it takes over.
+    s.store.velvo_resume_sources_p2 = {scope:'fixture-scope-0001', entries:{m1:{id:2, ext:'mp4', year:2020}}};
+    s.store.velvo_decoded_sizes_p2 = {v:1, scope:'fixture-scope-0001', entries:{m1:[1280, 720, 'mp4', 'k', ''], m2:[1280, 720, 'mp4', 'k', '']}};
+    const stored = JSON.stringify(s.store), written = s.writes.length, relays = s.relays.length, loaded = count(s.calls, 'load');
+    late(s);
+    s.runTimers();
+    if (loads != null) assert.equal(count(s.calls, 'load') - loaded, loads, label);
+    s.save(false);
+    assert.equal(s.relays.length, relays, label + ': nothing else is opened');
+    assert.equal(count(s.calls, 'back'), 0, label);
+    s.App.screens.player.leave();
+    assert.equal(s.writes.length, written, label + ': progress');
+    assert.equal(JSON.stringify(s.store), stored, label + ': storage');
+    assert.equal(searched, 0, label + ': copies');
+    assert.equal(s.App.movieWorkedOrder({id:1}) + s.App.movieWorkedOrder({id:2}) + s.App.seriesWorkedOrder({id:5}), 0, label);
+    assert.equal(s.App.movieWorkedVideo({id:1}) || s.App.movieWorkedVideo({id:2}) || s.App.seriesWorkedVideo({id:5}), null, label);
+  }
+});
+
+test('track choices made for a series are not remembered for another profile', () => {
+  const s = setup();
+  s.App.pk = name => name + '_' + s.App.profileId;
+  startEpisode(s);
+  s.advance(0);
+  s.App.__test.rememberTracks();
+  assert.ok(s.store.sahne_trackmem_p1[5]);
+  s.App.profileId = 'p2';
+  s.App.__test.rememberTracks();
+  assert.equal(s.store.sahne_trackmem_p2, undefined);
+});
+
+const ownerSwitches = {
+  profile(s) { s.App.profileId = 'p2'; },
+  account(s) { s.App.creds = {...account, user:'another-user'}; s.store.iptv_creds = {...s.App.creds}; }
+};
+
+test('late probe and relay replies attach, open and scan nothing once another profile or account is active', () => {
+  // probed captures the callbacks the player gives A.probe; prepare is only
+  // called for likely front-loaded files.
+  const begin = (prepared, resume = true) => {
+    const s = setup({progress:{m1:{t:300, dur:600}}, storage:alternateStore()}), probed = {scans:0};
+    s.App.probe = (url, ext, done, prepare) => {
+      Object.assign(probed, {done, prepare:() => prepare('mp4', () => { probed.scans++; })});
+      if (prepared) probed.prepare();
+      return () => s.calls.push(['cancelProbe']);
+    };
+    s.App.__test.load({kind:'movie', id:1, title:'Fixture', year:'2020', ext:'mp4', resume});
+    return Object.assign(s, {probed});
+  };
+  const tracks = {status:'tamam', container:'mkv', audio:[], subs:[]};
+  // [front-loaded file, before the switch, late reply, whether a relay was open]
+  const cases = {
+    'fast relay ready':[true, () => {}, s => s.relays[0].ready('local', false, 'mp4', true), true],
+    'fast relay refused':[true, () => {}, s => s.relays[0].ready(null), true],
+    'broken place reported before readiness':[true, () => {}, s => s.relays[0].invalid(300), true],
+    'container found':[false, () => {}, s => assert.equal(s.probed.prepare(), false), false],
+    'tracks found':[false, () => {}, s => s.probed.done(tracks), false],
+    'no container':[false, () => {}, s => s.probed.done({status:'yok', audio:[], subs:[]}), false],
+    'regular relay ready':[false, s => s.probed.done(tracks), s => s.relays[0].ready('local', false, 'mkv'), true]
+  };
+  for (const change of Object.keys(ownerSwitches)) for (const name of Object.keys(cases)) for (const resume of [true, false]) {
+    const [prepared, before, late, relay] = cases[name], label = [change, name, resume].join(', ');
+    const s = begin(prepared, resume);
+    before(s);
+    ownerSwitches[change](s);
+    const stored = JSON.stringify(s.store), relays = s.relays.length, plays = count(s.calls, 'play'), loads = count(s.calls, 'load');
+    late(s);
+    assert.equal(s.v.src, null, label + ': no media');
+    assert.equal(count(s.calls, 'play'), plays, label);
+    assert.equal(count(s.calls, 'load'), loads, label);
+    assert.equal(s.relays.length, relays, label + ': no relay');
+    assert.equal(count(s.calls, 'cancelRelay'), relay ? 1 : 0, label + ': the abandoned relay is closed');
+    assert.ok(count(s.calls, 'cancelProbe') >= 1, label);
+    assert.equal(s.P.readTracks, null, label);
+    assert.ok(!(s.P.resumeAttempt && s.P.resumeAttempt.invalid), label);
+    // A second late reply and native events change nothing either.
+    late(s); s.v.readyState = 4; s.fire('loadedmetadata'); s.advance(301); s.runTimers();
+    assert.equal(s.probed.scans, 0, label + ': no delayed scan');
+    s.App.screens.player.leave();
+    assert.equal(count(s.calls, 'cancelRelay'), relay ? 1 : 0, label);
+    assert.equal(s.v.src, null, label);
+    assert.deepEqual(s.writes, [], label);
+    assert.equal(JSON.stringify(s.store), stored, label);
+  }
+  // The same replies for the current owner.
+  const fast = begin(true);
+  fast.relays[0].ready('local', false, 'mp4', true);
+  assert.equal(fast.v.src, 'local');
+  fast.v.readyState = 4; fast.fire('loadedmetadata');
+  assert.equal(fast.probed.scans, 1);
+  fast.probed.done(tracks);
+  assert.equal(fast.P.probe, tracks);
+  const regular = begin(false);
+  regular.probed.done(tracks);
+  regular.relays[0].ready('local', false, 'mkv');
+  assert.equal(regular.v.src, 'local');
+  const found = begin(false);
+  assert.equal(found.probed.prepare(), true);
+  found.relays[0].ready(null);
+  assert.equal(found.v.src, 'movie-2');
+  for (const s of [fast, regular, found]) assert.equal(count(s.calls, 'cancelRelay'), 0);
+});
+
+test('late replies after the media was attached change nothing for another profile or account', () => {
+  for (const change of Object.keys(ownerSwitches)) {
+    const s = setup({progress:{m1:{t:300, dur:600}}, storage:alternateStore()}), scans = [];
+    let done;
+    s.App.probe = (url, ext, cb, prepare) => { done = cb; prepare('mp4', () => scans.push(url)); return () => {}; };
+    s.App.__test.load({kind:'movie', id:1, title:'Fixture', year:'2020', ext:'mp4', resume:true});
+    s.ready();
+    ownerSwitches[change](s);
+    const calls = JSON.stringify(s.calls);
+    s.fire('loadedmetadata');
+    done({status:'tamam', container:'mp4', audio:[], subs:[]});
+    s.relays[0].invalid(300);
+    assert.equal(s.P.probe, null, change);
+    assert.equal(s.P.resumeAttempt.invalid, undefined, change);
+    assert.deepEqual(scans, [], change);
+    assert.equal(JSON.stringify(s.calls), calls, change + ': the attached stream is left alone');
+  }
+});
+
+test('late subtitle and refused play replies are ignored for another profile or account', () => {
+  for (const change of [null].concat(Object.keys(ownerSwitches))) {
+    const s = setup(), luna = [];
+    s.App.luna = (uri, params, cb) => luna.push({name:uri.split('/').pop(), cb});
+    startMovie(s, {resume:false});
+    s.advance(0);
+    s.P.probe = {audio:[], subs:[{lang:'eng'}]};
+    s.App.__test.selectSub(0);
+    let reject;
+    s.v.playResult = {catch(fn) { reject = fn; }};
+    s.restart();
+    s.App.controls = null; s.v.paused = true;
+    if (change) ownerSwitches[change](s);
+    luna[0].cb(null);
+    reject();
+    assert.deepEqual(luna.map(call => call.name), change ? ['setSubtitleEnable'] : ['setSubtitleEnable', 'selectTrack'], String(change));
+    assert.equal(s.App.controls, change ? null : 'p-restart', String(change));
+  }
 });
