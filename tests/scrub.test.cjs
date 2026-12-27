@@ -93,7 +93,8 @@ test('Back restores the original position and playback after multiple previews',
 });
 
 // The rest runs on a fake clock and a decoder with real seek durations.
-const {createSim, source, sweeps, runCase, LANDINGS, FF, RW} = require('./scrub-fixture.cjs');
+const {createSim, source, sweeps, followUps, lateInputs, runCase, LANDINGS, FF, RW} = require('./scrub-fixture.cjs');
+const {analyze, spread, openPage} = require('./scrub-frames.cjs');
 const times = s => s.seeks.map(seek => seek.at);
 
 test('holding reaches five-minute steps at eight seconds in both directions, with labels',()=>{
@@ -178,6 +179,37 @@ test('exact seeks keep the original schedule, and seeked alone never settles',()
       assert.deepEqual([s.timers, s.peakTimers, s.seeks.some(seek => seek.concurrent)], [0, 1, false], name);
     }
   }
+});
+
+// An earlier settle after a release fails here: the next input can come in the
+// time it saves. node tests/scrub-fixture.cjs --candidate <name>.
+test('a tap, OK or Back just before the settle after a hold costs no extra seek, buffered or not',()=>{
+  for (const buffered of [[[0, 7200]], []]) {
+    for (const gap of [5, 60, 85, 120, 175, 179]) {
+      for (const code of [FF, RW]) {
+        const held = () => createSim({buffered}).hold(3000, code).up(code).wait(gap);
+        let s = held(); const target = s.scrub.destination();
+        assert.deepEqual(times(s), [350, 2000], 'the held target still waits');
+        s.tap(FF).wait(5000);
+        assert.deepEqual(s.seeks.slice(2).map(seek => [seek.at, seek.to]), [[3260 + gap, target + 10]]);
+        s = held(); s.act('finish'); s.wait(5000);
+        assert.deepEqual(s.seeks.slice(2).map(seek => [seek.at, seek.to]), [[3000 + gap, target]]);
+        s = held(); s.act('cancel'); s.wait(5000);
+        assert.deepEqual(s.seeks.slice(2).map(seek => [seek.at, seek.to, seek.concurrent]), [[3000 + gap, 3600, false]]);
+      }
+    }
+  }
+});
+
+test('a tap or Back between a slow seek ending and the next check costs no extra seek',()=>{
+  // Released at 3800 during a seek that ends at 4200; checked at 3980 and 4230.
+  const held = () => createSim({latency:() => 700}).hold(3800).up().until(4215);
+  let s = held(); const target = s.scrub.destination();
+  assert.equal(s.video.seeking, false);
+  s.tap().wait(5000);
+  assert.deepEqual(s.seeks.slice(3).map(seek => [seek.at, seek.to]), [[4475, target + 10]]);
+  s = held(); s.act('cancel'); s.wait(5000);
+  assert.deepEqual(s.seeks.slice(3).map(seek => [seek.at, seek.to, seek.concurrent]), [[4215, 3600, false]]);
 });
 
 test('a missed or ignored preview is retried once, at the next existing settle or hold sample',()=>{
@@ -279,6 +311,67 @@ test('every benchmark case ends idle with one seek and one timer at a time, exac
       if (!c.land || /^first/.test(c.land) && c.press >= 350) assert.equal(m.reached, true, name + JSON.stringify(c));
     }
   }
+  // OK and Back may replace a running preview; nothing else does.
+  for (const [name, cases] of [...Object.entries(followUps()), ...Object.entries(lateInputs())]) {
+    for (const c of cases) {
+      const m = runCase(code, c);
+      assert.deepEqual([m.idle, m.reached, m.peakTimers, m.concurrent <= (c.act ? 1 : 0)], [true, true, 1, true], name + JSON.stringify(c));
+    }
+  }
+});
+
+test('the Chrome frame harness reports unknown when the destination was never requested',()=>{
+  const frame = (at, mediaTime, number = mediaTime * 24) => ({at, mediaTime, number});
+  const preview = {at:350, to:610, covered:true, replaces:false, seeked:390}, final = {at:3180, to:700, covered:false, replaces:false, seeked:3220};
+  const trial = {pressed:0, last:3000, origin:600, wanted:700, cancelled:false, seeks:[preview, final], frames:[frame(400, 610), frame(3230, 700)]};
+  const unknown = {seek:null, seeked:null, frame:null}, first = {seek:350, seeked:390, frame:400};
+  let r = analyze(trial);
+  assert.deepEqual([r.onTarget, r.covered, r.first, r.final], [true, 1, first, {seek:180, seeked:220, frame:230}]);
+  // Only the preview was requested, even if the destination's frame turned up.
+  for (const frames of [[frame(400, 610)], trial.frames]) {
+    r = analyze({...trial, seeks:[preview], frames});
+    assert.deepEqual([r.onTarget, r.first, r.final], [false, first, unknown]);
+  }
+  r = analyze({...trial, seeks:[preview, {...final, to:690}], frames:[frame(400, 610), frame(3230, 690)]});
+  assert.deepEqual([r.onTarget, r.final], [false, unknown], 'a wrong last target');
+  r = analyze({...trial, wanted:610, cancelled:true, seeks:[preview], frames:[frame(400, 610)]});
+  assert.deepEqual([r.onTarget, r.final], [false, unknown], 'Back must return to the origin');
+  r = analyze({...trial, seeks:[], frames:[]});
+  assert.deepEqual([r.seeks, r.onTarget, r.first, r.final], [0, false, unknown, unknown]);
+  // Requested, but its frame is missing, too early or carries another number.
+  for (const frames of [[frame(400, 610)], [frame(3100, 700)], [frame(3230, 700, 1)]]) {
+    r = analyze({...trial, frames});
+    assert.deepEqual([r.onTarget, r.final], [true, {seek:180, seeked:220, frame:null}]);
+  }
+  // An early preview of the destination that OK kept is a real final frame.
+  r = analyze({...trial, last:3300});
+  assert.deepEqual(r.final, {seek:-120, seeked:-80, frame:-70});
+  assert.equal(spread([40, 10, 20, 30]), '25 [10–40]');
+  assert.equal(spread([30, null, 10]), '20 [10–30], 1 unknown');
+  assert.equal(spread([30, 10, 11]), '11 [10–30]');
+  assert.equal(spread([null, null]), 'unknown');
+});
+
+test('the Chrome frame harness waits for its own document and retries only a replaced context',async()=>{
+  // Each probe runs in the next scripted document, or fails with that error.
+  const open = async (...steps) => {
+    let probes = 0;
+    await openPage({async send(method, {expression}) {
+      if (method === 'Target.createTarget') return {targetId:'t'};
+      if (method === 'Target.attachToTarget') return {sessionId:'s'};
+      if (method !== 'Runtime.evaluate') return {};
+      const step = steps[probes++];
+      if (typeof step === 'string') throw new Error(step);
+      const [URL, video] = step;
+      return {result:{value:vm.runInNewContext(expression, {document:{URL, querySelector:() => video}})}};
+    }}, 'file:///page.html');
+    return probes;
+  };
+  const ready = ['file:///page.html', {readyState:4}];
+  assert.equal(await open(['about:blank', {readyState:4}], 'Execution context was destroyed.', ['file:///page.html', null],
+    ['file:///page.html', {readyState:1}], ready), 5);
+  await assert.rejects(open(['file:///page.html', {readyState:0, error:{}}], ready), /refused the clip/);
+  await assert.rejects(open('Chrome exited', ready), /Chrome exited/);
 });
 
 // The real player forwards seeked. Its other parts are stubbed.
@@ -302,9 +395,30 @@ function withPlayer(options, saved) {
   return Object.assign(s, {P, events, writes, save:App.__test.save, finishScrub:App.__test.finish});
 }
 
+test('previewAttempted tells from the first request on, per scrub, whatever becomes of it',()=>{
+  let s = createSim();
+  assert.equal(s.scrub.previewAttempted(), false);
+  s.down().wait(100).up().wait(179); assert.equal(s.scrub.previewAttempted(), false, 'nothing asked yet');
+  s.wait(1); assert.deepEqual([s.scrub.previewAttempted(), s.seeks.length], [true, 1]);
+  s.wait(1000).down(); assert.equal(s.scrub.previewAttempted(), true, 'another step');
+  s.up().down(RW).wait(900).down(RW); assert.equal(s.scrub.previewAttempted(), true, 'release, reversal and a gap');
+  for (const end of ['cancel', 'finish', 'reset']) {
+    s.scrub[end](); s.wait(3000);
+    s.down().up(); assert.equal(s.scrub.previewAttempted(), false, 'a fresh scrub after ' + end);
+    s.wait(1000); assert.equal(s.scrub.previewAttempted(), true);
+  }
+  // Ignored seeks count; a target the clock already shows needs none.
+  s = createSim({land:LANDINGS.ignored}); s.tap().wait(1000); assert.deepEqual([s.video.currentTime, s.scrub.previewAttempted()], [3600, true]);
+  s = createSim({at:7197}); s.tap().wait(1000); assert.deepEqual([s.seeks.length, s.scrub.previewAttempted()], [0, false]);
+  // So does one the element refuses.
+  s = createSim({latency() { throw new Error('refused'); }});
+  s.down(); assert.throws(() => s.wait(1000), /refused/); assert.equal(s.scrub.previewAttempted(), true);
+});
+
 test('in the player, a preview during the resume seek waits for it and never replaces the saved place',()=>{
   for (const [play, at, to] of [[s => s.hold(800).up(), 2230, 3030], [s => s.tap(), 2010, 3010]]) {
-    const s = withPlayer({at:0, latency:() => 2000}, {t:3000, dur:7200});
+    let delay = 2000;
+    const s = withPlayer({at:0, latency:() => delay}, {t:3000, dur:7200});
     s.events.loadedmetadata();          // resume seek to 3000, done at 2000
     play(s);
     assert.equal(s.scrub.origin(), 3000);
@@ -318,6 +432,14 @@ test('in the player, a preview during the resume seek waits for it and never rep
     assert.equal(s.video.paused, false);
 
     s.P.resumeAttempt = null;           // resume verified; later preview
+    const before = s.seeks.length;
+    delay = 100;
+    s.hold(3000).up().wait(120);        // Back before the hold settles
+    s.finishScrub(true); s.wait(5000);
+    assert.equal(s.seeks.length, before + 3);   // two hold samples and Back
+    assert.equal(s.video.currentTime, 3000);
+    assert.deepEqual(s.writes, []);
+    delay = 2000;
     play(s); s.wait(5000);
     assert.equal(s.video.currentTime, to);
     s.save(false);

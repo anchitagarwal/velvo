@@ -45,7 +45,9 @@
     FLAG_DEFAULT: 0x88, FLAG_FORCED: 0x55AA, TRACK_NUMBER: 0xD7,
     INFO: 0x1549A966, TIMESTAMP_SCALE: 0x2AD7B1, SEEK_HEAD: 0x114D9B74,
     SEEK: 0x4DBB, SEEK_ID: 0x53AB, SEEK_POSITION: 0x53AC, CUES: 0x1C53BB6B,
-    ENCODINGS: 0x6D80, TRACK_SCALE: 0x23314F, TRACK_OFFSET: 0x537F
+    ENCODINGS: 0x6D80, TRACK_SCALE: 0x23314F, TRACK_OFFSET: 0x537F,
+    EBML: 0x1A45DFA3, VOID: 0xEC, VIDEO: 0xE0, AUDIO: 0xE1, FLAG_ENABLED: 0xB9, TRACK_OPERATION: 0xE2,
+    PIXEL_WIDTH: 0xB0, PIXEL_HEIGHT: 0xBA, DISPLAY_WIDTH: 0x54B0, DISPLAY_HEIGHT: 0x54BA, DISPLAY_UNIT: 0x54B2, PROJECTION: 0x7670, CODEC_PRIVATE: 0x63A2
   };
   var TRACK_TYPES = { 1: 'video', 2: 'ses', 17: 'altyazı' };
 
@@ -85,8 +87,143 @@
       pos = dataEnd;
     }
   }
-  function parseTracks(b) {
-    var tracks = null, mkv = null;
+
+  // ---- The frame size, for version labels
+  // Read only from a complete header that leaves no doubt. Everything here
+  // throws on what is missing, repeated or malformed, and the caller then
+  // goes without a size. Unlike walk, nothing is cut to fit. work.left
+  // bounds the elements looked at in all.
+  function sure(ok) { if (!ok) throw new Error('Unclear MKV picture'); }
+  // One element header. end is Infinity for an unknown size.
+  function elementAt(b, pos, end, work) {
+    sure(work.left-- > 0);
+    var id = readVint(b, pos, true), size = id && readVint(b, pos + id.len, false);
+    sure(size && id.len <= 4);
+    var start = pos + id.len + size.len;
+    sure(start <= end);
+    return { id: id.value, start: start, end: size.unknown ? Infinity : start + size.value };
+  }
+  function eachIn(b, parent, work, cb) {
+    for (var pos = parent.start; pos < parent.end;) {
+      var el = elementAt(b, pos, parent.end, work);
+      sure(el.end <= parent.end);
+      cb(el);
+      pos = el.end;
+    }
+  }
+  // The named fields of an element by ID, none of which may repeat.
+  function fieldsOf(b, parent, ids, work) {
+    var out = {};
+    eachIn(b, parent, work, function (el) {
+      if (ids.indexOf(el.id) < 0) return;
+      sure(!out[el.id]);
+      out[el.id] = el;
+    });
+    return out;
+  }
+  function numberIn(b, field, fallback) {
+    if (!field && fallback !== undefined) return fallback;
+    sure(field && field.end > field.start && field.end - field.start <= 8);
+    return readUint(b, field.start, field.end);
+  }
+  // A codec ID in plain characters, which may be padded with zeros only.
+  function codecIn(b, field) {
+    var text = '', ended = false;
+    sure(field && field.end - field.start <= 64);
+    for (var i = field.start; i < field.end; i++) {
+      if (!b[i]) { ended = true; continue; }
+      sure(!ended && b[i] > 32 && b[i] < 127);
+      text += String.fromCharCode(b[i]);
+    }
+    return text;
+  }
+
+  var VIDEO_CODECS = /^V_(?:MPEG4\/ISO\/(?:AVC|SP|ASP|AP)|MPEGH\/ISO\/HEVC|MPEG[12]|AV1|VP[89])$/;
+  var RECORD_TYPES = {'V_MPEG4/ISO/AVC': 'avcC', 'V_MPEGH/ISO/HEVC': 'hvcC'}; // kept in CodecPrivate as in an MP4
+  var PLAIN_TYPES = [1, 2, 16, 17, 18, 32, 33]; // every track type but the combined one
+  var ENTRY_FIELDS = [MKV.TRACK_NUMBER, MKV.TRACK_TYPE, MKV.CODEC_ID, MKV.CODEC_PRIVATE, MKV.VIDEO, MKV.AUDIO, MKV.FLAG_ENABLED, MKV.ENCODINGS, MKV.TRACK_OPERATION];
+  var UNCROPPED = [0x54AA, 0x54BB, 0x54CC, 0x54DD, 0x53B8, 0x53B9, MKV.DISPLAY_UNIT]; // crops, stereo modes and display unit
+  var PICTURE_FIELDS = [MKV.PIXEL_WIDTH, MKV.PIXEL_HEIGHT, MKV.DISPLAY_WIDTH, MKV.DISPLAY_HEIGHT, MKV.PROJECTION].concat(UNCROPPED);
+
+  // Whether the bytes read end inside the element header at pos.
+  function cutHeader(b, pos) {
+    var id = readVint(b, pos, true);
+    if (!id) return b[pos] !== 0;
+    return id.value !== MKV.TRACKS && !readVint(b, pos + id.len, false) && b[pos + id.len] !== 0;
+  }
+
+  // The segment's one track list, which must come whole before the first
+  // cluster. That cluster must fit the segment, and nothing read after it
+  // may be another list, nor may an index of the segment name one elsewhere.
+  // The bytes read may end anywhere after the cluster's header, unless the
+  // file ends there. total: its length, when known.
+  function trackList(b, work, total) {
+    var pos = 0, end, el, tracks = null, clustered = false, base, place, indexes = [];
+    do {
+      el = elementAt(b, pos, b.length, work);
+      sure(el.id === MKV.SEGMENT || (el.id === MKV.EBML || el.id === MKV.VOID) && el.end <= b.length);
+      pos = el.end;
+    } while (el.id !== MKV.SEGMENT);
+    end = el.end;
+    sure(end === Infinity || end >= b.length && !(end > total));
+    if (end === Infinity && total) end = total;
+    base = el.start;
+    for (pos = base; pos < b.length; pos = el.end) {
+      if (clustered && b.length < end && cutHeader(b, pos)) break;
+      el = elementAt(b, pos, b.length, work);
+      sure(el.id !== MKV.EBML && el.id !== MKV.SEGMENT);
+      if (el.id === MKV.TRACKS) { sure(!tracks); tracks = el; place = pos - base; }
+      if (el.id === MKV.SEEK_HEAD) indexes.push(el);
+      if (el.id === MKV.CLUSTER) {
+        sure(tracks);
+        clustered = true;
+        // Its blocks are walked to find what follows it.
+        if (el.end === Infinity) { el.end = el.start; continue; }
+      }
+      sure(el.end <= end && el.end !== Infinity && (clustered || el.end <= b.length));
+    }
+    sure(clustered);
+    indexes.forEach(function (index) {
+      eachIn(b, index, work, function (entry) {
+        if (entry.id !== MKV.SEEK) return;
+        var seek = fieldsOf(b, entry, [MKV.SEEK_ID, MKV.SEEK_POSITION], work);
+        sure(numberIn(b, seek[MKV.SEEK_ID]) !== MKV.TRACKS || numberIn(b, seek[MKV.SEEK_POSITION]) === place);
+      });
+    });
+    return tracks;
+  }
+
+  // The size of the file's only video track: enabled, in a known video
+  // codec and shown as stored, without cropping, another display size,
+  // rotation or stereo. Cover art tracks (V_MJPEG) and combined or encoded
+  // ones give none, and neither does a list whose tracks share a number or
+  // contradict their own type, or an AVC or HEVC record of another size.
+  function videoSize(b, total) {
+    var work = { left: 4096 }, numbers = {}, video = null, record, recordType;
+    eachIn(b, trackList(b, work, total), work, function (entry) {
+      if (entry.id !== MKV.TRACK_ENTRY) return;
+      var track = fieldsOf(b, entry, ENTRY_FIELDS, work), codec = codecIn(b, track[MKV.CODEC_ID]);
+      var type = numberIn(b, track[MKV.TRACK_TYPE]), number = numberIn(b, track[MKV.TRACK_NUMBER]);
+      sure(number && !numbers[number] && PLAIN_TYPES.indexOf(type) >= 0);
+      sure((type === 1) === !!track[MKV.VIDEO] && (type === 1) === /^V_/.test(codec) && (type === 2 || !track[MKV.AUDIO]));
+      numbers[number] = true;
+      if (type !== 1) return;
+      sure(!video && VIDEO_CODECS.test(codec) && numberIn(b, track[MKV.FLAG_ENABLED], 1) === 1 && !track[MKV.ENCODINGS] && !track[MKV.TRACK_OPERATION]);
+      video = track[MKV.VIDEO];
+      record = track[MKV.CODEC_PRIVATE];
+      recordType = RECORD_TYPES[codec];
+    });
+    sure(video);
+    var picture = fieldsOf(b, video, PICTURE_FIELDS, work);
+    var width = numberIn(b, picture[MKV.PIXEL_WIDTH]), height = numberIn(b, picture[MKV.PIXEL_HEIGHT]);
+    sure(!picture[MKV.PROJECTION] && UNCROPPED.every(function (id) { return numberIn(b, picture[id], 0) === 0; }) &&
+      numberIn(b, picture[MKV.DISPLAY_WIDTH], width) === width && numberIn(b, picture[MKV.DISPLAY_HEIGHT], height) === height);
+    if (record && recordType) A.checkCodecSize(recordType, b, record.start, record.end, width, height);
+    return { width: width, height: height };
+  }
+
+  function parseTracks(b, total) {
+    var tracks = null, mkv = null, video = null;
     walk(b, 0, b.length, function (id, s, e) {
       if (id !== MKV.SEGMENT) return true;
       mkv = { segmentStart: s, cuesOffset: null, secondsPerTick: 0.001 };
@@ -134,19 +271,31 @@
       });
       return false;
     });
-    return tracks && { tracks: tracks, mkv: mkv };
+    if (!tracks) return null;
+    try { video = videoSize(b, total); } catch (e) { /* The size is optional; the tracks stand. */ }
+    return { tracks: tracks, mkv: mkv, video: video };
   }
 
   // Dosyanın başını düz GET ile okuyup yeterince gelince keser (Range başlığı sunucuda sorun çıkarıyor)
+  // Calls cb(error, bytes, total, length). length: that of the file as the
+  // server's range or the end of the whole file confirms it too, for the
+  // frame size only. total stays what decides further reads.
   function fetchHead(url, maxBytes, cb, local) {
     var xhr = new XMLHttpRequest(), done = false, total;
-    function finish(err, text) {
+    function fileLength(text, ended) {
+      if (xhr.status !== 206) return ended ? text.length : total;
+      try {
+        var range = /^bytes 0-(\d+)\/(\d+)$/.exec(xhr.getResponseHeader('Content-Range') || '');
+        return range && +range[1] < +range[2] && text.length <= +range[2] ? +range[2] : undefined;
+      } catch (e) { return undefined; }
+    }
+    function finish(err, text, length) {
       if (done) return;
       done = true;
       if (err) { cb(err); return; }
       var n = Math.min(text.length, maxBytes), bytes = new Uint8Array(n);
       for (var i = 0; i < n; i++) bytes[i] = text.charCodeAt(i) & 0xFF;
-      cb(null, bytes, total);
+      cb(null, bytes, total, length);
     }
     xhr.open('GET', url, true);
     if (local) xhr.setRequestHeader('Range', 'bytes=0-' + (maxBytes - 1));
@@ -154,11 +303,11 @@
     xhr.timeout = 45000;
     xhr.onprogress = function (e) {
       if (xhr.status === 200 && e.lengthComputable && e.total >= e.loaded && e.total <= 9007199254740991) total = e.total;
-      if (!done && xhr.responseText.length >= maxBytes) { var t = xhr.responseText; xhr.abort(); finish(null, t); }
+      if (!done && xhr.responseText.length >= maxBytes) { var t = xhr.responseText, length = fileLength(t); xhr.abort(); finish(null, t, length); }
     };
     xhr.onload = function () {
       if (xhr.status !== 200 && xhr.status !== 206 && xhr.status !== 0) finish('HTTP ' + xhr.status);
-      else finish(null, xhr.responseText);
+      else finish(null, xhr.responseText, fileLength(xhr.responseText, true));
     };
     xhr.onerror = function () { finish('Bağlantı hatası'); };
     xhr.ontimeout = function () { finish('Zaman aşımı'); };
@@ -167,18 +316,33 @@
   }
 
   var probeCache = Object.create(null);
-  A.rememberProbe = function (url, res) {
+  // A scan hands the frame size its bytes show, or that they show none,
+  // over once, to the listing it was started for (see A.startScan). The
+  // cached result keeps none, so an address alone never labels another
+  // listing, profile or account. Results that read nothing change nothing.
+  // Bytes of another container than the listing names are not surely its
+  // own file, so they show no size either.
+  var FAMILIES = {mp4: 'mp4', m4v: 'mp4', mov: 'mp4', mkv: 'mkv', webm: 'mkv'};
+  A.noteScan = function (res, scan) {
+    if (!('video' in res)) return;
+    noteScanned(scan, scan && FAMILIES[scan.origin.ext] === res.container ? res.video : null);
+    delete res.video;
+  };
+  A.rememberProbe = function (url, res, scan) {
+    A.noteScan(res, scan);
     if (Object.keys(probeCache).length >= 32) probeCache = Object.create(null);
     probeCache[url] = res;
   };
   A.peekProbe = function (url) { return probeCache[url]; };
   // { status: 'tamam' | 'hata' | 'yok', audio: [...], subs: [...] }
   var pendingProbes = Object.create(null);
-  A.probe = function (url, ext, cb, onContainer) {
+  // origin: the listing a new scan is for. One that joins a pending scan
+  // leaves that scan's own origin in place.
+  A.probe = function (url, ext, cb, onContainer, origin) {
     var listener = { done: cb };
     var job = pendingProbes[url];
     if (!job) {
-      job = pendingProbes[url] = { listeners: [listener], prepare: onContainer };
+      job = pendingProbes[url] = { listeners: [listener], prepare: onContainer, scan: A.startScan(origin) };
       job.abort = probeFile(url, function (res) {
         if (pendingProbes[url] !== job) return;
         delete pendingProbes[url];
@@ -216,7 +380,10 @@
     }
     function result(res) {
       if (canceled) return;
-      if (!job.local && res.status === 'tamam') A.rememberProbe(url, res);
+      if (!job.local) {
+        if (res.status === 'tamam') A.rememberProbe(url, res, job.scan);
+        else A.noteScan(res, job.scan);
+      }
       cb(res);
     }
     // A filename is only a hint. The service verifies the container in the
@@ -226,17 +393,18 @@
       attempted = true;
       return job.prepare('mp4', scan);
     }
-    function inspect(err, b, total) {
+    function inspect(err, b, total, length) {
       if (canceled) return;
       if (err) { result({ status: 'hata', audio: [], subs: [], msg: err }); return; }
       if (b.length >= 4 && b[0] === 0x1A && b[1] === 0x45 && b[2] === 0xDF && b[3] === 0xA3) {
-        var readTracks = function (error, bytes) {
+        var readTracks = function (error, bytes, _, end) {
           if (canceled) return;
-          var match = !error && parseTracks(bytes);
+          var match = !error && parseTracks(bytes, end);
           var res = match
-            ? { status: 'tamam', container: 'mkv', mkv: match.mkv, audio: match.tracks.filter(function (t) { return t.type === 'ses'; }),
+            ? { status: 'tamam', container: 'mkv', mkv: match.mkv, video: match.video, audio: match.tracks.filter(function (t) { return t.type === 'ses'; }),
                 subs: match.tracks.filter(function (t) { return t.type === 'altyazı'; }) }
             : { status: 'hata', audio: [], subs: [], msg: error || 'kanal listesi bulunamadı' };
+          if (!match && !error) res.video = null;
           result(res);
         };
         // A cluster after Tracks confirms the header is complete. Otherwise
@@ -247,14 +415,14 @@
             if (child === MKV.CLUSTER) { complete = true; return false; }
           });
         });
-        if (complete || b.length < 65536) readTracks(null, b);
+        if (complete || b.length < 65536) readTracks(null, b, total, length);
         else head(1572864, readTracks);
       } else if (b.length >= 8 && readStr(b, 4, 8) === 'ftyp') {
         var scan = function (source, reused) {
           if (canceled) return;
           if (reused && probeCache[url]) { result(probeCache[url]); return; }
           cancelRequest = A.probeMP4(source || url, function (res) {
-            if (source && source !== url && res.status === 'hata') scan();
+            if (source && source !== url && res.status === 'hata') { A.noteScan(res, job.scan); scan(); }
             else { res.frontIndex = !!moov; result(res); }
           }, b, total);
         };
@@ -268,7 +436,9 @@
         }
         scan();
       } else {
-        result({ status: 'yok', audio: [], subs: [] });
+        var none = { status: 'yok', audio: [], subs: [] };
+        if (b.length) none.video = null;
+        result(none);
       }
     }
     function discover() {
@@ -280,7 +450,7 @@
       if (canceled) return;
       if (!source || source === url) { if (probeCache[url]) result(probeCache[url]); else discover(); return; }
       cancelRequest = A.readRelayTracks(source, kind, function (res) {
-        if (res.status !== 'tamam') { discover(); return; }
+        if (res.status !== 'tamam') { A.noteScan(res, job.scan); discover(); return; }
         res.frontIndex = res.container === 'mp4' && frontIndexed !== false;
         result(res);
       });
@@ -477,7 +647,6 @@
     clearTimeout(P.osdTimer);
     // Hides the other controls and lifts the captions above the panel.
     P.el.classList.add('timing');
-    P.okUsed = true;
     var external = P.subSel === EXTERNAL_SUBTITLE && !!A.subtitleSync, cues = P.externalCues;
     P.timing = A.subtitleTiming.open(P.el, keptTiming(), {
       sync: external ? function (cb) {
@@ -764,9 +933,9 @@
   // ---- ilerleme kaydı
   // Keep alternate source IDs apart from the original watch-history record.
   // The opaque scope changes only with the saved account.
-  var sourceAccount, sourceProfile, movieSources = {}, workedCopies = {}, workedSeries = {}, workedOrder = 0, scopeUnavailable = false;
+  var sourceAccount, sourceProfile, movieSources = {}, workedCopies = {}, workedSeries = {}, scannedSizes = {}, workedOrder = 0, scopeUnavailable = false;
   var RESUME_SCOPE = 'velvo_resume_account_scope', RESUME_SOURCES = 'velvo_resume_sources_';
-  var DECODED_SIZES = 'velvo_decoded_sizes_', DECODED_VERSION = 1, DECODED_LIMIT = 200;
+  var DECODED_SIZES = 'velvo_decoded_sizes_', DECODED_VERSION = 1, DECODED_LIMIT = 200, SCANNED_LIMIT = 200;
 
   function sameResumeAccount(a, b) {
     if (!a || !b) return false;
@@ -850,14 +1019,19 @@
     movieSources = {};
     workedCopies = {};
     workedSeries = {};
+    scannedSizes = {};
   };
 
   A.clearResumeProfile = function (id) {
-    if (sourceProfile === id) { movieSources = {}; workedCopies = {}; workedSeries = {}; }
+    if (sourceProfile === id) { movieSources = {}; workedCopies = {}; workedSeries = {}; scannedSizes = {}; }
     if (!A.store) return;
     A.store.set(RESUME_SOURCES + id, null);
     A.store.set(DECODED_SIZES + id, null);
   };
+
+  // A switch of profiles ends what scans of the last one may still label,
+  // also when that one is back before anything was looked up.
+  A.forgetScans = function () { scannedSizes = {}; };
 
   function scopedMovieSources() {
     if (sourceAccount !== A.creds || sourceProfile !== A.profileId) {
@@ -866,6 +1040,7 @@
       movieSources = {};
       workedCopies = {};
       workedSeries = {};
+      scannedSizes = {};
     }
     return movieSources;
   }
@@ -1005,9 +1180,12 @@
   // must open the same container now: the one movie_data in cached Details
   // names, else its own, else MP4. An item with an ID alone has none to
   // compare.
-  function sameListing(size, item, type) {
-    var from = size.from, now = sizeIdentity(item, type), ext = type === 'movie' ? now.ext || item.ext || item.title != null && 'mp4' : '';
-    return !(now.conflict && !from.conflict) && !['title', 'year', 'imdb'].some(function (name) {
+  // named: the listing must also have a title of its own to compare. now:
+  // its identity, when already read.
+  function sameListing(size, item, type, named, now) {
+    now = now || sizeIdentity(item, type);
+    var from = size.from, ext = type === 'movie' ? now.ext || item.ext || item.title != null && 'mp4' : '';
+    return !(now.conflict && !from.conflict) && !(named && !now.title) && !['title', 'year', 'imdb'].some(function (name) {
       return now[name] && from[name] && now[name] !== from[name];
     }) && !['years', 'imdbs'].some(function (name) {
       return from[name].length ? now[name].some(function (value) { return from[name].indexOf(value) < 0; }) : now[name].length > 1;
@@ -1087,6 +1265,96 @@
     return entry && entry.video && sameListing(entry.video, item, 'movie') ? {width:entry.video.width, height:entry.video.height} : null;
   };
 
+  // ---- Frame sizes from file headers
+  // The size a track scan found in the header it read anyway, for one exact
+  // movie source or series episode of this session, account and profile. It
+  // is weaker evidence than a decoded size: one more claim for version
+  // labels, never stored, and it marks and verifies nothing.
+
+  // Whose scan this is, taken when it starts: the listing's identity and
+  // container, and the account and profile through the current record. null,
+  // so the scan changes nothing, for live channels and without a title to
+  // match. known: the film whose identity an alternate borrows. When either
+  // contradicts itself or its cached Details, the scan is not sure whose it
+  // is: it labels nothing, but still shows that earlier evidence is old.
+  function clearIdentity(from) { return !from.conflict && from.years.length <= 1 && from.imdbs.length <= 1; }
+  function scanFor(item, source, known) {
+    try {
+      var series = item.kind === 'series', id = series ? item.id : source.id;
+      if (!series && item.kind !== 'movie' || id == null || series && item.seriesId == null) return null;
+      var origin = sessionSize(item, source, {});
+      if (!origin.from.title || !origin.ext) return null;
+      scopedMovieSources();
+      origin.scope = scannedSizes;
+      origin.series = series ? String(item.seriesId) : null;
+      origin.id = String(id);
+      origin.sure = clearIdentity(origin.from) && (!known || clearIdentity(sizeIdentity(known, item.kind)));
+      return origin;
+    } catch (e) { return null; } // never in the way of playback
+  }
+
+  // The same for a screen: kind 'movie' with a listing or saved movie and
+  // the source its address names, the movie itself or its remembered
+  // alternate, or kind 'series' with the show and one of its episodes.
+  A.scanOrigin = function (kind, item, source) {
+    var listing = item.listing || item;
+    if (kind === 'series') return scanFor({kind:kind, id:source.id, seriesId:item.id, listing:listing}, source);
+    var own = String(source.id) === String(item.id);
+    return scanFor({kind:kind}, {id:source.id, ext:source.ext, listing:own ? listing : alternateListing(source, item, listing)},
+      own || source.listing ? null : listing);
+  };
+
+  // An alternate's listing: its own when known, else what is known of the
+  // film it stands in for.
+  function alternateListing(source, item, known) {
+    return source.listing || {id:source.id, title:known.title || item.title, year:known.year || item.year,
+      imdbId:known.imdbId || item.imdbId, versionImdb:known.versionImdb};
+  }
+
+  // A scan about to read, for whoever it is for. Scans of one source count
+  // in the order they start, however late they answer.
+  var scanOrder = 0, forgottenOrder = 0;
+  A.startScan = function (origin) { return origin ? {origin:origin, order:++scanOrder} : null; };
+
+  // The newest scan decides, also when it cannot tell the size: that takes
+  // back what an earlier one found and is kept, without a size, so a still
+  // older answer changes nothing. forgottenOrder does the same for entries
+  // dropped at the limit.
+  function noteScanned(scan, size) {
+    scopedMovieSources();
+    var origin = scan && scan.origin;
+    if (!origin || origin.scope !== scannedSizes) return;
+    var key = origin.series === null ? 'm' + origin.id : 'e' + origin.series + '/' + origin.id, old = scannedSizes[key];
+    if (scan.order < (old ? old.order : forgottenOrder)) return;
+    var found = !!size && origin.sure && validSize(size.width, size.height);
+    delete scannedSizes[key];
+    scannedSizes[key] = {order:scan.order, width:found ? size.width : 0, height:found ? size.height : 0, from:origin.from, ext:origin.ext, series:origin.series, id:origin.id};
+    var keys = Object.keys(scannedSizes);
+    keys.slice(0, Math.max(0, keys.length - SCANNED_LIMIT)).forEach(function (dropped) {
+      forgottenOrder = Math.max(forgottenOrder, scannedSizes[dropped].order);
+      delete scannedSizes[dropped];
+    });
+  }
+
+  A.movieScannedVideo = function (item) {
+    if (!item || item.id == null) return null;
+    scopedMovieSources();
+    var size = scannedSizes['m' + item.id];
+    return size && size.width && sameListing(size, item, 'movie', true) ? {width:size.width, height:size.height} : null;
+  };
+
+  // By episode ID, or null. See A.seriesWorkedVideo for containers.
+  A.seriesScannedVideo = function (item, containers) {
+    if (!item || item.id == null) return null;
+    scopedMovieSources();
+    var prefix = 'e' + item.id + '/', sizes = {};
+    Object.keys(scannedSizes).forEach(function (key) {
+      var size = scannedSizes[key];
+      if (size.width && key.indexOf(prefix) === 0 && size.series === String(item.id)) sizes[size.id] = size;
+    });
+    return episodeSizes(sizes, item, containers, true);
+  };
+
   // The same session evidence for series listings, kept apart from movies:
   // an episode whose clock advanced marks the series listing it was played
   // from. Nothing is inferred from clicks or other episodes.
@@ -1141,14 +1409,19 @@
   A.seriesWorkedVideo = function (item, containers) {
     if (!item || item.id == null) return null;
     scopedMovieSources();
-    var entry = workedSeries['s' + item.id], out = null;
-    if (entry) Object.keys(entry.episodes).forEach(function (id) {
-      var size = entry.episodes[id], exts = containers ? containers[id] : [];
-      if (!sameListing(size, item, 'series') || !exts || exts.some(function (ext) { return !ext || ext !== size.ext; })) return;
+    var entry = workedSeries['s' + item.id];
+    return entry ? episodeSizes(entry.episodes, item, containers) : null;
+  };
+
+  function episodeSizes(sizes, item, containers, named) {
+    var out = null, ids = Object.keys(sizes), now = ids.length ? sizeIdentity(item, 'series') : null;
+    ids.forEach(function (id) {
+      var size = sizes[id], exts = containers ? containers[id] : [];
+      if (!sameListing(size, item, 'series', named, now) || !exts || exts.some(function (ext) { return !ext || ext !== size.ext; })) return;
       (out || (out = {}))[id] = {width:size.width, height:size.height};
     });
     return out;
-  };
+  }
 
   function rememberMovieSource(item, source, subtitleSource) {
     var key = 'm' + item.id, year = sourceYear(item), imdbId = sourceImdb(item);
@@ -1183,7 +1456,7 @@
     // clock shows playback where the viewer asked for it.
     if (!it || !owned() || it.kind === 'live' || P.recovery || P.resumeAttempt || P.restartAttempt || P.advanceCheck || !v.duration || !isFinite(v.duration)) return;
     if (P.scrub && P.scrub.pending() && !final) return;
-    var t = P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime, dur = v.duration, finished = t / dur > 0.95;
+    var t = place(v), dur = v.duration, finished = t / dur > 0.95;
     var subtitleHistory = A.externalSubtitle && A.externalSubtitle.historyEvidence ? A.externalSubtitle.historyEvidence(it) : null;
     if (it.kind === 'movie') {
       A.progress.put('m' + it.id, { type: 'movie', hidden: false, id: it.id, title: it.title, year: it.year, imdbId: it.imdbId, badges: it.badges, poster: it.poster, backdrop: it.backdrop, ext: it.ext, t: finished ? 0 : t, dur: dur, subtitleHistory: subtitleHistory });
@@ -1260,6 +1533,162 @@
     A.toast('This copy has missing video here. Your place is saved.');
   }
 
+  var LAST_SECOND = 1 + 1e-6;
+
+  // P.scrubReturn guards the saved place after Back cancels a preview: the TV
+  // may return late or not at all, and the clock then runs on elsewhere. It
+  // is set until the outcome is certain. Meanwhile origin is what is saved,
+  // and target is where the TV was last sent: origin, or a destination
+  // confirmed since. last is the latest known clock, at first the one this
+  // seek leaves. A clock found at target counts as `arrived` only if playing
+  // on from last does not explain it: a missed rewind gets there too. Steady
+  // readings form one stretch from start. Once it moves after arriving, the
+  // seek has worked: `returned`, and the clock is saved again. Five seconds
+  // settle the matter, or half a minute of a stretch elsewhere: that is then
+  // being watched. A jump or another seek starts a new stretch.
+  // A restart and new media end the guard at once. acceptEnd(v) is for the
+  // ended handler alone: see below.
+  // Returns true if the picture is already where this scrub ends, so that no
+  // seek, and no seeked, will follow.
+  function guardSeek(confirmed) {
+    var v = P.v, before = P.scrubReturn, attempt = !before && P.resumeAttempt, to = P.scrub.destination(), now = v.currentTime;
+    if (confirmed) {
+      // With an earlier place to protect, a new one has to play first, even
+      // if the picture already seems to be there.
+      if (!before) return;
+    } else {
+      // Nothing was asked of the TV and nothing needs to be: any earlier
+      // guard goes on as it was.
+      if (P.scrub.previewAttempted && !P.scrub.previewAttempted() && !v.seeking && Math.abs(now - P.scrub.origin()) <= 0.1) return;
+      if (!before && P.restartAttempt && P.restartAttempt.target != null) return; // has a check of its own
+    }
+    var origin = attempt ? attempt.target : place(v), target = confirmed ? to : attempt ? origin : place(v, true);
+    // Where the clock is if this seek fails: at the target itself if nothing
+    // has moved it. Close targets need closer proof, but within a second of
+    // the target it makes no difference whether the seek works.
+    var left = Math.abs(now - target) > 0.1 || !before && !v.seeking ? now : confirmed ? P.scrub.origin() : to;
+    var distance = Math.abs(left - target), same = distance <= 1;
+    var back = P.scrubReturn = {origin: origin, target: target, near: same ? 2 : Math.min(2, distance / 4),
+      start: null, last: left, seen: 0, active: 0, runFrom: null, low: null, ahead: 0, arrived: same, returned: false,
+      acceptEnd: function (video) { return acceptEnd(back, video); }};
+    var landed = !v.seeking && Math.abs(now - (confirmed ? to : P.scrub.origin())) <= 0.1;
+    back.due = !confirmed && !landed; // Back's own seek still owes its seeked
+    return landed;
+  }
+
+  // Whether saving time would count as finished although origin does not.
+  function finishesOnly(v, time, origin) { return time / v.duration > 0.95 && !(origin / v.duration > 0.95); }
+
+  // Whether playing on from the last reading explains this one, give or take
+  // a second.
+  function explains(back, time) {
+    return back.last != null && time >= back.last - 1 && time - back.last <= restartActive(back) - back.seen + 1;
+  }
+
+  // How far this reading has got ahead of playback since the stretch's
+  // slowest point: a leap shows, also after standing still.
+  function ahead(back, time) { return time - restartActive(back) - back.low; }
+
+  // Whether it also belongs to the stretch: that second is for all of it, and
+  // over two seconds unseen are no longer steady.
+  function continues(back, time) {
+    return back.start != null && explains(back, time) && time - back.last <= 2 && ahead(back, time) <= 1;
+  }
+
+  // What there was to play from the target to the end, and how far the clock
+  // may get ahead on the way: less in the last second, as a leap over most of
+  // it would pass otherwise.
+  function endLeft(back, v) { return v.duration - Math.min(back.start, back.target); }
+  function endJitter(left) { return left <= LAST_SECOND ? Math.max(left / 4, Math.min(left / 2, 0.05)) : 0.25; }
+
+  // Whether v ended because it played there from the target, and if so ends
+  // the guard. The last reading may be missing or come once it has stopped,
+  // so the end itself counts as one. A quarter second of jitter is allowed,
+  // as any more might be a leap over the rest. In the last second no reading
+  // may show enough motion before the end. If the target was there, the end
+  // can show it instead, but most of what was left must have been played: all
+  // but a quarter, or a frame of 0.05 s, and never less than half.
+  // With nothing left, nothing can be shown.
+  function acceptEnd(back, v) {
+    if (P.scrubReturn !== back || P.v !== v || !v.ended || v.error || v.seeking || P.recovery || P.scrub && P.scrub.pending()) return false;
+    var time = v.currentTime, left = endLeft(back, v), jitter = endJitter(left);
+    if (!(Math.abs(time - v.duration) <= 1) || !back.arrived || !continues(back, time)) return false;
+    if (left <= LAST_SECOND) {
+      var played = Math.min(time - back.start, restartActive(back));
+      if (!(played > 0 && played >= left - jitter - 1e-6)) return false;
+    } else if (!back.returned) return false;
+    if (Math.max(back.ahead, ahead(back, time)) > jitter + 1e-6) return false;
+    P.scrubReturn = null;
+    return true;
+  }
+
+  // The place to save or, with reload, to open again. Until settled, playback
+  // near the end does not finish anything.
+  function place(v, reload) {
+    var back = P.scrubReturn, pending = P.scrub && P.scrub.pending(), time = pending ? P.scrub.origin() : v.currentTime;
+    if (!back || back.returned && (pending || !v.seeking) && continues(back, time) && (reload || !finishesOnly(v, time, back.origin))) return time;
+    return reload ? back.target : back.origin;
+  }
+
+  // landed: a seek has ended here, or none was needed. That can start a stretch before
+  // there is enough data to play on, but only playing time counts in it.
+  function checkReturn(v, landed) {
+    var back = P.scrubReturn, time = v.currentTime, playable = restartPlayable(v);
+    if (!back) return;
+    if (v.seeking) { breakReturn(true); return; }
+    if (!isFinite(time) || !playable && (!landed || v.error || P.recovery || P.scrub && P.scrub.pending())) { breakReturn(); return; }
+    if (!continues(back, time)) {
+      // Past the target by no more than has been played since.
+      back.arrived = Math.abs(time - back.target) <= back.near && time - back.target <= restartActive(back) - back.seen + 1 &&
+        (back.arrived || !explains(back, time));
+      back.returned = false;
+      back.start = back.low = time;
+      back.active = back.ahead = 0;
+      back.runFrom = null;
+    }
+    if (playable) restartRun(back);
+    back.last = time;
+    back.seen = restartActive(back);
+    back.ahead = Math.max(back.ahead, ahead(back, time));
+    back.low = Math.min(back.low, time - back.seen);
+    var watched = Math.min(time - back.start, back.seen);
+    if (back.arrived && watched >= 0.25) back.returned = true;
+    if (watched >= (back.arrived ? 5 : 30)) P.scrubReturn = null;
+  }
+
+  // Time paused, buffering or seeking explains no progress, and a new seek
+  // also ends the stretch.
+  function breakReturn(sought) {
+    var back = P.scrubReturn;
+    if (!back) return;
+    restartSuspend(back);
+    if (!sought) return;
+    if (back.start != null) back.due = false; // a seek of its own
+    back.start = null;
+    back.returned = false;
+  }
+
+  function runReturn(v) { if (P.scrubReturn && restartPlayable(v)) restartRun(P.scrubReturn); }
+
+  // In the last second playing may bring the only reading of the target.
+  function playReturn(v) {
+    if (P.scrubReturn && v.duration - P.scrubReturn.target <= LAST_SECOND && restartPlayable(v)) checkReturn(v);
+    runReturn(v);
+  }
+
+  // seeked ends what was seen before it, except in the last second: there the
+  // one Back's own seek owes may come once playback goes on from the target.
+  // It has to fit that playback, and come before the end.
+  function seekedReturn(v) {
+    var back = P.scrubReturn, time = v.currentTime;
+    if (!back) return;
+    var late = back.due && back.arrived && continues(back, time) && time >= back.last && time < v.duration && restartPlayable(v) &&
+      endLeft(back, v) <= LAST_SECOND && ahead(back, time) <= endJitter(endLeft(back, v)) + 1e-6;
+    back.due = false;
+    if (!late) breakReturn(true);
+    checkReturn(v, true);
+  }
+
   function finishScrub(cancel) {
     var attempt = P.resumeAttempt;
     if (attempt && !cancel && Math.abs(P.scrub.destination() - attempt.target) > 0.1) {
@@ -1278,8 +1707,7 @@
       if (!cancel && (restart.target == null || Math.abs(P.scrub.destination() - restart.target) > 0.1)) {
         restart.target = P.scrub.destination();
         restart.from = isFinite(P.v.currentTime) ? P.v.currentTime : null;
-        restart.reset = restart.from === restart.target;
-        restartRetime(restart, P.v);
+        restartBegin(restart, P.v);
       }
       restart.observed = null;
     }
@@ -1289,7 +1717,17 @@
       abandonInvalidResume();
       return;
     }
-    if (cancel) P.scrub.cancel(); else P.scrub.finish();
+    var landed = guardSeek(!cancel);
+    try {
+      if (cancel) P.scrub.cancel(); else P.scrub.finish();
+    } catch (e) {
+      // Refused: the picture stays paused where it is, and the place guarded.
+      if (!cancel && !P.scrubReturn) throw e;
+      updateBar();
+      labels();
+    }
+    if (landed) checkReturn(P.v, true);
+    runReturn(P.v);
   }
 
   function seekBy(d, code) {
@@ -1298,6 +1736,8 @@
     if (!osdVisible()) showControls('p-seek');
     armHide();
     P.scrub.step(d < 0 ? -1 : 1, code);
+    // Looking for another place cancels the next-episode countdown.
+    if (P.scrub.pending()) clearNextEpisode();
   }
 
   function requestPlay() {
@@ -1332,6 +1772,13 @@
     armHide();
   }
 
+  // While a seek preview is open, or the return from a cancelled one is not
+  // resolved (P.scrubReturn, owned by the scrub history), the position is not
+  // where the viewer is watching, so reaching the end completes nothing.
+  function seekUnresolved() {
+    return !!P.scrubReturn || !!(P.scrub && P.scrub.pending());
+  }
+
   function clearNextEpisode() {
     clearTimeout(P.nextTimer);
     P.nextTimer = null;
@@ -1351,36 +1798,57 @@
     return time - attempt.observed >= 0.25;
   }
 
-  // A restart is verified by evidence. First the position must be seen to
-  // leave the place the seek started from for the target: a plausible
-  // reading (below) at most half as far from the target as from, the
-  // position before the seek. For a restart to zero that means the clock
-  // went well back. It may be read right after the seek, after seeked, from
-  // a timeupdate, or from freshly loaded media, which starts anew. A
-  // restart from exactly the target needs no such evidence. Then two usable
-  // timeupdates must show the clock moving forward.
-  // Every reading must be plausible: no earlier than two seconds before the
-  // target and no later than the target plus the active time since the
-  // seek, plus a tolerance. Active time counts only while playback can
-  // advance (restartPlayable): it stops at pause, waiting, seeking, a
-  // refused or rejected play and any unusable reading, and starts again at
-  // playing, seeked or the next usable reading when playback can advance.
-  // A restart, a reload or a confirmed scrub starts it from zero, running
-  // only if playback can advance at that moment. The tolerance is a quarter second, but at most half
-  // the distance the seek started from, so an old clock still running from
-  // a position just past the target never fits. A later reading that does
-  // not fit is the old clock or a jump, whatever readback or seeked said,
-  // and clears the forward evidence. Time alone never verifies. A hold
-  // (target null), left when the seek is refused, needs only the forward
-  // movement of playback where it is.
+  // A restart is verified by evidence; time alone never does it. A seek can
+  // read back zero, and even report seeked, while the old clock goes on.
+  // 1. Landing: the seek must be seen to arrive, at a position less than
+  //    half as far from the target as from, the position before the seek
+  //    (restartNear). A restart from exactly the target needs none.
+  // 2. Movement: each later position is judged as a step from the last one.
+  //    Playback must have been able to make it in the active time since,
+  //    plus up to two seconds the clock is behind, for one reported late or
+  //    in steps, plus a small tolerance.
+  // 3. At from or later the position may be the old clock's. Being behind
+  //    is no excuse there. Once a position other than the target was seen,
+  //    the clock goes on from there: reaching from takes as much active time
+  //    since. Once it stood still for longer than a start normally takes
+  //    (half a second), or the old clock was seen (doubt), nothing there
+  //    counts before the clock was seen moving (by a tenth of a second, short
+  //    of from, and faster than standing still).
+  // Two credible timeupdates 0.25 seconds apart then verify the restart. A
+  // reading in between that does not fit, also one at an event, voids the
+  // first: attempt.observed.
+  // Active time counts only while playback can advance (restartPlayable):
+  // it stops at pause, waiting, seeking, a refused or rejected play and any
+  // unusable reading, and starts again at playing, seeked or the next usable
+  // reading. After such an interruption the first position short of from is
+  // where the clock goes on from, not movement. What was left over before
+  // the position it goes on from (unread, null while there is none) counts
+  // only short of from. The sample does not count what the clock moved
+  // without the time to play it. Readings may arrive together, though: time
+  // played without an interruption before them (spare) pays for movement less
+  // than half way to from (caughtUp), as a landing is. Closer to from it does
+  // not, let alone for reaching it.
+  // A hold (target null), left when the seek is refused, needs only the
+  // forward movement of playback where it is.
   function restartActive(attempt) {
     return attempt.active + (attempt.runFrom != null ? (Date.now() - attempt.runFrom) / 1000 : 0);
   }
 
+  // Stops the clock and nothing else: the seek history's guard uses it too,
+  // with fields of its own.
   function restartSuspend(attempt) {
     if (attempt.runFrom == null) return;
     attempt.active += (Date.now() - attempt.runFrom) / 1000;
     attempt.runFrom = null;
+  }
+
+  // An interruption of a pending restart: its clock stops, the next position
+  // is a new start and the healthy seconds are broken.
+  function restartInterrupt(attempt) {
+    attempt.playedAt = attempt.low = null;
+    attempt.spare = attempt.caughtUp = 0;
+    restartSuspend(attempt);
+    attempt.unread = attempt.active + attempt.behind;
   }
 
   function restartRun(attempt) {
@@ -1393,40 +1861,167 @@
     return !v.paused && !v.seeking && !v.error && v.readyState >= 3 && !P.recovery && !(P.scrub && P.scrub.pending());
   }
 
-  // Active time from zero, running only if playback can advance now.
-  function restartRetime(attempt, v) {
-    attempt.active = 0;
-    attempt.runFrom = restartPlayable(v) ? Date.now() : null;
+  // Active time and healthy seconds also need a known position. A reading or
+  // an event without all of this suspends both (restartInterrupt).
+  function restartUsable(v) {
+    return isFinite(v.currentTime) && restartPlayable(v);
   }
 
-  function restartPlausible(attempt, time) {
+  // Evidence from nothing, at a press, a reload or a confirmed scrub. Active
+  // time runs only if playback can advance now.
+  function restartBegin(attempt, v) {
+    attempt.reset = attempt.from === attempt.target;
+    attempt.last = attempt.target;
+    attempt.behind = attempt.still = 0;
+    attempt.doubt = false;
+    attempt.observed = attempt.playedFrom = attempt.playedAt = null;
+    restartStart(attempt, v);
+  }
+
+  // Active time from zero, from the last position on.
+  function restartStart(attempt, v) {
+    attempt.active = attempt.spare = attempt.caughtUp = 0;
+    attempt.low = attempt.last;
+    attempt.unread = null;
+    attempt.runFrom = restartUsable(v) ? Date.now() : null;
+    if (attempt.runFrom == null) restartInterrupt(attempt);
+  }
+
+  // How far from the target the seek started. Infinite when no old clock is
+  // known: from exactly the target, or media still loading at the press.
+  function restartDistance(attempt) {
+    return attempt.from == null || attempt.from === attempt.target ? Infinity : Math.abs(attempt.from - attempt.target);
+  }
+
+  // Whether the position is one the seek can have landed at. The first
+  // timestamp may lie a little past the target.
+  function restartNear(attempt, time) {
+    var half = restartDistance(attempt) / 2;
+    return time >= attempt.target - 2 && Math.abs(time - attempt.target) < half &&
+      time <= attempt.target + restartActive(attempt) + Math.min(0.25, half);
+  }
+
+  function restartLand(attempt, time) {
+    attempt.reset = true;
+    attempt.last = attempt.low = time;
+  }
+
+  // Judges the position reported now. Returns whether it is credible as
+  // playback from the target. A position that is not, or that lies before the
+  // first sample, voids that sample. One that fits but cannot be played from
+  // does not: buffering is no contradiction.
+  function restartRead(attempt, v) {
+    var time = v.currentTime, playable = restartPlayable(v);
+    if (!isFinite(time) || v.seeking || v.error || P.recovery || (P.scrub && P.scrub.pending())) { attempt.observed = null; return false; }
+    if (time < attempt.observed) attempt.observed = null;
     if (attempt.target == null) return true;
-    var distance = attempt.from == null ? Infinity : Math.abs(attempt.from - attempt.target);
-    var tolerance = distance > 0 ? Math.min(0.25, distance / 2) : 0.25;
-    return isFinite(time) && time >= attempt.target - 2 && time <= attempt.target + restartActive(attempt) + tolerance;
-  }
-
-  function restartReset(attempt, time) {
-    if (attempt.reset || attempt.target == null || attempt.from == null || !isFinite(time)) return attempt.reset;
-    attempt.reset = restartPlausible(attempt, time) && Math.abs(time - attempt.target) < Math.abs(attempt.from - attempt.target) / 2;
-    return attempt.reset;
+    // low is unknown from an interruption to the first position after it.
+    var near = restartNear(attempt, time), elapsed = restartActive(attempt), resumed = attempt.low == null;
+    if (!attempt.reset) {
+      if (!near) return false;
+      restartLand(attempt, time);
+      elapsed = 0;
+    }
+    var moved = Math.max(0, time - attempt.last), distance = restartDistance(attempt);
+    // The first timestamp may only show after the landing did: landed short
+    // of half way, plus half way, is still short of from. Once the clock was
+    // seen standing there, less will do.
+    var ahead = Math.min(0.25, distance / (attempt.still > 0 ? 4 : 2));
+    var old = attempt.from > attempt.target && time >= attempt.from - Math.min(0.25, distance / 4);
+    // Reaching from, counted from the position the clock goes on from.
+    var crossing = old && attempt.unread != null && attempt.last < attempt.from && time >= attempt.from;
+    // Below a quarter of normal speed the clock stands still, whatever tiny
+    // ticks it makes. Slow but steady playback does not.
+    var standing = moved * 4 < elapsed;
+    // Close to from after an interruption, the time before it was no movement.
+    var idle = resumed && old && time < attempt.from ? attempt.unread - attempt.behind : elapsed - moved;
+    if (attempt.still + idle > 0.5) attempt.doubt = true;
+    attempt.low = resumed ? time : Math.min(standing ? attempt.last : attempt.low, time);
+    var seen = attempt.last - attempt.low >= 0.1;
+    var lag = crossing ? attempt.behind - attempt.unread : attempt.behind;
+    if (old) lag = Math.min(0, lag);
+    if (old && attempt.doubt) ahead = Math.min(ahead, 0.05);
+    // Two reports at the same time show no playback between them.
+    if (crossing) ahead = Math.min(ahead, 0.05, Math.max(0, elapsed + lag));
+    var credible = time >= attempt.target - 2 && moved <= Math.max(0, elapsed + ahead + lag);
+    // A position the element cannot play from proves no movement. The time
+    // it took to get there still counts at the next usable reading.
+    if (credible && !playable && !standing) return false;
+    // Only the target was seen so far: all the time before is left over.
+    if (attempt.unread == null) attempt.spare = Math.max(0, attempt.behind);
+    if (!credible || time - attempt.target >= distance / 2) attempt.spare = attempt.caughtUp = 0;
+    // The sample moves along with all the clock did not play, from the first
+    // position other than the target on: verifying takes 0.25 seconds of real
+    // playback.
+    if (attempt.observed != null) {
+      var late = attempt.unread == null ? 0 : Math.max(0, attempt.behind - attempt.unread);
+      var unplayed = resumed ? moved : Math.max(0, moved - elapsed - late);
+      var paid = Math.min(unplayed, attempt.spare);
+      attempt.observed += unplayed;
+      attempt.spare -= paid;
+      attempt.caughtUp += paid;
+    }
+    attempt.active = 0;
+    if (attempt.runFrom != null) attempt.runFrom = Date.now();
+    if (!credible && near) restartLand(attempt, time);
+    else attempt.behind = Math.min(2, attempt.behind + elapsed - (credible ? moved : 0));
+    if (resumed) {
+      attempt.behind = Math.max(0, attempt.behind);
+      attempt.unread = attempt.behind;
+      // Somewhere else than before, short of from: whatever stood still or
+      // was doubtful before is over.
+      if ((credible || near) && !old && moved >= 0.1) { attempt.doubt = false; attempt.still = elapsed = 0; }
+    } else if (attempt.unread == null && (credible || near) && time !== attempt.target) {
+      attempt.unread = attempt.behind;
+      if (credible && time - attempt.target < distance / 2) attempt.spare = Math.max(0, attempt.behind);
+    }
+    if (!credible && near) return true;
+    if (!credible) {
+      attempt.observed = null;
+      if (old) { attempt.doubt = true; attempt.low = attempt.last; }
+      else if (resumed) attempt.low = null;
+      return false;
+    }
+    attempt.still = Math.max(0, attempt.still + elapsed - moved * 4);
+    if (playable || time < attempt.last) attempt.last = time;
+    if (!old || seen || !attempt.doubt) return true;
+    attempt.observed = null;
+    attempt.low = attempt.last;
+    return false;
   }
 
   function restartVerified(attempt, v) {
-    var time = v.currentTime;
-    if (!isFinite(time) || !restartPlayable(v)) {
-      attempt.observed = null;
-      restartSuspend(attempt);
-      return false;
+    var time = v.currentTime, usable = restartUsable(v);
+    if (usable) restartRun(attempt);
+    var credible = restartRead(attempt, v);
+    if (!usable) restartInterrupt(attempt);
+    if (!usable || !credible) { attempt.observed = null; return false; }
+    if (attempt.observed == null) { attempt.observed = time; attempt.caughtUp = 0; return false; }
+    return time - attempt.observed + attempt.caughtUp >= 0.25;
+  }
+
+  // While a restart is pending the position may jump between the old place
+  // and the target, so only thirty seconds played without a break renew the
+  // automatic reconnects. Each reading adds what the clock moved, at most the
+  // time that passed plus up to two seconds it is behind (lag), as clocks
+  // reported in steps are. An interruption (playedAt null), a step back, a
+  // jump further than playback can have come or over two seconds of standing
+  // still (stood) starts again from nothing. Only as much movement makes up
+  // for standing still, not a tiny tick. Whichever event reports the position
+  // that completes them renews at once.
+  function restartHealthy(attempt, time) {
+    var now = Date.now(), passed = (now - attempt.playedAt) / 1000, moved = time - attempt.playedFrom;
+    attempt.stood = Math.max(0, attempt.stood + passed - moved * 4);
+    if (P.retryHealthySince == null || attempt.playedAt == null || moved < 0 || moved > passed + attempt.lag + 0.25 || attempt.stood > 2) {
+      P.retryHealthySince = time;
+      attempt.lag = attempt.stood = 0;
+    } else {
+      P.retryHealthySince += Math.max(0, moved - passed - attempt.lag);
+      attempt.lag = Math.min(2, Math.max(0, attempt.lag + passed - moved));
     }
-    restartRun(attempt);
-    if (!restartPlausible(attempt, time)) {
-      attempt.observed = null;
-      return false;
-    }
-    if (!restartReset(attempt, time)) return false;
-    if (attempt.observed == null || time < attempt.observed) { attempt.observed = time; return false; }
-    return time - attempt.observed >= 0.25;
+    attempt.playedFrom = time;
+    attempt.playedAt = now;
+    if (time - P.retryHealthySince >= 30) P.retryCount = 0;
   }
 
   // Play from beginning: the current movie or episode restarts in place on
@@ -1471,18 +2066,20 @@
     // nearer zero, so the tolerance never widens and a reading left at the
     // smaller one never counts as going back; a zero start never erases a
     // positive one, either way round.
+    // Media that is reloading has no position of its own yet.
+    if (reloading) from = null;
     if (prior && prior.target === 0 && prior.from != null) {
       from = from == null ? prior.from : from > 0 && prior.from > 0 ? Math.min(from, prior.from) : Math.max(from, prior.from);
     }
-    // Media that is reloading starts anew; its first position decides.
-    var attempt = P.restartAttempt = {target:0, from:reloading ? null : from, reset:!reloading && from === 0, observed:null,
-      active:0, runFrom:null, award:award, forget:forget};
-    if (!reloading) restartReset(attempt, v.currentTime);
+    var attempt = P.restartAttempt = {target:0, from:from, award:award, forget:forget};
+    restartBegin(attempt, v);
+    if (!reloading) restartRead(attempt, v);
     // The relay only reports a broken saved position while a resume is
     // pending, so clearing it also ignores that report. Startup timing then
     // measures the beginning instead of the abandoned target.
     if (P.resumeAttempt && P.stopStats && P.stopStats.setResumeTarget) P.stopStats.setResumeTarget(0);
     P.resumeAttempt = null;
+    P.scrubReturn = null;
     P.resumeDone = true;
     P.advanceCheck = null;
     P.retryHealthySince = null;
@@ -1490,14 +2087,15 @@
     closePop(true);
     P.pauseIcon.classList.add('hidden');
     if (v.error) requestPlay();
-    else if (!reloading) {
+    // A reconnect whose play was refused or paused waits for this press.
+    else if (!reloading || P.recovery && !P.retryTimer && !P.startingMedia && v.paused) {
       // A refused or rejected play stops active time even without a pause
       // event.
       var playFailed = false, failed = function () {
         playFailed = true;
         if (P.restartAttempt === attempt) {
           attempt.observed = null;
-          restartSuspend(attempt);
+          restartInterrupt(attempt);
         }
         if (!owned() || P.restartAttempt !== attempt || P.v !== v || !v.paused || v.error || P.leaving) return;
         P.pauseIcon.classList.remove('hidden');
@@ -1507,7 +2105,7 @@
       var result = null;
       try { result = v.play(); } catch (e) { failed(); }
       if (result && result.catch) result.catch(failed);
-      if (!playFailed) restartRetime(attempt, v);
+      if (!playFailed) restartStart(attempt, v);
     }
     labels();
     armHide();
@@ -2251,7 +2849,7 @@
       saveProgress(false);
       P.recovery = {
         position: P.resumeAttempt ? P.resumeAttempt.target : P.restartAttempt && P.restartAttempt.target != null ? P.restartAttempt.target :
-          P.scrub && P.scrub.pending() ? P.scrub.origin() : v.currentTime || 0,
+          place(v, true) || 0,
         audio: activeAudio(),
         subtitle: P.subSel,
         restoreTracks: P.applied
@@ -2260,6 +2858,12 @@
     stopSubOverlay();
     P.subRequest = (P.subRequest || 0) + 1;
     if (P.scrub) P.scrub.reset();
+    if (P.scrubReturn) { // what was seen belongs to the old stream
+      breakReturn(true);
+      P.scrubReturn.last = null;
+      P.scrubReturn.arrived = false;
+      P.scrubReturn.target = P.recovery.position;
+    }
     P.retryHealthySince = null;
     if (P.retryCount >= 2) {
       if (P.resumeAttempt && P.item.kind === 'movie' && (P.sourceItem !== P.item || P.item.pickedCopy) && A.findResumeCopies) {
@@ -2301,13 +2905,15 @@
         A.log('VOD relay could not continue, using direct playback');
       }
       v.load();
-      var result = v.play();
-      if (result && result.catch) result.catch(function () {
+      function failed() {
         if (owned() && P.recovery === recovery && recovery.active && P.v === v && !P.retryTimer && v.paused && !v.error) {
           endRecoveryFeedback();
           showControls('p-play');
         }
-      });
+      }
+      var result = null;
+      try { result = v.play(); } catch (e) { failed(); }
+      if (result && result.catch) result.catch(failed);
     }, P.retryCount === 1 ? 0 : 2500);
   }
 
@@ -2358,6 +2964,7 @@
     P.startingMedia = true;
     P.resumeDone = false;
     P.restartAttempt = null;
+    P.scrubReturn = null;
     clearNextEpisode();
     var saved = item.kind !== 'live' && item.resume && A.progress && A.progress.get((item.kind === 'movie' ? 'm' : 'e') + item.id);
     var resumeAt = saved && isFinite(saved.t) && isFinite(saved.dur) && saved.t > 30 && saved.t < saved.dur * 0.95 ? Number(saved.t) : 0;
@@ -2382,11 +2989,7 @@
     if (!alternate) P.manualSubtitle = false;
     P.autoSubtitle = (item.kind === 'movie' || item.kind === 'series') && autoEnglishEnabled() ?
       { observed: null } : null;
-    // An alternate's listing: its own when just chosen, else what is known
-    // of the film it stands in for.
-    var known = alternate || item.listing || item;
-    if (source !== item) P.sourceItem.listing = source.listing || {id:source.id, title:known.title || item.title, year:known.year || item.year,
-      imdbId:known.imdbId || item.imdbId, versionImdb:known.versionImdb};
+    if (source !== item) P.sourceItem.listing = alternateListing(source, item, alternate || item.listing || item);
     P.title.textContent = item.title;
     P.sub.innerHTML = A.esc(item.sub || '') + (item.kind === 'live' ? '<span class="plive">CANLI</span>' : '');
     P.spin.classList.remove('hidden');
@@ -2472,7 +3075,7 @@
           openRelay(res.container, startVideo);
         } else startVideo();
         labels();
-      }, prepare);
+      }, prepare, scanFor(item, P.sourceItem, source === item || source.listing ? null : item.listing || item));
     } else {
       P.probe = { status: 'yok', audio: [], subs: [] };
       startVideo();
@@ -2532,14 +3135,13 @@
         P.resumeAttempt.observed = null;
         P.resumeAttempt.startedAt = Date.now();
       }
-      // Freshly loaded media has no old clock; its first position counts
-      // as arrival when it is near the target.
+      // Freshly loaded media starts anew. Its first position can be a landing
+      // like any other, but metadata may also come with the old position.
       if (P.restartAttempt) {
         var restart = P.restartAttempt;
-        restart.observed = null;
-        restart.active = 0;
-        restart.runFrom = null;
-        if (restart.target != null && isFinite(v.currentTime) && Math.abs(v.currentTime - restart.target) <= 2) restart.reset = true;
+        restartBegin(restart, v);
+        if (restart.target != null && restartNear(restart, v.currentTime)) restartLand(restart, v.currentTime);
+        restartInterrupt(restart);
       }
       updateBar();
       if (!recovery) applyPrefs();
@@ -2556,15 +3158,26 @@
     v.addEventListener('playing', function () {
       playbackReady();
       // A pending restart's active time runs again once playback does.
-      if (active() && P.restartAttempt && restartPlayable(v)) restartRun(P.restartAttempt);
+      if (active() && P.restartAttempt) {
+        restartRead(P.restartAttempt, v);
+        if (restartUsable(v)) {
+          restartRun(P.restartAttempt);
+          // A jump seen only here breaks the healthy seconds as well.
+          if (P.retryCount) restartHealthy(P.restartAttempt, v.currentTime);
+        } else restartInterrupt(P.restartAttempt);
+      }
+      if (active()) playReturn(v);
       if (active()) holdPick();
     }, false);
     v.addEventListener('seeked', function () {
       if (!active()) return;
       if (P.scrub) P.scrub.ready();
+      seekedReturn(v);
       if (P.restartAttempt && !P.recovery) {
-        if (restartPlayable(v)) restartRun(P.restartAttempt);
-        restartReset(P.restartAttempt, v.currentTime);
+        P.restartAttempt.playedAt = null; // a seek is no healthy playback
+        if (restartUsable(v)) restartRun(P.restartAttempt);
+        restartRead(P.restartAttempt, v);
+        if (!restartUsable(v)) restartInterrupt(P.restartAttempt);
       }
       if (v.paused && !P.recovery) P.spin.classList.add('hidden');
       if (P.recovery) playbackReady();
@@ -2572,16 +3185,22 @@
     v.addEventListener('waiting', function () {
       if (!active()) return;
       holdPick();
-      if (P.restartAttempt) restartSuspend(P.restartAttempt);
+      breakReturn();
+      if (P.restartAttempt) {
+        restartRead(P.restartAttempt, v);
+        restartInterrupt(P.restartAttempt);
+      }
       if (!P.recovery || !P.recovery.active) P.spin.classList.remove('hidden');
     }, false);
     v.addEventListener('pause', function () {
       if (!active()) return;
       holdPick();
+      breakReturn();
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
       if (P.restartAttempt) {
         P.restartAttempt.observed = null;
-        restartSuspend(P.restartAttempt);
+        restartRead(P.restartAttempt, v);
+        restartInterrupt(P.restartAttempt);
       }
       if (P.recovery && P.recovery.active) return;
       if (!v.ended) P.pauseIcon.classList.remove('hidden');
@@ -2591,16 +3210,24 @@
     v.addEventListener('play', function () {
       if (!active()) return;
       holdPick(); // the pause before it may not have been announced
+      // Playback was asked for, not resumed: playing or a usable reading
+      // tells when it is.
+      if (P.restartAttempt) {
+        P.restartAttempt.observed = null;
+        restartRead(P.restartAttempt, v);
+        restartInterrupt(P.restartAttempt);
+      }
       P.pauseIcon.classList.add('hidden'); labels();
     }, false);
     v.addEventListener('seeking', function () {
       if (!active()) return;
       pauseAutoSubtitle();
+      breakReturn(true);
       // A seek is not playback. Advancement needs two samples after it.
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
       if (P.restartAttempt) {
         P.restartAttempt.observed = null;
-        restartSuspend(P.restartAttempt);
+        restartInterrupt(P.restartAttempt);
       }
       if (P.advanceCheck) P.advanceCheck.observed = null;
       P.retryHealthySince = null;
@@ -2609,6 +3236,7 @@
       if (!active()) return;
       if (!P.scrub || !P.scrub.pending()) updateBar();
       if (P.recovery && P.recovery.metadata) playbackReady();
+      checkReturn(v);
       var attempt = P.resumeAttempt;
       // A seek to the saved time can emit playing and seeked before the
       // decoder has a usable frame. Confirm forward clock movement instead.
@@ -2651,6 +3279,10 @@
       maybeAutoSubtitle(v);
       resumePick(v);
       if (v.paused || v.seeking || v.error || P.recovery || !P.retryCount) return;
+      if (restart) {
+        if (restartUsable(v)) restartHealthy(restart, v.currentTime);
+        return;
+      }
       if (P.retryHealthySince == null) P.retryHealthySince = v.currentTime;
       if (v.currentTime - P.retryHealthySince >= 30) P.retryCount = 0;
     }, false);
@@ -2675,20 +3307,38 @@
       A.toast('Video açılamadı (hata ' + code + ')');
     }, false);
     v.addEventListener('ended', function () {
-      // Playback that was never verified ends nothing.
-      if (!active() || P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;
+      // It ends no pending restart, but shows where the clock is. One left
+      // over from before the restart interrupts nothing: playback goes on
+      // and is not announced again.
+      if (active() && P.restartAttempt) {
+        var restart = P.restartAttempt, running = restart.runFrom != null && v.ended === false && restartUsable(v);
+        restartRead(restart, v);
+        if (!running) restartInterrupt(restart);
+        else if (P.retryCount) restartHealthy(restart, v.currentTime);
+      }
+      // Playback that was never verified ends nothing, and neither does an
+      // event from before a restart that plays on by now. The end reached
+      // by a preview is not the viewer's.
+      if (!active() || P.item.kind !== 'live' && (v.ended === false || P.scrub && P.scrub.pending()) || P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;
+      // Neither is one before its return is resolved, unless the return's
+      // owner recognizes this end (and clears the guard). Asked last, before
+      // anything is saved, and never while reconnecting.
+      if (P.item.kind !== 'live') {
+        if (P.scrubReturn && P.recovery) return;
+        if (P.scrubReturn && (!P.scrubReturn.acceptEnd || !P.scrubReturn.acceptEnd(v))) return;
+      }
       cancelAutoSubtitle();
       saveProgress(true);
       var next = P.queue && P.queue[P.qi + 1];
       if (next) {
         A.toast('Sıradaki bölüm başlıyor: ' + next.season + '. Sezon ' + next.num + '. Bölüm');
-        // Play from beginning or leaving cancels this, even when the same
-        // stream is still loaded when it fires.
+        // Play from beginning, a seek preview or leaving cancels this, even
+        // when the same stream is still loaded when it fires.
         clearNextEpisode();
         var request = P.loadRequest, timer = P.nextTimer = setTimeout(function () {
           if (P.nextTimer !== timer) return;
           P.nextTimer = null;
-          if (active() && P.loadRequest === request && A.router.top() && A.router.top().name === 'player') playQueue(P.qi + 1);
+          if (active() && !seekUnresolved() && P.loadRequest === request && A.router.top() && A.router.top().name === 'player') playQueue(P.qi + 1);
         }, 2500);
       } else {
         A.router.back();
@@ -2814,19 +3464,16 @@
       return false;
     },
 
-    onKey: function (k, e) {
+    onKey: function (k) {
       var K = A.KEY, live = P.item.kind === 'live';
       if (k === K.STOP) { A.router.back(); return true; } // from any layer
-      // Repeats of the OK that opened or used the timing panel.
-      if (k === K.ENTER) {
-        if (!A.keyHeld) P.okUsed = false;
-        else if (P.okUsed) return true;
-      }
+      // One press toggles, chooses or confirms once, also when the press began
+      // before the player or list it now meets. Only stepping keys repeat.
+      if (A.keyHeld && (k === K.ENTER || k === K.PLAYPAUSE || k === K.YELLOW || k === K.BLUE)) return true;
       if (P.timing) {
         if (k === K.PLAY) { requestPlay(); return true; }
         if (k === K.PAUSE) { requestPause(); return true; }
         if (k === K.PLAYPAUSE) { togglePlay(); return true; }
-        if (k === K.ENTER) P.okUsed = true;
         return P.timing.key(k);
       }
       if (P.suspended) {
@@ -2846,10 +3493,7 @@
       if (!live) {
         var pending = P.scrub && P.scrub.pending();
         if (pending && (k === K.BACK || k === K.ESC)) { finishScrub(true); return true; }
-        if (pending && k === K.ENTER) {
-          if (!e || !e.repeat) finishScrub(false);
-          return true;
-        }
+        if (pending && k === K.ENTER) { finishScrub(false); return true; }
         var bar = pending || !osdVisible() || focus === 'p-seek';
         if (k === K.RW || (bar && k === K.LEFT) || (k === K.ENTER && focus === 'p-rew')) {
           seekBy(-10, k); return true;

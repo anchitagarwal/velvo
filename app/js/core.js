@@ -215,6 +215,7 @@ var App = (function () {
   var PREF_DEFAULTS = { uiLang: 'auto', audio: A.homeLang, sub: A.homeLang, autoEnglishSubtitles: true, subOffWithTrAudio: true, subSize: 2, subColor: 2, subBg: 'none', subPos: 0 };
   A.useProfile = function (id) {
     if (!A.profiles.get(id)) id = (A.profiles.list()[0] || {}).id;
+    if (id !== A.profileId && A.forgetScans) A.forgetScans();
     A.profileId = id;
     A.store.set('sahne_active', id);
     A.prefs = A.extend({}, PREF_DEFAULTS, A.store.get(A.pk('sahne_prefs'), {}));
