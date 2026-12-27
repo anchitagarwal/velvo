@@ -30,6 +30,7 @@ window.FIXTURE = {
 <script src="../../app/js/subtitle-overlay.js"></script>
 <script src="../../app/js/subtitle-sync.js"></script>
 <script src="../../app/js/subtitle-timing.js"></script>
+<script src="../../app/js/subtitle-picker.js"></script>
 <script src="../../app/js/external-subtitles.js"></script>
 <script src="../../app/js/scrub.js"></script>
 <script src="../../app/js/player.js"></script>
@@ -42,15 +43,18 @@ window.FIXTURE = {
   var lines = [];
   for (var i = 0; i < 600; i++) lines.push((i + 1) + '\n' + stamp(i) + ' --> ' + stamp(i + 1) + '\nCaption for second ' + i + (i % 2 ? '' : '\nand its second line'));
   // ?sync: irregular captions, 5 s late for the synthetic built-in tracks.
-  var subs = [{lang: 'tur', type: 'altyazı'}];
+  // With &speed they are for 23.976 frames per second and the video has 25,
+  // where a line is due at its time * 24000 / 25025, 0.2 s earlier.
+  var subs = [{lang: 'tur', type: 'altyazı'}], speed = /speed/.test(location.search), late = speed ? 0 : 5;
+  function due(time) { return speed ? time * 24000 / 25025 - 0.2 : time; }
   if (/sync/.test(location.search)) {
     lines = [];
     subs = [{lang: 'tur', type: 'altyazı', samples: []}, {lang: 'hin', type: 'altyazı', samples: []}];
     for (var n = 0, at = 20; at < 5900; n++) {
       var noise = Math.sin(n * 127.1 + 3) * 43758.5, gap = 2.5 + (noise - Math.floor(noise)) * 6, start = Math.round(at), next = Math.round(at + gap);
       if (next - start < 2) next = start + 2;
-      lines.push((n + 1) + '\n' + stamp(start + 5) + ' --> ' + stamp(next + 4) + '\nLine spoken at second ' + start);
-      subs.forEach(function (track, k) { if (n % 17 !== k) track.samples.push({start: start + (n % 3 - 1) * 0.1, end: next - 1, offset: 100 + n * 20, size: 20}); });
+      lines.push((n + 1) + '\n' + stamp(start + late) + ' --> ' + stamp(next + late - 1) + '\nLine spoken at second ' + start);
+      subs.forEach(function (track, k) { if (n % 17 !== k) track.samples.push({start: due(start) + (n % 3 - 1) * 0.1, end: due(next - 1), offset: 100 + n * 20, size: 20}); });
       at = next;
     }
   }

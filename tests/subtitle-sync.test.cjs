@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const vm = require('node:vm');
-const {script, render, ms} = require('./subtitle-sync-fixture.cjs');
+const {script, render, ms, NOISY, SOUNDS, EPISODE, HOUR, make, moveScene} = require('./subtitle-sync-fixture.cjs');
 const {openRelay} = require('../service/vod-relay');
 const {mkvSubtitleTimes, mkvInfo} = require('../service/mkv-resume');
 
@@ -143,7 +143,7 @@ test('refuses two answers close together, such as a reference with every line tw
 test('refuses drift and a different cut anywhere, also near the ends', () => {
   for (let seed = 0; seed < 4; seed++) {
     const lines = script(seed + 20), own = render(lines, seed + 100), other = [render(lines, seed + 200)];
-    for (const speed of [25 / 23.976, 1.001, 1 / 1.001, 1.0001]) {
+    for (const speed of [1.0001, 1.0005, 1.01, 1.05]) {
       assert.notEqual(sync(own.map(c => ({start:c.start * speed, end:c.end * speed})), other).state, 'match', 'speed ' + speed);
     }
     for (const place of [0.03, 0.1, 0.5, 0.9, 0.97]) for (const by of [1, 15, 60]) {
@@ -270,6 +270,214 @@ test('works in short slices, bounds dense input and stops when canceled', () => 
   const from = process.hrtime.bigint();
   assert.equal(sync(dense, Array(32).fill(dense), 4200).state, 'weak');
   assert.ok(Number(process.hrtime.bigint() - from) / 1e6 < 5000);
+});
+
+// ---- standard speed conversions, tried only when no fixed shift fits
+
+const PAL = 24000 / 25025;     // 23.976 → 25
+const SPEEDS = [['23.976', '25', PAL], ['24', '25', 24 / 25], ['25', '23.976', 25025 / 24000], ['25', '24', 25 / 24], ['23.976', '24', 1000 / 1001], ['24', '23.976', 1001 / 1000]];
+// Captions for a video, as a file made for another speed has them: shown at
+// their time * rate - shift, they are right.
+const raw = (video, rate, shift = 0) => video.map(c => ({start:ms((c.start + shift) / rate), end:ms((c.end + shift) / rate)}));
+const spedUp = (cues, rate, shift = 0) => cues.map(c => ({start:ms(c.start * rate - shift), end:ms(c.end * rate - shift)}));
+const jump = (cues, at, by) => cues.map(c => c.start > at ? {start:c.start + by, end:c.end + by} : c);
+const rated = (result, rate, seconds, label) => {
+  near(result, seconds, label);
+  assert.ok(Math.abs(result.rate - rate) < 1e-12, `${label}: ${result.rate}`);
+};
+
+test('Fellowship: 1,404 captions for 23.976 on a 25 video, shown 0.2 s earlier, fit all four tracks', () => {
+  const lines = script(1), video = spedUp(lines, PAL, 0.2);
+  assert.deepEqual([lines.length, lines[0].start, lines.at(-1).end], [1404, 32.913, 10213]);
+  // As many captions in each track as in the measured file.
+  const tracks = [1131, 1343, 1058, 1207].map((count, i) => {
+    const all = render(video, 11 + i, {jitter:0.08, merge:0, split:0, drop:0, shift:i % 2 ? 0 : -0.1});
+    return all.filter((_, n) => Math.floor((n + 1) * count / all.length) > Math.floor(n * count / all.length));
+  });
+  assert.deepEqual(tracks.map(t => t.length), [1131, 1343, 1058, 1207]);
+  const copy = JSON.stringify(lines), result = sync(lines, tracks);
+  rated(result, PAL, 0.25, 'four tracks');
+  assert.equal(JSON.stringify(lines), copy, 'the captions are not changed');
+  for (const track of tracks) rated(sync(lines, [track]), PAL, 0.25, 'one track');
+  // Every line of the file is then due where the video has it.
+  assert.ok(lines.every((c, i) => Math.abs(c.start * result.rate - result.tenths / 10 - video[i].start) < 0.2));
+});
+
+test('Fellowship: the other file, 1,019 captions up to 6,336 s, is refused at any rate', () => {
+  const partial = script(41, {count:1019, first:32.913, last:6336});
+  assert.deepEqual([partial.length, partial[0].start, partial.at(-1).end], [1019, 32.913, 6336]);
+  const film = partial.concat(script(42, {count:560, first:6340, last:10213}));
+  // The delay to the video changes by minutes from one section to the next.
+  const sections = c => c.start < 2000 ? 0 : c.start < 4200 ? 90 : 175;
+  const others = (rate, by) => [11, 12, 13, 14].map(seed => render(film.map(c => ({start:c.start * rate + by(c), end:c.end * rate + by(c)})), seed));
+  for (const rate of [PAL, 24 / 25, 1]) {
+    const matching = others(rate, () => -0.2), changing = others(rate, sections);
+    const whole = sync(film, matching);
+    near(whole, 0.2, 'the complete file at ' + rate);
+    assert.equal(whole.rate, rate === 1 ? undefined : Array.from(app().App.subtitleSync.rates).find(r => Math.abs(r.rate - rate) < 1e-12).rate);
+    for (const tracks of [matching, changing]) {
+      assert.notEqual(sync(partial, tracks).state, 'match', 'four tracks at ' + rate);
+      for (const track of tracks) assert.notEqual(sync(partial, [track]).state, 'match', 'one track at ' + rate);
+    }
+    // A matching prefix is refused beside tracks that end with it, too.
+    assert.notEqual(sync(partial, matching.map(t => t.filter(c => c.start < 6336 * rate))).state, 'match', 'all end early');
+  }
+});
+
+test('30 captions moved between noisy translations are noticed at another rate, and the same episode intact is not refused', () => {
+  const size = seed => seed % 2 ? HOUR : EPISODE, by = seed => [3, -10, 25, -4][seed % 4];
+  const answer = made => sync(made.own, made.tracks, made.duration);
+  // Reported misses: a scene about 10 s early in an episode for 25 on a 24
+  // video, and others. Starts of the scene as they were reported.
+  for (const [seed, from] of [[73, 43], ...[117, 129, 228, 289].map(n => [n, n * 131 % 280]), ...[124, 161, 217].map(n => [n, null])]) {
+    const made = make(seed, {size:size(seed), kind:NOISY});
+    const at = from === null ? seed * 131 % (made.own.length - 29) : from;
+    // 228 is too noisy to be offered even intact.
+    if (seed !== 228) rated(answer(made), made.rate, made.shift, 'intact ' + seed);
+    assert.notEqual(answer(moveScene(made, at, 30, by(seed))).state, 'match', 'moved ' + seed);
+  }
+  // Others like them, also with extra sounds. Many are too noisy to be offered
+  // at all, so enough of the intact ones must be.
+  for (const [kind, least] of [[NOISY, 18], [SOUNDS, 12], [{}, 38]]) {
+    let offered = 0;
+    for (let seed = 400; seed < 440; seed++) {
+      const made = make(seed, {size:size(seed), kind}), intact = answer(made);
+      if (intact.state === 'match') { offered++; rated(intact, made.rate, made.shift, 'intact ' + seed); }
+      assert.notEqual(answer(moveScene(made, seed * 131 % (made.own.length - 29), 30, by(seed))).state, 'match', 'moved ' + seed);
+    }
+    assert.ok(offered >= least, `${offered} of 40 intact`);
+  }
+});
+
+test('each of the six conversions is found with its remaining shift, for films and episodes', () => {
+  const {App} = app();
+  assert.deepEqual(Array.from(App.subtitleSync.rates, r => [r.from, r.to]), SPEEDS.map(([from, to]) => [from, to]));
+  App.subtitleSync.rates.forEach((r, i) => assert.ok(Math.abs(r.rate - SPEEDS[i][2]) < 1e-12));
+  for (const [i, [from, to, rate]] of SPEEDS.entries()) for (const shift of [0, 0.2, -3.4, 41, -119]) {
+    const film = script(30 + i, {first:150}), label = `${from} → ${to} by ${shift}`;
+    rated(sync(raw(render(film, i + 1), rate, shift), [render(film, i + 40), render(film, i + 60)]), rate, shift, label);
+  }
+  for (const [i, [from, to, rate]] of SPEEDS.entries()) {
+    const episode = script(70 + i, {count:330, first:12, last:1290});
+    rated(sync(raw(render(episode, i + 1), rate, 0.5), [render(episode, i + 40)], 1320), rate, 0.5, `episode ${from} → ${to}`);
+  }
+});
+
+test('a fixed shift that fits is answered as before, whatever the rates would say', () => {
+  const lines = script(6), result = sync(render(lines, 1, {shift:5}), [render(lines, 2), spedUp(render(lines, 3), PAL)]);
+  assert.deepEqual(result, {state:'match', tenths:50}, 'no rate');
+});
+
+test('speeds beside the six are refused, however close', () => {
+  const lines = script(21), other = [render(lines, 1)];
+  for (const [, , rate] of SPEEDS) for (const off of [1.0001, 0.9999, 1.0005, 0.9995]) {
+    assert.notEqual(sync(raw(render(lines, 2), rate * off), other).state, 'match', `${rate} * ${off}`);
+  }
+  // Too short to tell 23.976 and 24 apart.
+  const short = script(22, {count:220, first:5, last:800});
+  assert.notEqual(sync(raw(short, PAL), [render(short, 1)], 820).state, 'match');
+});
+
+test('two rates that both fit a good part are refused, also when the second would fail by itself', () => {
+  const lines = script(23), other = [render(lines, 1), render(lines, 2)], own = rate => raw(render(lines, 3), rate);
+  const both = (a, b) => a.concat(b).sort((x, y) => x.start - y.start);
+  for (const [one, two] of [[PAL, 24 / 25], [24 / 25, PAL], [25 / 24, 25025 / 24000], [PAL, 25 / 24]]) {
+    assert.notEqual(sync(both(own(one), own(two)), other).state, 'match', 'every line at both');
+    // The second lacks the end and every third line, so it could not match.
+    const less = own(two).filter((c, i) => i % 3 && c.start < 8000);
+    assert.notEqual(sync(less, other).state, 'match');
+    assert.notEqual(sync(both(own(one), less), other).state, 'match', 'most lines at a second rate');
+    assert.notEqual(sync(own(one).filter(c => c.start < 5000).concat(own(two).filter(c => c.start >= 5000)), other).state, 'match', 'a rate per half');
+  }
+});
+
+test('at another rate too, missing parts, other cuts and moved scenes are refused', () => {
+  for (const [i, [, , rate]] of SPEEDS.entries()) {
+    const lines = script(24 + i), other = [render(lines, 1)], own = render(lines, 2);
+    rated(sync(raw(own, rate, 0.4), other), rate, 0.4, 'complete');
+    const cases = {
+      'no end':own.filter(c => c.start < 8000), 'no beginning':own.filter(c => c.start > 1500), 'no middle':own.filter(c => c.start < 4000 || c.start > 5000),
+      'cut early':cut(own, 900, 3), 'cut midway':cut(own, 5000, -4), 'cut late':cut(own, 9200, 20), 'a moved scene':moved(own, 500, 40, 10)
+    };
+    for (const [label, cues] of Object.entries(cases)) assert.notEqual(sync(raw(cues, rate, 0.4), other).state, 'match', label + ' ' + rate);
+    assert.notEqual(sync(raw(own, rate), [other[0].filter(c => c.start < 7000)]).state, 'match', 'a partial reference');
+  }
+});
+
+test('a fixed speed with a delay that grows in steps is no conversion', () => {
+  for (let seed = 0; seed < 6; seed++) {
+    const lines = script(seed + 90), other = [render(lines, 1)], own = render(lines, 2);
+    for (const [step, period] of [[1, 1000], [-1, 1000], [0.7, 700], [-0.7, 700], [10, 240], [40, 1000]]) {
+      const steps = own.map(c => { const by = step * Math.floor((c.start + seed * 150) / period); return {start:c.start + by, end:c.end + by}; }).filter(c => c.start >= 0);
+      assert.notEqual(sync(steps, other).state, 'match', `${step} s every ${period} s`);
+    }
+  }
+});
+
+test('one track that contradicts the rate or its shift ends the search, also one with a cut of its own', () => {
+  for (const seed of [1, 2, 3]) {
+    const own = script(seed), good = spedUp(own, PAL, 0.2), bad = good.map((c, i) => i >= 702 ? {start:c.start + 5.5, end:c.end + 5.5} : c);
+    rated(sync(own, [good]), PAL, 0.2, 'alone');
+    for (const tracks of [[good, bad], [bad, good]]) assert.notEqual(sync(own, tracks).state, 'match', 'seed ' + seed);
+    assert.equal(sync(good, [good, bad]).state, 'conflict', 'as for a fixed shift');
+  }
+  for (const seed of [3, 4]) {
+    const own = script(seed), good = render(spedUp(own, PAL, 0.2), seed + 11, {jitter:0.08, merge:0.08});
+    for (const place of [0.1, 0.35, 0.5, 0.65, 0.9]) {
+      const bad = jump(render(spedUp(own, PAL, 0.2), seed + 13, {jitter:0.11, merge:0.09}), 9800 * place, 5.5);
+      for (const tracks of [[good, bad], [bad, good]]) assert.notEqual(sync(own, tracks).state, 'match', `seed ${seed} at ${place}`);
+    }
+  }
+  const lines = script(27), own = raw(render(lines, 1), PAL), good = render(lines, 2);
+  const bad = {
+    'another shift':render(lines, 3, {shift:4}), 'another rate':spedUp(render(lines, 3), 24 / 25 / PAL), 'the speed of the captions':raw(render(lines, 3), PAL).filter(c => c.start < 7000),
+    'six cuts':render(lines, 3).map(c => { const by = 9 * Math.floor(c.start / 1470); return {start:c.start + by, end:c.end + by}; })
+  };
+  for (const [label, track] of Object.entries(bad)) assert.notEqual(sync(own, [good, track]).state, 'match', label);
+  // Unrelated tracks, signs and one that ends early but agrees do not.
+  rated(sync(own, [good, script(901), script(902), good.filter((_, i) => i % 40 === 0), render(lines, 4).filter(c => c.start < 7000)]), PAL, 0, 'nothing against it');
+});
+
+test('the remaining shift at another rate stays within the panel', () => {
+  const lines = script(28, {first:200, last:9900}), other = [render(lines, 1)];
+  rated(sync(raw(lines, PAL, 119.5), other), PAL, 119.5, 'inside');
+  for (const shift of [121, -121, 200]) assert.notEqual(sync(raw(lines, PAL, shift), other).state, 'match', String(shift));
+});
+
+test('unrelated captions get no rate', () => {
+  for (let seed = 0; seed < 10; seed++) assert.equal(sync(script(seed), [script(seed + 500), script(seed + 600)]).state, 'weak');
+});
+
+test('the search over rates runs in short slices, can be canceled in any of them and gives up on too much', () => {
+  const lines = script(29), own = raw(lines, PAL, 0.2), others = [1, 2].map(seed => render(lines, seed));
+  const still = () => app([], {Date:{now:() => 0}});
+  let now = 0;
+  const {App, timers, step} = app([], {Date:{now:() => now++}});
+  App.subtitleSync.find(own, others, FILM, () => {});
+  while (timers.size) { const before = now; step(); assert.ok(now - before <= 10, 'gives way after 8 ms'); }
+  const s = still();
+  let total = 0, answer;
+  s.App.subtitleSync.find(own, others, FILM, result => { answer = result; });
+  while (s.timers.size) { s.step(); total++; }
+  assert.equal(answer.state, 'match');
+  assert.ok(total > 30 && total < 200, String(total));
+  for (let run = 0; run < total; run++) {
+    const c = still(), cancel = c.App.subtitleSync.find(own, others, FILM, () => assert.fail('canceled'));
+    for (let i = 0; i < run; i++) c.step();
+    cancel();
+    assert.equal(c.timers.size, 0, 'slice ' + run);
+  }
+  // 32 tracks are all compared. More are cut off, so nothing vouches for the rest.
+  const many = count => Array.from({length:count}, (_, i) => render(lines, i + 1));
+  rated(sync(own, many(32)), PAL, 0.2, '32 tracks');
+  assert.equal(sync(own, many(33)).state, 'weak');
+  // Work beyond the limit: the reason stays that of the fixed shift.
+  const long = script(31, {count:4000, first:20, last:20000}), big = still();
+  let slices = 0, last;
+  big.App.subtitleSync.find(raw(long, PAL), Array.from({length:32}, (_, i) => render(long, i + 1)), 20050, result => { last = result.state; });
+  while (big.timers.size) { big.step(); slices++; }
+  assert.equal(last, 'weak');
+  assert.ok(slices < 2600, String(slices));
 });
 
 // ---- MP4: the real sample index

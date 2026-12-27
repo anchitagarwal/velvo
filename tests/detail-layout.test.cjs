@@ -641,8 +641,8 @@ for (const legacy of [true, false]) {
       s.press('d-fav');
       const first = s.A.creds;
       s.A.creds = {...first, user:'second'};
-      s.A.store.set('iptv_creds', s.A.creds);
       s.A.resumeAccountChanged(first, s.A.creds);
+      s.A.store.set('iptv_creds', s.A.creds);
     }
     s.seedCache();
     s.playFavorite('mylist');

@@ -105,7 +105,10 @@ class Node {
     }
     if (selector.startsWith('.')) return selector.slice(1).split('.').every(name => this.classes.has(name));
     if (selector.startsWith('#')) return this.attrs.id === selector.slice(1);
-    if (selector.startsWith('[')) return this.hasAttribute(selector.slice(1, -1));
+    if (selector.startsWith('[')) {
+      const [name, value] = selector.slice(1, -1).split('=');
+      return value === undefined ? this.hasAttribute(name) : this.getAttribute(name) === value.replace(/^"|"$/g, '');
+    }
     return this.tagName.toLowerCase() === selector;
   }
   querySelectorAll(selector) {return this.descendants().filter(node => node.matches(selector));}
@@ -166,7 +169,7 @@ function loadApp({scripts = [], globals = {}, clock = null} = {}) {
     }
     clock.now = end;
   }
-  return {document, handlers, context, wait, A, F: A.focus, R: A.router, body, rail, timers, press, pointer,
+  return {document, handlers, context, wait, A, F: A.focus, R: A.router, body, rail, store, timers, press, pointer,
     key: () => A.focus.cur && A.focus.cur.getAttribute('data-key')};
 }
 

@@ -1,18 +1,26 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * Finds the fixed shift between downloaded captions and the subtitle tracks
- * inside the same video. It compares only when captions start, so the
- * languages may differ. It reads no text, sound or network and changes
- * nothing: the timing panel previews the answer.
+ * inside the same video, or one standard speed conversion with a shift. It
+ * compares only when captions start, so the languages may differ. It reads no
+ * text, sound or network and changes nothing: the timing panel previews the
+ * answer.
  *
  * Every pair of caption starts within SEARCH seconds votes for its
  * difference. A real shift collects most votes in one place, for the whole
  * track and again in each of several separate windows, and no scene may fit
  * clearly better at another one. Anything less clear is refused.
+ *
+ * Only when no fixed shift fits anywhere, the captions are tried at the six
+ * conversions between 23.976, 24 and 25 frames per second. A sample of them
+ * screens the rates against every track. One rate must stand out, and the
+ * captions at that rate must then pass everything a fixed shift must, stay
+ * in step from beginning to end and agree with all tracks.
  */
 (function (A) {
   'use strict';
 
+  var round = Math.round;
   var LIMIT = 120;            // seconds, the range of the timing panel
   var SEARCH = 300;           // looks further, to recognise a larger shift
   var BIN = 0.05, HALF = 5;   // votes are counted over 11 bins, 0.55 s
@@ -26,19 +34,44 @@
   var HOLE = 15;              // captions in a row the other track lacks
   var RIVAL = 7, SURE = 1.4;  // what another shift must gain, see rivals()
   var MAX_PAIRS = 2000000, MAX_TRACKS = 32;
+  var FILM = 24000 / 1001;
+  // rate multiplies the caption times: 25 / 24 for captions made for 25
+  // frames per second on a video with 24.
+  var RATES = [[FILM, 25], [24, 25], [25, FILM], [25, 24], [FILM, 24], [24, FILM]].map(function (pair) {
+    return {rate: pair[0] / pair[1], from: name(pair[0]), to: name(pair[1])};
+  });
+  var TRIED = [1].concat(RATES.map(function (entry) { return entry.rate; }));
+  var SAMPLES = 9, SAMPLE = 24; // places and captions in each, for screening
+  var EVIDENT = 0.06, RUNNER = 0.45; // see screening()
+  var NEAREST = 0.001;        // between two rates
+  var WIDE = 0.6;             // tolerance for measuring drift
+  var DRIFT = 0.3, WANDER = 0.3; // seconds, over the video and in any place
+  var SCARCE = 0.75, GAIN = 4; // see elsewhere()
+  var MAX_RATE_WORK = 60000000;
   var SLICE_MS = 8, SLICE_WORK = 40000, PAUSE_MS = 4;
+
+  function name(fps) { return fps === FILM ? '23.976' : String(fps); }
 
   // Sorted caption starts, one per 0.2 s: overlapping lines count once.
   function starts(list) {
-    var all = [], out = [], sorted = true, i;
-    for (i = 0; i < list.length; i++) {
+    var all = [], sorted = true;
+    for (var i = 0; i < list.length; i++) {
       var s = list[i].start;
       if (!isFinite(s) || !(list[i].end > s)) continue;
       if (all.length && s < all[all.length - 1]) sorted = false;
       all.push(s);
     }
     if (!sorted) all.sort(function (a, b) { return a - b; });
-    for (i = 0; i < all.length; i++) if (!out.length || all[i] - out[out.length - 1] >= 0.2) out.push(all[i]);
+    return apart(all, 1);
+  }
+
+  // Sorted times at a rate, without those less than 0.2 s after another.
+  function apart(times, rate) {
+    var out = [];
+    for (var i = 0; i < times.length; i++) {
+      var time = times[i] * rate;
+      if (!out.length || time - out[out.length - 1] >= 0.2) out.push(time);
+    }
     return out;
   }
 
@@ -68,7 +101,7 @@
   // Returns the index it stopped at.
   function ballot(votes, time, other, index) {
     while (index < other.length && other[index] <= time + SEARCH) {
-      votes[Math.round((time - other[index++] + SEARCH) / BIN)]++;
+      votes[round((time - other[index++] + SEARCH) / BIN)]++;
     }
     return index;
   }
@@ -127,15 +160,15 @@
   }
 
   // Pairs each caption with at most one of the reference at this shift.
-  function pair(own, other, shift) {
-    var hits = new Uint8Array(own.length), gaps = [], i = 0, j = 0;
+  function pair(own, other, shift, tolerance) {
+    var hits = new Uint8Array(own.length), gaps = [], times = [], i = 0, j = 0;
     while (i < own.length && j < other.length) {
       var gap = own[i] - other[j] - shift;
-      if (Math.abs(gap) <= TOLERANCE) { hits[i] = 1; gaps.push(gap); i++; j++; }
+      if (Math.abs(gap) <= (tolerance || TOLERANCE)) { hits[i] = 1; gaps.push(gap); times.push(own[i]); i++; j++; }
       else if (gap < 0) i++;
       else j++;
     }
-    return {hits: hits, gaps: gaps};
+    return {hits: hits, gaps: gaps, times: times};
   }
 
   // Whether other lacks a stretch of the captions in own at this shift, at
@@ -207,7 +240,7 @@
         matched += hit;
         while (low < other.length && other[low] < time - SEARCH) low++;
         for (index = low; index < other.length && other[index] <= time + SEARCH; index++) {
-          var bin = Math.round((time - other[index] + SEARCH) / BIN);
+          var bin = round((time - other[index] + SEARCH) / BIN);
           if (!hit) votes++;
           for (var i = bin; i <= bin + width; i++) {
             if (last[i] === next) continue; // once per caption
@@ -232,16 +265,129 @@
     };
   }
 
+  // A second look for a moved scene, only for captions at another rate.
+  // rivals() allows for chance over the whole video, which hides a scene of
+  // BLOCK captions between noisy translations. Here each place where matches
+  // are scarcer than usual (share is the usual part) counts its votes: some
+  // other shift must not have GAIN more than the matches at this one.
+  // step() and found() work as in rivals().
+  function elsewhere(own, other, shift, hits, share) {
+    var middle = round(SEARCH / BIN), at = 0, done = false, better = false;
+    return {
+      step: function () {
+        if (done) return 0;
+        var first = own[at] - shift, last = own[at + BLOCK - 1] - shift, here = 0, i;
+        for (i = at; i < at + BLOCK; i++) here += hits[i];
+        var most = Math.min(BLOCK, from(other, last + TOLERANCE) - from(other, first - TOLERANCE)), work = BLOCK;
+        if (here < share * most * SCARCE) {
+          var votes = new Uint16Array(BINS), low = from(other, first - SEARCH);
+          for (i = at; i < at + BLOCK; i++) {
+            while (low < other.length && other[low] < own[i] - shift - SEARCH) low++;
+            work += ballot(votes, own[i] - shift, other, low) - low;
+          }
+          var sums = crowds(votes);
+          for (i = 0; i < BINS; i++) if (sums[i] >= here + GAIN && Math.abs(i - middle) >= APART) better = true;
+          work += BINS * 2;
+        }
+        done = better || at === own.length - BLOCK;
+        at = Math.min(at + 5, own.length - BLOCK);
+        return work;
+      },
+      found: function () { return better; }
+    };
+  }
+
+  // Whether captions at another rate stay in step with the reference: no
+  // drift left from beginning to end, as another speed would leave, no place
+  // that wanders off, and none typically within a scene either. That last one
+  // tells a speed from a fixed one whose delay grows with every small cut.
+  function steady(own, other, shift) {
+    var match = pair(own, other, shift, WIDE), gaps = match.gaps, times = match.times, n = gaps.length, slopes = [], i;
+    function slope(from, to) {
+      var time = 0, gap = 0, both = 0, square = 0, i;
+      for (i = from; i < to; i++) { time += times[i] / (to - from); gap += gaps[i] / (to - from); }
+      for (i = from; i < to; i++) {
+        both += (times[i] - time) * (gaps[i] - gap);
+        square += (times[i] - time) * (times[i] - time);
+      }
+      return both / square;
+    }
+    if (n < MIN_CUES || Math.abs(slope(0, n)) * (times[n - 1] - times[0]) > DRIFT) return false;
+    for (i = 0; ; i = Math.min(i + EDGE, n - BLOCK)) {
+      if (Math.abs(median(gaps.slice(i, i + BLOCK))) > WANDER) return false;
+      if (i === n - BLOCK) break;
+    }
+    for (i = 0; i + BLOCK <= n; i += EDGE) slopes.push(slope(i, i + BLOCK));
+    return Math.abs(median(slopes)) < NEAREST / 2;
+  }
+
+  // Which rate fits one reference, from captions in SAMPLES places and in
+  // small steps like comparison(). A rate counts by its most voted shift,
+  // less what the captions reach at any rate by chance. result is {rate}:
+  // null when none does better than that, also for an unrelated track, and 0
+  // when a second one comes too close, though it might fail in the end.
+  function screening(own, list) {
+    var job = {result: null}, other = null, picked = [], votes = null, crests = [], next = 0, low = 0;
+
+    function begin() {
+      other = starts(list);
+      for (var i = 0, last = -1; i < SAMPLES; i++) {
+        var at = Math.round(i * (own.length - SAMPLE) / (SAMPLES - 1));
+        for (var j = Math.max(at, last + 1); j < at + SAMPLE; j++) picked.push(own[last = j]);
+      }
+      return list.length + own.length;
+    }
+
+    function count() {
+      var sums = crowds(votes), most = 0;
+      for (var i = 0; i < BINS; i++) if (sums[i] > most) most = sums[i];
+      crests.push(most);
+      votes = null;
+      return BINS * 2;
+    }
+
+    function decide() {
+      var best = crests.indexOf(Math.max.apply(null, crests)), chance = median(crests.slice());
+      var clear = crests[best] - chance, rate = TRIED[best];
+      if (clear < Math.max(8, EVIDENT * picked.length * Math.min(1, other.length / own.length))) rate = null;
+      var span = Math.min(own[own.length - 1] - own[0], (other[other.length - 1] - other[0]) / TRIED[best]);
+      for (var i = 0; rate && i < crests.length; i++) {
+        if (i === best) continue;
+        // Two close rates part slowly, so for a while captions match at both.
+        var parted = Math.abs(TRIED[i] - TRIED[best]) * span;
+        var limit = Math.max(RUNNER, Math.min(0.85, 0.75 / parted + 0.2));
+        if (parted < 1 || crests[i] - chance > clear * limit) rate = 0;
+      }
+      job.result = {rate: rate};
+      other = null;
+      return 0;
+    }
+
+    job.step = function () {
+      if (job.result) return 0;
+      if (!other) return begin();
+      if (crests.length === TRIED.length) return decide();
+      if (!votes) { votes = new Uint16Array(BINS); next = low = 0; }
+      if (next === picked.length) return count();
+      var time = picked[next++] * TRIED[crests.length];
+      while (low < other.length && other[low] < time - SEARCH) low++;
+      return ballot(votes, time, other, low) - low + 10;
+    };
+    return job;
+  }
+
   // Compares the captions with one reference in small steps. step() does a
   // bounded amount of work and returns it, or 0 once result is set: {state}
   // and, when one shift stands out for the whole track, shift in seconds.
   // short tells that the captions themselves lack lines of the reference.
-  function comparison(own, list, duration) {
+  // places are the shifts that stood out in single windows, if any.
+  // converted asks for more proof, for captions at another rate.
+  function comparison(own, list, duration, converted) {
     var job = {result: null}, other = null, windows = [], total, next = 0, low = 0, count, size, look = 0;
-    var overall = null, found = [], scenes = null, answer;
+    var overall = null, found = [], scenes = null, answer; // scenes: checks still to run
 
     function finish(state, shift, short) {
-      job.result = {state: state, shift: shift, short: !!short};
+      job.result = {state: state, shift: shift, short: !!short, places: found.filter(function (place) { return place !== null; })};
       windows = total = other = scenes = null;
       return 0;
     }
@@ -302,16 +448,19 @@
       var chance = 1 - Math.exp(-2 * TOLERANCE * other.length / (other[other.length - 1] - other[0]));
       if (share < 0.45 || share < chance + 0.25) return finish('weak', overall);
       if (weakStretch(own, other, shift, match.hits, chance)) return finish('changes', shift);
+      if (converted && !steady(own, other, shift)) return finish('changes', shift);
       answer = shift;
-      scenes = rivals(own, other, shift, match.hits);
+      scenes = [rivals(own, other, shift, match.hits)];
+      if (converted) scenes.push(elsewhere(own, other, shift, match.hits, share));
       windows = total = null;
       return BINS;
     }
 
     function search() {
-      var work = scenes.step();
+      var work = scenes[0].step();
       if (work) return work;
-      if (scenes.found()) return finish('changes', answer);
+      if (scenes.shift().found()) return finish('changes', answer);
+      if (scenes.length) return 1;
       return finish(Math.abs(Math.round(answer * 10)) > LIMIT * 10 ? 'range' : 'match', answer);
     }
 
@@ -342,23 +491,72 @@
 
   // Compares captions with the tracks, each a list of {start, end} in
   // seconds, over a video of this duration (0 when unknown). Calls
-  // cb({state, tenths}) once, never before returning. tenths is the panel's
-  // offset for the unshifted captions, whatever is applied now: positive
-  // shows them earlier. It is set for 'match' only. The other states are
+  // cb({state, tenths, rate}) once, never before returning. tenths is the
+  // panel's offset for the unshifted captions, whatever is applied now:
+  // positive shows them earlier. It is set for 'match' only. rate, one of
+  // rates, is set only when the captions need a conversion first: a line is
+  // then due at its own time * rate - tenths / 10. The other states are
   // 'none' (nothing to compare with), 'sparse', 'weak', 'changes' (another
-  // cut or speed), 'partial', 'range' and 'conflict'.
+  // cut or speed), 'partial', 'range' and 'conflict'. They tell why no fixed
+  // shift was found, also when a conversion was then tried in vain.
   // The work runs in short slices. Returns a function that cancels it.
   function find(cues, tracks, duration, cb) {
     var own = null, results = [], current = null, index = 0;
+    // After no fixed shift was found: that answer, the rate each track
+    // prefers, the one they share and the work spent on it.
+    var fixed = null, prefer = null, rate = 0, spent = 0;
     var timer = setTimeout(slice, 0);
     // Longer tracks first, in case there are too many to compare.
     tracks = tracks.filter(function (list) { return list && list.length; })
-      .sort(function (a, b) { return b.length - a.length; }).slice(0, MAX_TRACKS);
+      .sort(function (a, b) { return b.length - a.length; });
+    var all = tracks.length <= MAX_TRACKS;
+    tracks = tracks.slice(0, MAX_TRACKS);
 
     function finish(result) {
       timer = null;
       tracks = current = own = null;
       cb(result);
+    }
+
+    // Whether nothing in a track speaks against the shared rate and the
+    // shift of the clear results. A track that prefers the rate must fit it,
+    // and no place in any other may point elsewhere.
+    function agrees(result, i) {
+      if (result.state === 'match' || result.state === 'partial') return true;
+      if (prefer[i]) return false;
+      return result.places.every(function (place) {
+        return results.every(function (r) { return r.shift === undefined || Math.abs(r.shift - place) <= SPREAD; });
+      });
+    }
+
+    // The next comparison, or null when the answer is known. Fixed shifts
+    // come first. Then every track screens the rates. Those with an opinion
+    // must share it, and all of them compare the captions at that rate, also
+    // one whose own cut hid its opinion. Whatever is left open or contradicts
+    // another track ends the search.
+    function advance() {
+      if (index < tracks.length) {
+        var list = tracks[index++];
+        return !fixed ? comparison(own, list, duration) : rate ? comparison(own, list, duration, true) : screening(own, list);
+      }
+      if (!fixed) {
+        fixed = combine(results);
+        if (fixed.state === 'match' || !all || results.some(function (r) { return r.shift !== undefined; })) return null;
+        tracks = tracks.filter(function (list, i) { return results[i].state !== 'sparse'; });
+      } else if (!rate) {
+        prefer = results.map(function (r) { return r.rate; });
+        var rates = prefer.filter(function (value) { return value !== null; });
+        rate = rates[0];
+        if (!rate || rate === 1 || rates.some(function (value) { return value !== rate; })) return null;
+        own = apart(own, rate);
+      } else {
+        var answer = combine(results);
+        if (answer.state === 'match' && results.every(agrees)) fixed = {state: 'match', tenths: answer.tenths, rate: rate};
+        return null;
+      }
+      results = [];
+      index = 0;
+      return tracks.length ? advance() : null;
     }
 
     function slice() {
@@ -369,11 +567,10 @@
         if (own.length < MIN_CUES || own[own.length - 1] - own[0] < MIN_SPAN) { finish({state: 'sparse'}); return; }
       }
       while (work < SLICE_WORK && Date.now() < until) {
-        if (!current) {
-          if (index === tracks.length) { finish(combine(results)); return; }
-          current = comparison(own, tracks[index++], duration);
-        }
-        work += current.step();
+        if (!current && !(current = advance())) { finish(fixed); return; }
+        var done = current.step();
+        work += done;
+        if (fixed && (spent += done) > MAX_RATE_WORK) { finish(fixed); return; }
         if (current.result) { results.push(current.result); current = null; }
       }
       timer = setTimeout(slice, PAUSE_MS);
@@ -386,5 +583,5 @@
     };
   }
 
-  A.subtitleSync = {find: find};
+  A.subtitleSync = {find: find, rates: RATES};
 }(App));

@@ -4,7 +4,7 @@
 // headless Chrome: the layout at 1920x1080 in English and Turkish, native
 // focus and blur of the text field, dragging, unusable text, the order of
 // TV keyboard and key events, hidden controls under the pointer, and automatic
-// sync with its messages and Undo. The video clock is simulated and the network is blocked.
+// sync with its messages, speed conversion and Undo. The video clock is simulated and the network is blocked.
 // Usage: node tools/browser-fixture/run-subtitle-timing.cjs [screenshot directory]
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -224,6 +224,65 @@ const helpers = `window.__fx = {
       await click('timing-auto');
       assert.match(await hint(), undone);
       assert.match((await state()).out, /^(?:In sync|Eşzamanlı)$/);
+      await c.key(BACK);
+    }
+    // A speed conversion: named beside the shift, right early, midway and late.
+    const speed = () => c.evaluate(`document.querySelector('.st-rate').textContent`);
+    // The line on screen and when it is due, in the video.
+    const inStep = async label => {
+      for (const time of [205, 2800, 5500]) {
+        await c.evaluate(`window.__video.time = ${time}`);
+        let said = null;
+        for (let i = 0; i < 20 && !said; i++) { await c.sleep(130); said = /second (\d+)/.exec((await state()).caption); if (!said) await c.evaluate('window.__video.time += 0.5'); }
+        assert.ok(said, label + ': a line near ' + time);
+        const start = said[1] * 24000 / 25025 - 0.2, now = await c.evaluate('window.__video.time');
+        assert.ok(now >= start && now < start + 9, `${label}: ${said[1]} at ${now}`);
+        // It appears at its converted time and not before.
+        await c.evaluate(`window.__video.time = ${start - 0.05}`); await c.sleep(130);
+        assert.doesNotMatch((await state()).caption, new RegExp('second ' + said[1] + '$'), label);
+        await c.evaluate(`window.__video.time = ${start + 0.05}`); await c.sleep(130);
+        assert.match((await state()).caption, new RegExp('second ' + said[1] + '$'), label);
+      }
+    };
+    for (const lang of ['en', 'tr']) {
+      const [name, value, preview, none] = lang === 'tr' ? ['Hız 23,976 → 25 fps', '0,2 sn erken', /^Hız düzeltmeli önizleme/, 'Eşzamanlı'] : ['Speed 23.976 → 25 fps', '0.2 s earlier', /^Preview ready with a speed/, 'In sync'];
+      await open(lang, '&sync&speed');
+      await show(); await click('p-sub'); await click('sub-timing'); await click('timing-auto');
+      for (let i = 0; i < 50 && !preview.test(await hint()); i++) await c.sleep(100);
+      assert.match(await hint(), preview);
+      assert.deepEqual([await speed(), (await state()).out], [name, value]);
+      await inStep('preview');
+      await fits('speed preview');
+      await c.screenshot(path.join(out, 'speed-preview-' + lang + '.png'));
+      // The longest note and value beside the speed.
+      await c.evaluate(`window.__note = document.querySelector('.st-hint').textContent; document.querySelector('.st-hint').textContent = App.t(window.App.subtitleTiming.NOTES.missing); document.querySelector('.st-out').textContent = App.subtitleTiming.offset(-1199, 1)`);
+      await fits('speed, longest texts');
+      const now = await box('.st-now'), act = await box('.st-actions'), rate = await box('.st-rate'), foot = await box('.st-foot');
+      assert.ok(now.left >= act.right - 1 && rate.top >= foot.top - 4 && now.bottom <= foot.bottom + 4, JSON.stringify([now, act, rate, foot]));
+      await c.evaluate(`document.querySelector('.st-hint').textContent = window.__note`);
+      // Tuned by a tap, the speed stays. Back drops both.
+      await c.move(5, 5); await c.evaluate(`App.focus.set(__fx.node('timing-slider'))`); await c.key(RIGHT);
+      assert.equal(await speed(), name);
+      await c.key(BACK); await click('sub-timing');
+      assert.deepEqual([await speed(), (await state()).out], ['', none]);
+      await click('timing-auto');
+      for (let i = 0; i < 50 && !preview.test(await hint()); i++) await c.sleep(100);
+      await c.sleep(750); await c.move(5, 5); await c.key(OK);
+      assert.equal((await state()).panel, false);
+      await c.sleep(350);
+      const toast = await box('#toast');
+      assert.ok(toast.left > 0 && toast.right < 1920);
+      await c.screenshot(path.join(out, 'speed-kept-' + lang + '.png'));
+      await inStep('kept');
+      await show(); await click('p-sub');
+      await c.evaluate('App.focus.set(__fx.node("sub-timing"))'); await c.sleep(350);
+      const row = await at('sub-timing'), noteBox = await box('.opt-note'), sm = await box('[data-key="sub-timing"] .sm');
+      assert.ok(noteBox.top >= row.top && noteBox.bottom <= row.bottom && sm.right <= row.right, 'the speed fits in the list');
+      await c.screenshot(path.join(out, 'speed-menu-' + lang + '.png'));
+      await click('sub-timing');
+      assert.equal(await speed(), name);
+      await click('timing-auto');
+      assert.deepEqual([await speed(), (await state()).out, (await state()).calls], ['', none, '']);
       await c.key(BACK);
     }
     // No built-in subtitles, and labels without timing, are told apart.

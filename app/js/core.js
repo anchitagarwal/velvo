@@ -190,7 +190,7 @@ var App = (function () {
     remove: function (id) {
       this.save(this.list().filter(function (p) { return p.id !== id; }));
       if (A.clearResumeProfile) A.clearResumeProfile(id);
-      ['sahne_prefs_', 'sahne_progress_', 'sahne_fav_', 'sahne_trackmem_', 'velvo_auto_subtitles_'].forEach(function (k) { try { localStorage.removeItem(k + id); } catch (e) { /* yoksay */ } });
+      ['sahne_prefs_', 'sahne_progress_', 'sahne_fav_', 'sahne_trackmem_', 'velvo_external_subtitles_', 'velvo_auto_subtitles_', 'velvo_subtitle_checks_'].forEach(function (k) { try { localStorage.removeItem(k + id); } catch (e) { /* yoksay */ } });
     }
   };
 

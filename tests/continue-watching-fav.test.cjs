@@ -4,9 +4,11 @@ const {Node, loadApp} = require('./fake-dom.cjs');
 
 // Synthetic titles only: no provider data or stream addresses.
 function setupHome({saved = []} = {}) {
-  const s = loadApp(), A = s.A;
-  A.progress.put('m1', {type:'movie', hidden:false, id:1, title:'Movie fixture', year:'2024', poster:'fixture-m.jpg', backdrop:'fixture-mw.jpg', ext:'mp4', t:130, dur:500});
+  // The movie was watched last, so its card comes first whatever the real clock does.
+  const clock = {now:1700000000000}, s = loadApp({clock}), A = s.A;
   A.progress.put('s2', {type:'series', hidden:false, id:2, epId:30, season:1, epNum:4, epTitle:'Episode fixture', title:'Series fixture', poster:'fixture-s.jpg', backdrop:'fixture-sw.jpg', t:90, dur:600});
+  clock.now += 60000;
+  A.progress.put('m1', {type:'movie', hidden:false, id:1, title:'Movie fixture', year:'2024', poster:'fixture-m.jpg', backdrop:'fixture-mw.jpg', ext:'mp4', t:130, dur:500});
   saved.forEach(item => A.fav.toggle(item));
   const series = {type:'series', id:2, title:'Series fixture', poster:'fixture-s.jpg', backdrop:'fixture-sw.jpg', added:1};
   A.loadCats = (type, cb) => cb(null, []);

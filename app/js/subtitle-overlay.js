@@ -20,10 +20,12 @@
   }
 
   // The cue time shown at a playback time. offset is in seconds: positive
-  // shows captions earlier, negative later. The result may be negative,
-  // before the first cue. Rounding keeps exact cue boundaries exact.
-  A.shiftedCueTime = function (time, offset) {
-    return offset ? Math.round((time + offset) * 1e6) / 1e6 : time;
+  // shows captions earlier, negative later. rate, 1 unless given, converts
+  // the cues to the speed of the video: a cue is due at its own time * rate -
+  // offset. The result may be negative, before the first cue. Rounding keeps
+  // exact cue boundaries exact.
+  A.shiftedCueTime = function (time, offset, rate) {
+    return offset || rate && rate !== 1 ? Math.round((time + offset) / (rate || 1) * 1e6) / 1e6 : time;
   };
 
   // The returned stop function also has setOffset(seconds), which moves the

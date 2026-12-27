@@ -385,16 +385,27 @@
 
   // ---- subtitle timing
   // P.subOffset is the offset kept for the selected track of this source, in
-  // tenths of a second (see subtitle-timing.js). It lives in memory only:
-  // a restart in place and a reconnect of the same track keep it. Another
-  // track or download, Off and every load start at zero.
+  // tenths of a second, and P.subRate its speed conversion, 1 without one (see
+  // subtitle-timing.js). They are set and dropped together and live in memory
+  // only: a restart in place and a reconnect of the same track keep them.
+  // Another track or download, Off and every load start at zero and 1.
+  // P.timingChosen goes with them: the viewer kept a timing for this track,
+  // whichever, also zero or one taken back with Undo since.
   function offsetFor(track) {
     if (P.offsetTrack !== track) {
       P.offsetTrack = track;
       P.subOffset = 0;
+      P.subRate = 1;
       P.syncUndo = null;
+      P.timingChosen = false;
     }
     return P.subOffset / 10;
+  }
+
+  function keptTiming() { return {tenths: P.subOffset, rate: P.subRate}; }
+  function keepTiming(timing) {
+    P.subOffset = timing.tenths;
+    P.subRate = timing.rate;
   }
 
   // Only captions Velvo draws can move: 'ready', else why not.
@@ -404,35 +415,49 @@
     return P.recovery ? 'reconnecting' : 'native';
   }
 
-  // Compares the downloaded captions on screen with the subtitle tracks of
-  // this very copy, only when asked. MP4 tracks and MKV tracks used before
-  // have their times in memory. For other MKV tracks the relay reads them
-  // from the index it holds. None of this opens a connection to the provider.
-  // cb gets a result of A.subtitleSync.find or the reason there is nothing to
-  // compare with. Returns a function that cancels it.
-  function syncTiming(cues, cb) {
-    var probe = P.probe, cancel = null, stopped = false;
+  // The caption times of the subtitle tracks inside this very copy. MP4
+  // tracks and MKV tracks used before have their times in memory. For other
+  // MKV tracks the relay reads them from the index it holds, once. None of
+  // this opens a connection to the provider. cb(state, lists) with state 'ok'
+  // or why there are none, 'pending' while they may still come. It may answer
+  // before it returns a function that cancels it.
+  function builtInTimes(cb) {
+    var probe = P.probe, stopped = false, read = null;
     var tracks = probe ? probe.subs.filter(function (track) { return !track.forced; }) : [];
-    var timer = setTimeout(function () {
-      if (!probe) cb({state: 'pending'});
-      else if (probe.status !== 'tamam') cb({state: 'unread'});
-      else if (!probe.subs.length) cb({state: 'no-tracks'});
-      else if (probe.container === 'mkv' && P.usingRelay && P.relayUrl && A.readRelaySubtitleTimes &&
-          tracks.some(function (track) { return !track.mkvIndex; })) {
-        var read = A.readRelaySubtitleTimes(P.relayUrl, compare);
-        cancel = cancel || read; // an answer may come before it returns
-      } else compare('missing', {});
-    }, 0);
     function compare(status, lists) {
       if (stopped || P.probe !== probe) return;
+      if (status === 'ok') probe.relayTimes = lists;
       var loadable = false;
       var times = tracks.map(function (track) {
         loadable = loadable || !!(probe.mkv && probe.mkv.cuesOffset !== null && track.number && !track.nativeOnly && A.supportsMkvText(track.codec));
         return track.samples || track.mkvIndex && track.mkvIndex.samples || track.number && lists[track.number];
       }).filter(function (list) { return list && list.length; });
-      if (!times.length) { cb({state: status === 'pending' ? 'pending' : status === 'missing' && loadable ? 'missing' : 'no-times'}); return; }
-      cancel = A.subtitleSync.find(cues, times, P.v.duration, cb);
+      if (!times.length) cb(status === 'pending' ? 'pending' : status === 'missing' && loadable ? 'missing' : 'no-times', []);
+      else cb('ok', A.subtitlePicker ? A.subtitlePicker.distinct(times) : times);
     }
+    if (!probe) cb('pending', []);
+    else if (probe.status !== 'tamam') cb('unread', []);
+    else if (!probe.subs.length) cb('no-tracks', []);
+    else if (probe.relayTimes) compare('ok', probe.relayTimes);
+    else if (probe.container === 'mkv' && P.usingRelay && P.relayUrl && A.readRelaySubtitleTimes &&
+        tracks.some(function (track) { return !track.mkvIndex; })) read = A.readRelaySubtitleTimes(P.relayUrl, compare);
+    else compare('missing', {});
+    return function () { stopped = true; if (read) read(); };
+  }
+
+  // Compares the downloaded captions on screen with those tracks, only when
+  // asked. cb gets a result of A.subtitleSync.find or the reason there is
+  // nothing to compare with. Returns a function that cancels it.
+  function syncTiming(cues, cb) {
+    var cancel = null, stopped = false;
+    var timer = setTimeout(function () {
+      var read = builtInTimes(function (state, lists) {
+        if (stopped) return;
+        if (state !== 'ok') cb({state: state});
+        else cancel = A.subtitleSync.find(cues, lists, P.v.duration, cb);
+      });
+      cancel = cancel || read; // an answer may come before it returns
+    }, 0);
     return function () {
       stopped = true;
       clearTimeout(timer);
@@ -440,7 +465,9 @@
     };
   }
 
-  function openTiming() {
+  // suggested, when given, is an answer of automatic sync the picker already
+  // has. The panel previews it as if the viewer had just asked for it.
+  function openTiming(suggested) {
     if (P.suspended || P.timing || timingState() !== 'ready') return;
     var overlay = P.stopOverlay;
     function live() { return owned() && P.stopOverlay === overlay; }
@@ -452,28 +479,35 @@
     P.el.classList.add('timing');
     P.okUsed = true;
     var external = P.subSel === EXTERNAL_SUBTITLE && !!A.subtitleSync, cues = P.externalCues;
-    P.timing = A.subtitleTiming.open(P.el, P.subOffset, {
+    P.timing = A.subtitleTiming.open(P.el, keptTiming(), {
       sync: external ? function (cb) {
+        var known = suggested;
+        suggested = null;
+        if (known) {
+          var timer = setTimeout(function () { if (live() && P.externalCues === cues) cb(known); }, 0);
+          return function () { clearTimeout(timer); };
+        }
         return syncTiming(cues, function (result) { if (live() && P.externalCues === cues) cb(result); });
       } : null,
       undo: external && P.syncUndo ? function () {
         if (live() && P.syncUndo) {
-          P.subOffset = P.syncUndo.value;
+          keepTiming(P.syncUndo);
           P.syncUndo = null;
-          overlay.setOffset(P.subOffset / 10);
+          overlay.setOffset(P.subOffset / 10, P.subRate);
         }
-        return P.subOffset;
+        return keptTiming();
       } : null,
       // Text not read yet waits for Keep: only a kept offset moves the reads.
-      preview: function (tenths) {
-        if (live()) overlay.preview(tenths / 10, function (missing) { if (P.timing) P.timing.missing(missing); });
+      preview: function (timing) {
+        if (live()) overlay.preview(timing.tenths / 10, function (missing) { if (P.timing) P.timing.missing(missing); }, timing.rate);
       },
-      keep: function (tenths, synced) {
+      keep: function (timing, synced) {
         if (live()) {
           // Undo takes back the last change if automatic sync made it.
-          if (tenths !== P.subOffset) P.syncUndo = synced ? {value: P.subOffset} : null;
-          P.subOffset = tenths;
-          A.toast(A.t('Altyazı zamanlaması') + ': ' + A.subtitleTiming.describe(tenths));
+          if (timing.tenths !== P.subOffset || timing.rate !== P.subRate) P.syncUndo = synced ? keptTiming() : null;
+          keepTiming(timing);
+          P.timingChosen = true;
+          A.toast(A.t('Altyazı zamanlaması') + ': ' + A.subtitleTiming.describe(timing.tenths, timing.rate));
         }
         closePop();
       },
@@ -483,6 +517,8 @@
         A.focus.set(A.focus.byKey('sub-timing'));
       }
     });
+    var ask = suggested && A.focus.byKey('timing-auto');
+    if (ask) { A.focus.set(ask); ask.onok(); }
   }
 
   // Ends the panel. Captions and reads go on at the kept offset. Whatever
@@ -493,7 +529,7 @@
     P.timing = null;
     timing.close();
     P.el.classList.remove('timing');
-    if (P.stopOverlay && P.stopOverlay.setOffset) P.stopOverlay.setOffset(P.subOffset / 10);
+    if (P.stopOverlay && P.stopOverlay.setOffset) P.stopOverlay.setOffset(P.subOffset / 10, P.subRate);
   }
 
   var EXTERNAL_SUBTITLE = -2;
@@ -502,7 +538,7 @@
     // Choosing the file already on screen again keeps its timing.
     if (!cues && P.subSel === EXTERNAL_SUBTITLE && P.externalText === saved.text) cues = P.externalCues;
     selectSub(EXTERNAL_SUBTITLE, function (err) {
-      if (!err) { P.externalLanguage = saved.language; P.externalText = saved.text; }
+      if (!err) { P.externalLanguage = saved.language; P.externalText = saved.text; P.externalId = saved.id; P.externalAutomatic = !!saved.automatic; }
       cb(err);
     }, false, cues || A.parseSubtitleFile(saved.text));
   }
@@ -533,9 +569,9 @@
         }
         if (err) { done(err); return; }
         stopSubOverlay();
-        if (P.externalCues !== cues) P.externalText = null;
+        if (P.externalCues !== cues) P.externalText = P.externalId = null;
         P.externalCues = cues;
-        P.stopOverlay = A.externalSubtitleOverlay(v, P.overlay, cues, offsetFor(cues));
+        P.stopOverlay = A.externalSubtitleOverlay(v, P.overlay, cues, offsetFor(cues), P.subRate);
         done(null);
       });
       return;
@@ -697,8 +733,12 @@
         else if (A.externalSubtitle) {
           var saved = A.externalSubtitle.get(P.sourceItem, true, P.subtitleSource);
           var cues = saved && A.parseSubtitleFile(saved.text);
-          if (cues && cues.length) useSavedSubtitle(saved, labels, cues);
-          else P.autoSubtitle.eligible = P.probe.status === 'tamam' && !P.subtitleSource.subtitleUnverified &&
+          if (cues && cues.length) {
+            // One Velvo found is checked again on the TV, without a request to
+            // the search. A choice by hand is not questioned.
+            if (saved.automatic) P.autoSubtitle.saved = saved.text;
+            useSavedSubtitle(saved, labels, cues);
+          } else P.autoSubtitle.eligible = P.probe.status === 'tamam' && !P.subtitleSource.subtitleUnverified &&
             (!A.externalSubtitle.canMatch || A.externalSubtitle.canMatch(P.subtitleSource));
         }
       }
@@ -723,7 +763,7 @@
 
   // ---- ilerleme kaydı
   // Keep alternate source IDs apart from the original watch-history record.
-  // The opaque scope changes only on a successful account change or logout.
+  // The opaque scope changes only with the saved account.
   var sourceAccount, sourceProfile, movieSources = {}, workedCopies = {}, workedSeries = {}, workedOrder = 0, scopeUnavailable = false;
   var RESUME_SCOPE = 'velvo_resume_account_scope', RESUME_SOURCES = 'velvo_resume_sources_';
   var DECODED_SIZES = 'velvo_decoded_sizes_', DECODED_VERSION = 1, DECODED_LIMIT = 200;
@@ -734,26 +774,82 @@
     return !!a.base && a.base === b.base && a.user === b.user && a.pass === b.pass;
   }
 
+  // The scope is a random token. A.resumeAccountChanged puts it into the
+  // account that is saved next, so one write replaces both and no launch can
+  // pair an account with the scope of another one. An account saved by an
+  // earlier version has none in it and keeps using RESUME_SCOPE, which no
+  // other account reads.
+  function newToken() {
+    return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
+  }
+  function token(value) { return typeof value === 'string' && /^[a-z0-9-]{10,80}$/.test(value) ? value : null; }
+
   function newResumeScope() {
-    var scope = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2);
+    var scope = newToken();
     A.store.set(RESUME_SCOPE, scope);
     scopeUnavailable = A.store.get(RESUME_SCOPE, null) !== scope;
     return scopeUnavailable ? null : scope;
   }
 
+  function scopeOf(saved, create) {
+    if (saved.scope !== undefined) return token(saved.scope);
+    return (!scopeUnavailable && token(A.store.get(RESUME_SCOPE, null))) || (create ? newResumeScope() : null);
+  }
+
+  // A list address up to its query and the query without the value of its
+  // password, or null unless there is exactly one username and one password.
+  function listAddress(url) {
+    var parts = /^(https?:\/\/[^\/?#@\s]+\/[^?#\s]*)\?([^?#;\s]+)$/i.exec(String(url || '')), counts = {username: 0, password: 0}, password = '', clear = true;
+    if (!parts) return null;
+    var rest = parts[2].split('&').map(function (field) {
+      var at = field.indexOf('='), name = (at < 0 ? field : field.slice(0, at)).toLowerCase();
+      if (!/^[a-z0-9_.-]+$/.test(name)) clear = false;
+      if (!Object.prototype.hasOwnProperty.call(counts, name)) return field;
+      counts[name]++;
+      if (at < 0 || at === field.length - 1) clear = false;
+      if (name === 'username') return field;
+      password = field.slice(at + 1);
+      return field.slice(0, at + 1);
+    });
+    return clear && counts.username === 1 && counts.password === 1 ? {rest: parts[1] + '?' + rest.join('&'), password: password} : null;
+  }
+
+  // Whether two different accounts are one after a new password: nothing else
+  // differs, and it is clear which part is the password.
+  function onlyPasswordChanged(a, b) {
+    if (!a || !b) return false;
+    if (a.type === 'm3u' || b.type === 'm3u') {
+      var from = a.type === b.type && listAddress(a.url), to = from && listAddress(b.url);
+      return !!to && from.rest === to.rest && from.password !== to.password;
+    }
+    return !!a.base && a.base === b.base && !!a.user && a.user === b.user && !!a.pass && !!b.pass && a.pass !== b.pass;
+  }
+
+  // Called before next, or null after signing out, is saved as the account.
+  // Gives next its scope and must therefore see the very object that is saved.
+  // Only a new password takes the subtitles saved by hand along: files is the
+  // scope they are kept under, unless it is the current one, and oldFiles
+  // says that those of versions without scopes are this account's.
   A.resumeAccountChanged = function (old, next) {
+    var saved = A.store && A.store.get('iptv_creds', null), files;
+    if (A.store && next) {
+      ['scope', 'files', 'oldFiles'].forEach(function (name) { delete next[name]; });
+      if (sameResumeAccount(saved, next)) {
+        ['scope', 'files', 'oldFiles'].forEach(function (name) { if (saved[name] !== undefined) next[name] = saved[name]; });
+      } else {
+        next.scope = newToken();
+        if (onlyPasswordChanged(saved, next)) {
+          files = token(saved.files) || scopeOf(saved, true);
+          if (files) next.files = files;
+          if (saved.scope === undefined || saved.oldFiles === true) next.oldFiles = true;
+        }
+      }
+    }
     if (sameResumeAccount(old, next)) return;
     if (A.forgetGenreEvidence) A.forgetGenreEvidence();
     movieSources = {};
     workedCopies = {};
     workedSeries = {};
-    if (!A.store || newResumeScope()) return;
-    // If updating the scope fails, discard the old preferences wherever
-    // storage still permits writes. Playback retains its session fallback.
-    if (A.profiles) A.profiles.list().forEach(function (profile) {
-      A.store.set(RESUME_SOURCES + profile.id, null);
-      A.store.set(DECODED_SIZES + profile.id, null);
-    });
   };
 
   A.clearResumeProfile = function (id) {
@@ -774,14 +870,29 @@
     return movieSources;
   }
 
+  // The account saved on the TV if it is the active one, or null.
+  function savedAccount() {
+    var saved = A.store && A.creds ? A.store.get('iptv_creds', null) : null;
+    return sameResumeAccount(A.creds, saved) ? saved : null;
+  }
+  A.accountSaved = function () { return !!savedAccount(); };
+
   // The token that ties data kept across launches to the saved Xtream
   // account, or null for M3U lists, an unsaved account or unavailable
-  // storage. A new account gets a new token.
-  A.accountStoreScope = function (create) {
-    if (!A.store || !A.creds || A.creds.type === 'm3u' || !sameResumeAccount(A.creds, A.store.get('iptv_creds', null))) return null;
-    var scope = scopeUnavailable ? null : A.store.get(RESUME_SCOPE, null);
-    if (typeof scope !== 'string' || !/^[a-z0-9-]{10,80}$/.test(scope)) scope = create ? newResumeScope() : null;
-    return scope || null;
+  // storage. A new account gets a new token. With lists, a saved M3U list has
+  // one too, for data that names the film and not only its place in the list.
+  A.accountStoreScope = function (create, lists) {
+    var saved = A.creds && (A.creds.type !== 'm3u' || lists) ? savedAccount() : null;
+    return saved ? scopeOf(saved, create) : null;
+  };
+
+  // Where the subtitles saved by hand and the download counts of the active
+  // account are: {scope, old}. old is true if those saved before there were
+  // scopes are its own.
+  A.accountFiles = function (create) {
+    var saved = savedAccount();
+    if (!saved) return {scope: null, old: false};
+    return {scope: token(saved.files) || scopeOf(saved, create), old: saved.scope === undefined || saved.oldFiles === true};
   };
 
   // Playback evidence is kept per profile within the account scope.
@@ -1183,7 +1294,7 @@
 
   function seekBy(d, code) {
     if (!P.scrub || P.suspended || P.recovery || P.item.kind === 'live') return;
-    cancelAutoSubtitle();
+    pauseAutoSubtitle();
     if (!osdVisible()) showControls('p-seek');
     armHide();
     P.scrub.step(d < 0 ? -1 : 1, code);
@@ -1435,15 +1546,38 @@
     P.cancelOnlineSubtitle = null;
   }
 
-  function cancelAutoSubtitle() {
+  // Ends the automatic start of a built-in track.
+  function cancelEmbeddedStart() {
     var state = P.autoSubtitle;
     if (!state) return;
     state.observed = null;
     var job = state.job;
     state.job = null;
-    if (job && job.embedded) cancelSubtitleIndex();
-    if (job && job.cancelSearch) job.cancelSearch();
-    if (job && job.cancelDownload) job.cancelDownload();
+    if (job) cancelSubtitleIndex();
+  }
+
+  function cancelAutoSubtitle() {
+    cancelEmbeddedStart();
+    cancelPick();
+  }
+
+  // For a pause, a stall or a new start after one. What has been downloaded
+  // is not wasted: picking goes on once playback moves forward again.
+  function holdPick() {
+    var job = P.pickJob;
+    if (P.autoSubtitle) P.autoSubtitle.observed = null;
+    if (!job) return;
+    job.held = true;
+    job.observed = null;
+    if (job.run) job.run.hold();
+  }
+
+  // For a seek, which also ends a search that has spent nothing yet.
+  function pauseAutoSubtitle() {
+    cancelEmbeddedStart();
+    var job = P.pickJob;
+    if (job && job.mode === 'auto' && job.run && job.run.stage() === 'search') cancelPick();
+    else holdPick();
   }
 
   function autoEnglishEnabled() {
@@ -1455,14 +1589,23 @@
     cancelAutoSubtitle();
   }
 
+  // Whether the clock has moved forward since the first call, by time
+  // updates of a playing video. state.observed holds the first position.
+  function movedForward(state, v) {
+    var time = v.currentTime;
+    if (P.resumeAttempt || P.restartAttempt || P.advanceCheck || !restartPlayable(v) || v.ended || !isFinite(time)) { state.observed = null; return false; }
+    if (state.observed == null || time < state.observed) { state.observed = time; return false; }
+    return time - state.observed >= 0.25;
+  }
+
   function maybeAutoSubtitle(v) {
     var state = P.autoSubtitle;
-    if (!state || (!state.eligible && state.embedded == null) || state.tried || P.manualSubtitle || P.subSel !== -1 ||
-        P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;
-    var time = v.currentTime;
-    if (!restartPlayable(v) || v.ended || !isFinite(time)) { state.observed = null; return; }
-    if (state.observed == null || time < state.observed) { state.observed = time; return; }
-    if (time - state.observed < 0.25) return;
+    if (!state || state.tried || P.manualSubtitle || P.resumeAttempt || P.restartAttempt || P.advanceCheck) return;
+    if (state.saved ? P.subSel !== EXTERNAL_SUBTITLE || P.externalText !== state.saved :
+        P.subSel !== -1 || (!state.eligible && state.embedded == null)) return;
+    if (!movedForward(state, v)) return;
+    state.tried = true;
+    if (state.embedded == null) { startPick(state.saved ? 'review' : 'auto'); return; }
     var job = state.job = {}, item = P.sourceItem, request = P.loadRequest, mediaId = v.mediaId;
     function current() {
       return owned() && P.autoSubtitle === state && state.job === job && P.loadRequest === request &&
@@ -1470,41 +1613,285 @@
         !v.error && !v.ended && !v.seeking && !P.recovery && !(P.scrub && P.scrub.pending()) &&
         (!P.entry || A.alive(P.entry)) && autoEnglishEnabled();
     }
-    if (!current()) { cancelAutoSubtitle(); return; }
-    state.tried = true;
-    if (state.embedded != null) {
-      job.embedded = true;
-      selectSub(state.embedded, function (err) {
-        state.job = null;
-        if (err) return;
-        labels();
-        A.toast((state.remembered ? 'Son seçimin: ' : '') + A.langName(P.probe.subs[state.embedded].lang) + ' altyazı');
-      }, false, null, current);
+    if (!current()) { cancelEmbeddedStart(); return; }
+    selectSub(state.embedded, function (err) {
+      state.job = null;
+      if (err) return;
+      labels();
+      A.toast((state.remembered ? 'Son seçimin: ' : '') + A.langName(P.probe.subs[state.embedded].lang) + ' altyazı');
+    }, false, null, current);
+  }
+
+  // ---- picking an English subtitle (see subtitle-picker.js)
+  // P.pickJob is the selection under way: 'auto' and 'review' start by
+  // themselves, 'more' when the viewer asks. P.pick is what the subtitle list
+  // says about it: {state, why, number, of, result, text, offer}. result
+  // belongs to the captions with that text. offer waits for the viewer.
+  function cancelPick() {
+    var job = P.pickJob;
+    if (!job) return;
+    P.pickJob = null;
+    if (job.run) job.run.cancel();
+    setPick(job.before);
+  }
+
+  function setPick(pick) {
+    P.pick = pick || null;
+    refreshPick();
+  }
+
+  // Whether a selection still has its reason: the same playback, account and
+  // key, and nothing chosen by hand since.
+  function pickLive(job) {
+    var v = job.v;
+    return owned() && P.pickJob === job && P.loadRequest === job.request && P.v === v && v.mediaId === job.mediaId &&
+      P.sourceItem === job.item && !P.leaving && !P.suspended && !v.error && !v.ended && !P.recovery &&
+      (!P.entry || A.alive(P.entry)) && A.externalSubtitle.key() === job.key && A.externalSubtitle.keyVersion() === job.keyVersion &&
+      (job.mode === 'more' || !P.manualSubtitle && autoEnglishEnabled());
+  }
+  function pickReady(job) { return !job.held && !job.v.paused && !job.v.seeking && !(P.scrub && P.scrub.pending()); }
+
+  function resumePick(v) {
+    var job = P.pickJob;
+    if (!job || !job.held) return;
+    if (!pickLive(job)) { cancelPick(); return; }
+    if (!movedForward(job, v)) return;
+    job.held = false;
+    if (job.pick) applyPick(job); else job.run.resume();
+  }
+
+  // The English files at hand, saved or on screen: their ids, and the release
+  // names of those saved before ids were. A saved one without an id counts
+  // even if another has the same text, as the service can list a file twice.
+  function filesAtHand(source) {
+    var provider = A.externalSubtitle, ids = [], releases = [];
+    var files = [provider.get(P.sourceItem || P.item, true, source), provider.automatic(source)].filter(Boolean);
+    // The one on screen is mostly one of these, so without an id it is news
+    // only if its text is.
+    if (P.subSel === EXTERNAL_SUBTITLE && langIs(P.externalLanguage, 'en') &&
+        (P.externalId || !files.some(function (file) { return file.text === P.externalText; }))) files.push({id: P.externalId});
+    files.forEach(function (file) {
+      if (file.id) ids.push(file.id);
+      else releases.push(String(file.release || '').trim() ? file.release : '');
+    });
+    return {ids: ids, releases: releases};
+  }
+
+  // Whether the viewer has been told that a download may repeat such a file.
+  function mayRepeat() { return !!P.pick && P.pick.state === 'repeat' && filesAtHand(P.subtitleSource).releases.length > 0; }
+
+  // accepted: the viewer knows that a file at hand may be downloaded again.
+  function startPick(mode, accepted) {
+    cancelPick();
+    var provider = A.externalSubtitle, source = P.subtitleSource, v = P.v, key = provider.key(), baseline = null;
+    if (!A.subtitlePicker || mode !== 'review' && !key) return;
+    if (mode !== 'auto') {
+      if (P.subSel === EXTERNAL_SUBTITLE && langIs(P.externalLanguage, 'en')) baseline = {cues: P.externalCues, text: P.externalText};
+      else {
+        var saved = provider.get(P.sourceItem || P.item, true, source);
+        if (saved) baseline = {cues: A.parseSubtitleFile(saved.text), text: saved.text};
+      }
+    }
+    var spent = provider.checked(source);
+    // Files at hand need no download to be compared. Without being asked, a
+    // selection starts only when there are none.
+    var known = mode === 'more' ? filesAtHand(source) : {ids: [], releases: []};
+    // The others start on verified playback. One the viewer asks for waits for it.
+    var job = P.pickJob = {mode: mode, v: v, mediaId: v.mediaId, request: P.loadRequest, item: P.sourceItem, key: key, keyVersion: provider.keyVersion(), source: source, before: P.pick, held: mode === 'more'};
+    job.run = A.subtitlePicker.run({
+      mode: mode, duration: v.duration, baseline: baseline, spent: spent, known: known.ids, releases: known.releases, accepted: accepted,
+      limit: mode === 'more' ? provider.MAX_CHECKS : A.subtitlePicker.AUTOMATIC,
+      references: builtInTimes,
+      // The search gets the title only. Playback keeps its provider connection.
+      search: function (cb) { return provider.search(source, 'en', null, 0, cb, true); },
+      download: function (row, cb, gate) { return provider.download(row, cb, gate); },
+      reserve: function (row) { return provider.reserve(source, row); },
+      refund: function (row) { provider.refund(source, row); },
+      held: provider.heldUntil, order: provider.order,
+      live: function () { return pickLive(job); },
+      ready: function () { return pickReady(job); },
+      wait: function () { job.held = true; job.observed = null; },
+      keep: function (match) { if (mayReplace(job)) provider.saveAutomatic(source, match.row, match.text); },
+      progress: function (state, number, of) {
+        if (mode !== 'review') setPick({state: state, number: number, of: of});
+      },
+      done: function (outcome) { if (pickLive(job)) finishPick(job, outcome); }
+    });
+  }
+
+  // Whether an answer may take effect by itself. A subtitle, or Off, chosen
+  // by hand stays until the viewer takes the offer, and so does one saved by
+  // hand, one with a kept timing and an open timing preview.
+  function mayReplace(job) {
+    if (P.manualSubtitle || P.timing || !(P.subSel === -1 || P.subSel === EXTERNAL_SUBTITLE && P.externalAutomatic && !P.timingChosen)) return false;
+    var saved = job.mode === 'more' && A.externalSubtitle.get(P.sourceItem || P.item, true, job.source);
+    return !saved || !!saved.automatic;
+  }
+
+  function finishPick(job, outcome) {
+    var pick = outcome.pick;
+    if (pick && pick.row) {
+      job.pick = pick;
+      job.outcome = outcome;
+      applyPick(job);
       return;
     }
-    var provider = A.externalSubtitle, key = provider.key(), source = P.subtitleSource;
-    if (!key) { state.job = null; return; }
-    function onlineCurrent() { return current() && provider.key() === key; }
-    // The subtitle API gets metadata only. Playback keeps its provider connection.
-    job.cancelSearch = provider.search(source, 'en', null, 0, function (err, rows) {
-      if (!onlineCurrent()) return;
-      if (err || !rows.length) { state.job = null; return; }
-      var row = rows[0];
-      job.cancelDownload = provider.download(row, function (error, text, cues) {
-        if (!onlineCurrent()) return;
-        if (error) { state.job = null; return; }
-        selectSub(EXTERNAL_SUBTITLE, function (selectionError) {
-          if (!onlineCurrent()) return;
-          state.job = null;
-          if (!selectionError) {
-            P.externalLanguage = row.language;
-            P.externalText = text;
-            provider.saveAutomatic(source, row, text);
-            labels();
-          }
-        }, false, cues, onlineCurrent, true);
-      });
-    }, true);
+    P.pickJob = null;
+    if (outcome.state === 'repeat') setPick({state: 'repeat', result: pick && pick.result, text: pick && pick.text});
+    else if (pick) setPick({state: job.mode === 'more' ? 'kept' : 'match', result: pick.result, text: pick.text || P.externalText, why: outcome.why});
+    else setPick({state: outcome.state, why: outcome.why, text: job.mode === 'review' ? P.externalText : null});
+    if (job.mode === 'more' || outcome.state === 'none' && outcome.checked) announcePick(job, pickNote());
+    else if (pick) announceSuggestion(job);
+  }
+
+  function offerPick(job) {
+    P.pickJob = null;
+    setPick({state: 'offer', offer: job.pick, source: job.source, why: job.outcome.why});
+    announcePick(job, 'Daha iyi eşleşen bir altyazı bulundu. Altyazı menüsünden seçebilirsin.');
+  }
+
+  function applyPick(job) {
+    var pick = job.pick, provider = A.externalSubtitle;
+    // Asked again when the TV has answered: the viewer may have opened or
+    // kept a timing meanwhile.
+    function current() {
+      if (!pickLive(job)) return false;
+      if (!pickReady(job)) { job.held = true; job.observed = null; return false; }
+      if (!mayReplace(job)) { offerPick(job); return false; }
+      return true;
+    }
+    if (!current()) return;
+    selectSub(EXTERNAL_SUBTITLE, function (err) {
+      if (!pickLive(job)) return;
+      P.pickJob = null;
+      if (err) { setPick({state: 'none', why: 'select'}); return; }
+      P.externalLanguage = pick.row.language;
+      P.externalText = pick.text;
+      P.externalId = pick.row.id;
+      P.externalAutomatic = true;
+      provider.saveAutomatic(job.source, pick.row, pick.text);
+      labels();
+      setPick({state: job.outcome.state, result: pick.result, text: pick.text, why: job.outcome.why});
+      if (job.mode === 'more') announcePick(job, pickNote());
+      else announceSuggestion(job);
+    }, false, pick.cues, current, true);
+  }
+
+  // The list says it when it is open.
+  function announcePick(job, text) { if (P.popOpen !== 'sub' && text) A.toast(A.t(text)); }
+  function announceSuggestion(job) {
+    if (needsTiming(suggestedTiming())) announcePick(job, 'Zamanlama önerisi hazır. Altyazı menüsünden deneyebilirsin.');
+  }
+
+  function useOffer() {
+    var pick = P.pick && P.pick.offer, source = P.pick && P.pick.source;
+    if (!pick) return;
+    manualSubtitleChoice();
+    selectSub(EXTERNAL_SUBTITLE, function (err) {
+      if (err) return;
+      P.externalLanguage = pick.row.language;
+      P.externalText = pick.text;
+      P.externalId = pick.row.id;
+      P.externalAutomatic = true;
+      A.externalSubtitle.saveAutomatic(source, pick.row, pick.text);
+      setPick({state: 'match', result: pick.result, text: pick.text});
+      closePop(); labels();
+      announceSuggestion();
+    }, false, pick.cues);
+  }
+
+  // Whether the captions on screen have a timing of the viewer's choice.
+  function timingKept() { return !!(P.subOffset || P.syncUndo || P.subRate && P.subRate !== 1); }
+  // A correction one would notice.
+  function needsTiming(fix) { return !!fix && (fix.rate !== 1 || Math.abs(fix.tenths) > 3); }
+
+  // The correction the captions on screen need, until one is kept.
+  function suggestedTiming() {
+    var pick = P.pick, result = pick && pick.result;
+    if (!result || !A.subtitleTiming || P.subSel !== EXTERNAL_SUBTITLE || P.externalText !== pick.text ||
+        timingState() !== 'ready' || timingKept() || !result.tenths && result.rate === 1) return null;
+    return {state: 'match', tenths: result.tenths, rate: result.rate};
+  }
+
+  var PICK_WHY = {
+    limit: 'OpenSubtitles indirme sınırına ulaşıldı. Daha sonra yeniden dene.',
+    time: 'Denetim süresi doldu. Yeniden deneyebilirsin.',
+    error: "OpenSubtitles'a ulaşılamadı.",
+    key: 'OpenSubtitles anahtarı kabul edilmedi.',
+    storage: 'TV depolaması kullanılamıyor; indirme yapılmadı.',
+    spent: 'Bu video için otomatik indirmeler kullanıldı.',
+    select: 'Altyazı seçilemedi'
+  };
+  // What the list says about the selection, or '' for nothing.
+  function pickNote() {
+    var pick = P.pick, result = pick && pick.result;
+    if (!pick) return '';
+    if (pick.state === 'repeat') return !mayRepeat() ? '' : 'Kayıtlı altyazının numarası bilinmiyor; bu yüzden aynı dosya yeniden indirilebilir.';
+    if (pick.text && (P.subSel !== EXTERNAL_SUBTITLE || P.externalText !== pick.text)) {
+      return pick.state === 'kept' ? PICK_WHY[pick.why] || 'Kayıtlı altyazı hâlâ en iyi eşleşme.' : '';
+    }
+    if (pick.state === 'waiting') return 'Gömülü altyazı zamanlaması bekleniyor…';
+    if (pick.state === 'checking') return pick.number ? 'Altyazı zamanlaması denetleniyor… (' + pick.number + '/' + pick.of + ')' : 'Altyazı zamanlaması denetleniyor…';
+    if (pick.state === 'match') {
+      if (needsTiming(suggestedTiming())) return 'Gömülü altyazılarla eşleşiyor, ama zamanlaması ayarlanmalı.';
+      // Another timing kept by hand is the viewer's to judge.
+      return Math.abs(result.tenths - (P.subOffset || 0)) <= 3 && result.rate === (P.subRate || 1) ? 'Zamanlaması gömülü altyazılarla eşleşiyor.' : '';
+    }
+    if (pick.state === 'offer') return 'Daha iyi eşleşen bir altyazı bulundu.';
+    if (pick.state === 'mismatch') return 'Bu altyazı gömülü altyazıların zamanlamasıyla eşleşmedi.';
+    if (pick.state === 'none') return PICK_WHY[pick.why] || 'Denetlenen altyazıların hiçbiri bu videoya uymadı.';
+    if (pick.state === 'kept') return PICK_WHY[pick.why] || 'Şu anki altyazı hâlâ en iyi eşleşme.';
+    if (pick.why === 'time') return PICK_WHY.time;
+    if (pick.why === 'pending') return 'Zamanlama denetlenemedi: gömülü altyazı zamanlaması henüz yüklenmedi.';
+    if (pick.why === 'conflict') return 'Zamanlama denetlenemedi: gömülü altyazılar birbiriyle çelişiyor.';
+    return 'Zamanlama denetlenemedi: karşılaştırılacak gömülü altyazı zamanlaması yok.';
+  }
+
+  // Downloads the viewer may still ask for, 0 when there is nothing to
+  // compare with or this copy cannot be matched safely.
+  function checksLeft() {
+    var provider = A.externalSubtitle, probe = P.probe, source = P.subtitleSource;
+    if (!A.subtitlePicker || !source || !langIs(A.prefs.sub, 'en') || !provider.key() || !provider.canMatch(source)) return 0;
+    if (!probe || probe.status !== 'tamam' || !probe.subs.some(function (track) { return !track.forced; })) return 0;
+    return provider.MAX_CHECKS - provider.checked(source).length;
+  }
+
+  function checkMore() {
+    if (P.resumeAttempt || P.restartAttempt || P.advanceCheck || !restartPlayable(P.v) || P.v.ended) {
+      A.toast('Altyazılar video oynarken denetlenebilir.');
+      return;
+    }
+    startPick('more', mayRepeat());
+    if (P.pickJob && P.pick === P.pickJob.before) setPick({state: 'checking'});
+  }
+
+  // The rows of the picker in the subtitle list.
+  function pickRows(box) {
+    var note = pickNote(), fix = suggestedTiming(), asked = P.pickJob && P.pickJob.mode === 'more', left = checksLeft();
+    P.pickNote = note ? box.appendChild(A.h('div', 'opt dim pick-note', A.esc(A.t(note)))) : null;
+    if (P.pick && P.pick.offer) opt(box, false, 'Daha iyi eşleşeni kullan', '', useOffer, 'sub-check-use');
+    if (fix) {
+      // A panel that knows speeds describes them as well.
+      var about = fix.rate === 1 || A.subtitleTiming.speed ? A.subtitleTiming.describe(fix.tenths, fix.rate) : A.t('Hız düzeltmesi');
+      opt(box, false, 'Zamanlama önerisini dene', about, function () {
+        var now = suggestedTiming();
+        if (now) openTiming(now);
+      }, 'sub-check-timing', true);
+    }
+    if (asked) opt(box, false, 'Denetimi durdur', '', function () { cancelPick(); refreshPick(); }, 'sub-check');
+    else if (left > 0 && !P.pickJob) opt(box, false, mayRepeat() ? 'Yine de denetle' : 'Daha fazla denetle', 'En çok ' + left + ' indirme', checkMore, 'sub-check');
+  }
+
+  // Draws the open list again where the focus stays, or only the note while
+  // a check goes on.
+  function refreshPick() {
+    if (P.popOpen !== 'sub') return;
+    var running = P.pick && P.pick.state === 'checking' && P.pick.number > 1;
+    if (running && P.pickNote) { P.pickNote.textContent = A.t(pickNote()); return; }
+    var key = A.focus.cur && A.focus.cur.getAttribute('data-key');
+    openPop('sub');
+    var again = A.focus.byKey(key) || A.focus.byKey('sub-check') || A.focus.byKey('sub-check-use') || A.focus.byKey('sub-online');
+    if (again) A.focus.set(again);
   }
 
   function onlineSubtitles(configure, choose) {
@@ -1543,6 +1930,8 @@
           if (selectError) { showResults(P.onlineResults.rows); return; }
           P.externalLanguage = row.language;
           P.externalText = text;
+          P.externalId = row.id;
+          P.externalAutomatic = false;
           var saved = provider.save(item, row, text);
           closePop(); labels();
           A.toast(saved ? 'Altyazı indirildi ve kaydedildi' : 'Altyazı açıldı, ancak kaydedilemedi');
@@ -1642,7 +2031,15 @@
             useSavedSubtitle(savedEnglish, function (err) { if (!err) { closePop(); labels(); } });
           }, 'sub-saved-en');
         }
-        opt(box, P.subSel === EXTERNAL_SUBTITLE && (!savedEnglish || !langIs(P.externalLanguage, 'en')), 'İndirilen altyazı', A.langName(downloaded.language), function () {
+        // One Velvo found does not replace one saved by hand.
+        var found = !downloaded.automatic && langIs(downloaded.language, 'en') && A.externalSubtitle.automatic(P.subtitleSource);
+        if (found && found.text !== downloaded.text) {
+          opt(box, P.subSel === EXTERNAL_SUBTITLE && P.externalAutomatic, 'Velvo\'nun bulduğu altyazı', A.langName(found.language), function () {
+            manualSubtitleChoice();
+            useSavedSubtitle(found, function (err) { if (!err) { closePop(); labels(); } });
+          }, 'sub-saved-found');
+        } else found = null;
+        opt(box, P.subSel === EXTERNAL_SUBTITLE && (found ? !P.externalAutomatic : !savedEnglish || !langIs(P.externalLanguage, 'en')), 'İndirilen altyazı', A.langName(downloaded.language), function () {
           manualSubtitleChoice();
           useSavedSubtitle(downloaded, function (err) { if (!err) { closePop(); labels(); } });
         }, 'sub-saved');
@@ -1651,6 +2048,7 @@
       opt(box, false, hasOnlineSelection ? 'Başka sonuç seç' : 'İnternette altyazı bul', '', function () {
         onlineSubtitles(false, hasOnlineSelection);
       }, 'sub-online');
+      if (P.item.kind !== 'live') pickRows(box);
       if (subs.length || downloaded || P.subSel === EXTERNAL_SUBTITLE) {
         box.appendChild(A.h('div', 'ph2', 'Ayarlar · ◀ ▶ ile değiştir'));
         adjRow(box, 'Boyut', function () { return nameOf(A.SUB_SIZES, A.prefs.subSize); }, function (d) {
@@ -1682,16 +2080,17 @@
     var state = timingState(), ready = state === 'ready';
     var reason = {off: 'Önce bir altyazı seç.', native: 'Bu altyazıyı TV çiziyor; Velvo zamanlamasını değiştiremez.',
       reconnecting: 'Bağlantı yenilenince ayarlanabilir.'}[state];
-    var row = opt(box, false, 'Altyazı zamanlaması', ready ? A.subtitleTiming.describe(P.subOffset) : 'Kullanılamıyor', function () {
+    var row = opt(box, false, 'Altyazı zamanlaması', ready ? A.subtitleTiming.offset(P.subOffset, P.subRate) : 'Kullanılamıyor', function () {
       if (timingState() === 'ready') { openTiming(); return; }
       // Drawn again in case the reason has changed since.
       if (timingState() !== state) { openPop('sub'); A.focus.set(A.focus.byKey('sub-timing')); return; }
       A.toast(A.t(reason));
       if (state === 'off') A.focus.set(A.focus.byKey('ps0') || A.focus.byKey('sub-saved') || A.focus.byKey('sub-online'));
     }, 'sub-timing', ready);
-    if (ready) return;
-    row.classList.add('unavailable');
-    row.appendChild(A.h('div', 'opt-note', A.esc(A.t(reason))));
+    var note = ready ? A.subtitleTiming.speed(P.subRate) : A.t(reason);
+    if (!note) return;
+    row.classList.add(ready ? 'noted' : 'unavailable');
+    row.appendChild(A.h('div', 'opt-note' + (ready ? ' nt' : ''), A.esc(note)));
   }
 
   // ◀ ▶ ile değer değiştiren satır (listede kalır, kapanmaz)
@@ -1938,6 +2337,9 @@
     P.externalCues = null;
     P.externalLanguage = null;
     P.externalText = null;
+    P.externalId = null;
+    P.externalAutomatic = false;
+    P.pick = null;
     P.onlineResults = null;
     clearPlaybackRetry();
     stopSubOverlay();
@@ -1949,7 +2351,9 @@
     P.subRequest = (P.subRequest || 0) + 1;
     P.offsetTrack = null;
     P.subOffset = 0;
+    P.subRate = 1;
     P.syncUndo = null;
+    P.timingChosen = false;
     P.leaving = false;
     P.startingMedia = true;
     P.resumeDone = false;
@@ -2153,6 +2557,7 @@
       playbackReady();
       // A pending restart's active time runs again once playback does.
       if (active() && P.restartAttempt && restartPlayable(v)) restartRun(P.restartAttempt);
+      if (active()) holdPick();
     }, false);
     v.addEventListener('seeked', function () {
       if (!active()) return;
@@ -2166,13 +2571,13 @@
     }, false);
     v.addEventListener('waiting', function () {
       if (!active()) return;
-      if (P.autoSubtitle) P.autoSubtitle.observed = null;
+      holdPick();
       if (P.restartAttempt) restartSuspend(P.restartAttempt);
       if (!P.recovery || !P.recovery.active) P.spin.classList.remove('hidden');
     }, false);
     v.addEventListener('pause', function () {
       if (!active()) return;
-      if (P.autoSubtitle) P.autoSubtitle.observed = null;
+      holdPick();
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
       if (P.restartAttempt) {
         P.restartAttempt.observed = null;
@@ -2185,11 +2590,12 @@
     }, false);
     v.addEventListener('play', function () {
       if (!active()) return;
+      holdPick(); // the pause before it may not have been announced
       P.pauseIcon.classList.add('hidden'); labels();
     }, false);
     v.addEventListener('seeking', function () {
       if (!active()) return;
-      cancelAutoSubtitle();
+      pauseAutoSubtitle();
       // A seek is not playback. Advancement needs two samples after it.
       if (P.resumeAttempt) P.resumeAttempt.observed = null;
       if (P.restartAttempt) {
@@ -2243,6 +2649,7 @@
       // Some media reports its size only after the clock has advanced.
       if (P.sizeWanted && !P.resumeAttempt && !P.restartAttempt && !P.advanceCheck && restartPlayable(v)) readDecoded(v);
       maybeAutoSubtitle(v);
+      resumePick(v);
       if (v.paused || v.seeking || v.error || P.recovery || !P.retryCount) return;
       if (P.retryHealthySince == null) P.retryHealthySince = v.currentTime;
       if (v.currentTime - P.retryHealthySince >= 30) P.retryCount = 0;
