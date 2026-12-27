@@ -267,7 +267,12 @@ var App = (function () {
       var l = this.list(), idx = -1;
       for (var i = 0; i < l.length; i++) if (l[i].type === item.type && String(l[i].id) === String(item.id)) idx = i;
       if (idx >= 0) l.splice(idx, 1);
-      else l.unshift({ type: item.type, id: item.id, title: item.title, poster: item.poster, year: item.year, rating: item.rating, badges: item.badges || [] });
+      else {
+        var saved = { type: item.type, id: item.id, title: item.title, poster: item.poster, year: item.year, rating: item.rating, badges: item.badges || [] };
+        var evidence = A.externalSubtitle && A.externalSubtitle.favoriteEvidence && A.externalSubtitle.favoriteEvidence(item);
+        if (evidence) saved.subtitleFavorite = evidence;
+        l.unshift(saved);
+      }
       A.store.set(A.pk('sahne_fav'), l);
       return idx < 0;
     }

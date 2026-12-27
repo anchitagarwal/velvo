@@ -183,6 +183,11 @@
     return A.fc(e, key, function () { A.openItem(it); });
   }
 
+  function favoriteCard(item, small) {
+    var favorite = A.extend({}, item, {subtitleHistory: item.subtitleFavorite || null});
+    return posterCard(favorite, 'fav-' + item.type + item.id, small);
+  }
+
   function removeFromContinue(key) {
     if (!A.progress.hideFromContinue(key)) {
       A.toast('Could not update Continue Watching');
@@ -235,7 +240,7 @@
       A.lazy();
     });
     remove.setAttribute('aria-label', 'Remove from Continue Watching');
-    var saved = { type: c.type, id: c.id, title: c.title, poster: c.poster, year: c.year, rating: c.rating, badges: c.badges };
+    var saved = A.extend({}, c, {subtitleHistory: c.subtitleHistory || null});
     var heart = A.fc(h('span', 'cw-fav'), key + '-fav', function () {
       var on = A.fav.toggle(saved);
       showSaved(on);
@@ -633,7 +638,7 @@
         });
         var bInfo = A.fc(h('span', 'btn', A.icon.info + 'Detaylar'), 'hero-info', function () { A.openItem(it); });
         var bFav = hero.fav = A.fc(h('span', 'btn round' + (fav ? ' on' : ''), fav ? A.icon.heartFill : A.icon.heart), 'hero-fav', function () {
-          var on = A.fav.toggle(it);
+          var on = A.fav.toggle(A.extend({}, it, {listing: listingOf(it, it.id)}));
           bFav.innerHTML = on ? A.icon.heartFill : A.icon.heart;
           bFav.classList.toggle('on', on);
           A.toast(on ? 'Listeme eklendi' : 'Listemden çıkarıldı');
@@ -681,7 +686,7 @@
         if (focusedKey && focusedKey.indexOf('hero-') === 0) F.set(F.byKey(focusedKey), { noScroll: true });
       }
 
-      function favCard(f) { return posterCard(f, 'fav-' + f.type + f.id, false); }
+      function favCard(f) { return favoriteCard(f, false); }
 
       // Update My List in place after a Continue Watching heart changes it.
       // Existing cards are reused so the row keeps its remembered tile.
@@ -990,7 +995,7 @@
         // The saved place stays until the player sees the new start advance.
         if (resumable) btns.appendChild(btn(A.icon.replay, 'Baştan izle', 'd-restart', function () { A.playMovie(it, false, p.pickedCopy, conflict, found.imdb); }));
         if (i.youtube_trailer) btns.appendChild(trailerBtn(i.youtube_trailer));
-        btns.appendChild(favBtn(it));
+        btns.appendChild(favBtn(A.extend({}, it, {subtitleDetailsConflict: conflict})));
         addRemoveButton(btns, 'm' + it.id);
         anchorActions(btns);
         var source = movieResumeSource(it, resumeAt, p.pickedCopy);
@@ -1036,7 +1041,9 @@
           btns.appendChild(btn(A.icon.play, 'İzle · ' + first.season + '. Sezon ' + first.num + '. Bölüm', 'd-play', function () { A.playSeries(s, first.id, false, d); }, 'acc'));
         }
         if (info.youtube_trailer) btns.appendChild(trailerBtn(info.youtube_trailer));
-        btns.appendChild(favBtn(s));
+        var found = {};
+        var conflict = A.movieRatings && A.movieRatings.detailsConflict && A.movieRatings.detailsConflict(s.listing, d, found);
+        btns.appendChild(favBtn(A.extend({}, s, {subtitleDetailsImdb: found.imdb, subtitleDetailsConflict: conflict})));
         addRemoveButton(btns, 's' + s.id);
         anchorActions(btns);
         var target = cont || first;
@@ -1666,7 +1673,7 @@
         '<h1 class="t-l" style="margin:60px 0 30px">Listem</h1><div class="grid"></div></div></div>';
       var grid = A.$('.grid', el);
       if (!favs.length) grid.innerHTML = '<div class="empty">Listen boş. Bir film ya da dizinin detayında kalp düğmesine basarak ekleyebilirsin.</div>';
-      favs.forEach(function (f) { grid.appendChild(posterCard(f, 'fav-' + f.type + f.id, true)); });
+      favs.forEach(function (f) { grid.appendChild(favoriteCard(f, true)); });
     }
   };
 

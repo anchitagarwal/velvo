@@ -176,32 +176,37 @@
       conflict:clean.yearConflict || !!(cleanedYear && year && cleanedYear !== year)};
   }
 
-  function automaticTarget(item) {
-    var listing = item.listing || {}, series = item.kind === 'series';
-    if (item.subtitleUnverified || item.detailsConflict || item.subtitleDetailsConflict ||
-        item.imdbConflict || item.yearConflict || listing.imdbConflict || listing.yearConflict) return null;
-    // Continue Watching has already lost the original provider records.
-    // Legacy, conflicting or out-of-account history cannot supply them.
+  function automaticTarget(item, parentOnly) {
+    // Continue Watching and My List reopen saved display data. Only scoped
+    // evidence from the earlier record can supply the missing identity.
     var history = item.subtitleHistory;
     if (history !== undefined && (!history || !history.scope || !A.accountStoreScope ||
         history.scope !== A.accountStoreScope(false))) return null;
+    var favorite = history && history.name ? history : null;
+    // My List's display fields can come from Details. Use the earlier
+    // verified identity to check the current Details instead.
+    var listing = favorite ? {} : item.listing || {}, series = item.kind === 'series';
+    if (item.subtitleUnverified || item.detailsConflict || item.subtitleDetailsConflict ||
+        item.imdbConflict || item.yearConflict || listing.imdbConflict || listing.yearConflict) return null;
     var ids = [item.subtitleDetailsImdb, listing.versionImdb, listing.imdbId, history && history.imdb];
     if (!series) ids.push(item.versionImdb, item.imdbId);
     ids = ids.map(imdbNumber).filter(Boolean);
     var imdb = ids[0] || '';
     if (ids.some(function (id) { return id !== imdb; })) return null;
-    if (series && (listing.seriesPart || !imdb || item.season == null || !(+item.season >= 0) || !(+item.epNum > 0))) return null;
+    if (series && (listing.seriesPart || !imdb ||
+        (!parentOnly && (item.season == null || !(+item.season >= 0) || !(+item.epNum > 0))))) return null;
     var primary = series ? {title:String(item.title || '').trim(), name:titleKey(item.title)} : movieName(item.title);
     var title = primary.title, name = primary.name;
     var detailsNames = item.subtitleDetailsTitles || [];
     var cuts = [A.subtitleRelease.cut(item), A.subtitleRelease.cut(listing), history && history.cut];
     detailsNames.forEach(function (text) { cuts.push(A.subtitleRelease.cut({title:text})); });
     var cut = A.subtitleRelease.agreedCut(cuts);
-    if (cut === null || !name || /:\/\/|^www\.|\\/i.test(title)) return null;
-    var years = [];
+    if (cut === null || !name || /:\/\/|^www\.|\\/i.test(title) ||
+        (favorite && (name !== favorite.name || (!series && cut !== favorite.cut)))) return null;
+    var years = [], listedId = '';
     if (!series) {
       var names = [primary, movieName(listing.title)].concat(detailsNames.map(movieName));
-      var listedId = imdbNumber(listing.versionImdb) || imdbNumber(listing.imdbId);
+      listedId = favorite ? imdbNumber(favorite.listedImdb) : imdbNumber(listing.versionImdb) || imdbNumber(listing.imdbId);
       // A different title needs independent ID evidence from both sides.
       var matchingIds = listedId && listedId === imdbNumber(item.subtitleDetailsImdb === undefined ? item.imdbId : item.subtitleDetailsImdb);
       if (names.some(function (entry) { return entry.conflict || (entry.name && entry.name !== name && !matchingIds); })) return null;
@@ -212,7 +217,7 @@
     if ((!imdb && !year) || years.some(function (value) { return value !== year; })) return null;
     var key = JSON.stringify([item.kind, String(item.id), item.ext || '', name, year, imdb, cut,
       series ? String(item.seriesId || '') : '', series ? +item.season : 0, series ? +item.epNum : 0]);
-    return {key:key, imdb:imdb, title:title, name:name, year:year, cut:cut};
+    return {key:key, imdb:imdb, title:title, name:name, year:year, cut:cut, listedImdb:listedId};
   }
 
   // The metadata search uses feature identity and named cuts because it
@@ -237,6 +242,12 @@
     key: function () { return A.store.get(KEY_NAME, ''); },
     saveKey: function (key) { A.store.set(KEY_NAME, key); },
     canMatch: function (item) { return !!automaticTarget(item); },
+    favoriteEvidence: function (item) {
+      var source = A.extend({}, item, {kind:item.type, epTitle:''});
+      var target = automaticTarget(source, true);
+      var scope = target && A.accountStoreScope && A.accountStoreScope(true);
+      return scope ? {scope:scope, imdb:target.imdb, year:target.year, cut:target.cut, name:target.name, listedImdb:target.listedImdb} : null;
+    },
     historyEvidence: function (item) {
       // Episode release evidence belongs to the episode loaded from Details.
       var target = automaticTarget(item.kind === 'series' ? A.extend({}, item, {epTitle:''}) : item);
