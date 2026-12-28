@@ -30,12 +30,16 @@ const {randomBytes} = require('crypto');
 const {createFrameCapture} = require('./frame-capture');
 
 const PART = 256 * 1024;              // bytes of video in one message, before base64
-const ANSWER_MS = 10000;              // how long an answer waits to be collected
+const ANSWER_MS = 10000;              // how long an answer waits to be collected and confirmed
 const CLAIM_MS = 15000;               // how long a capture from opening, or an index after a break, waits for its arm
 
 function tell(message, response) {
   try { message.respond(Object.assign({returnValue:true}, response)); } catch (_) { /* the app is gone */ }
 }
+
+// Why this relay can give pictures or not, in fixed words (proofOf in
+// vod-relay.js). With what the app is told when it arms, for diagnosis.
+function proof({relay}) { return relay.proof ? {proof:relay.proof()} : {}; }
 
 function install(session) {
   const holder = {capture:null, reason:null, onEnd:null};
@@ -77,6 +81,13 @@ function attach(session) {
   holder.claim = () => { clearTimeout(timer); holder.onEnd = null; };
 }
 
+// A clock that no one sets, in milliseconds.
+function now() { const t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; }
+
+// Asked for every part and the confirmation, since a timer may be late itself.
+// More time left than there ever was means that the clock went back.
+function expired({until}) { const left = until - now(); return !(left > 0 && left <= ANSWER_MS); }
+
 function release(frames) {
   if (!frames.answer) return;
   clearTimeout(frames.answer.timer);
@@ -95,7 +106,7 @@ function arm(session, message) {
   else if (!holder || holder.reason === 'stopped' || holder.reason === 'reset') holder = install(session);
   if (holder.reason) {
     forgetIndex(session);
-    tell(message, {returnValue:false, errorText:'Frames unavailable', reason:holder.reason});
+    tell(message, Object.assign({returnValue:false, errorText:'Frames unavailable', reason:holder.reason}, proof(session)));
     return;
   }
   const frames = session.frames = {token:message.uniqueToken, id:randomBytes(16).toString('hex'), holder, answer:null, canceled:false, replaced:false};
@@ -105,7 +116,7 @@ function arm(session, message) {
     if (reason === 'reset') lapse(session, frames.token); else if (!frames.replaced) forgetIndex(session);
     if (!frames.canceled) tell(message, {event:'end', reason});
   };
-  tell(message, {event:'armed', arm:frames.id});
+  tell(message, Object.assign({event:'armed', arm:frames.id}, proof(session)));
 }
 
 // The subscription with this token is over.
@@ -136,6 +147,7 @@ function frame(session, message) {
   const frames = session && session.frames, {arm:id, id:request, seconds, part, drop, confirm} = message.payload;
   const miss = reason => tell(message, {status:'miss', id:request, reason});
   if (!frames || typeof id !== 'string' || id !== frames.id || !Number.isSafeInteger(request) || request < 1) { miss('stale'); return; }
+  if (frames.answer && expired(frames.answer)) release(frames);
   if (seconds === undefined) {
     const answer = frames.answer;
     if (!answer || answer.id !== request) { miss('stale'); return; }
@@ -155,7 +167,8 @@ function frame(session, message) {
   let found;
   try { found = frames.holder.capture.take(seconds); } catch (_) { found = {reason:'error'}; }
   if (found.reason) { miss(found.reason); return; }
-  const answer = frames.answer = {id:request, data:found.data, parts:Math.ceil(found.data.length / PART), next:0, timer:null};
+  const answer = frames.answer = {id:request, data:found.data, parts:Math.ceil(found.data.length / PART), next:0, timer:null, until:now() + ANSWER_MS};
+  // The timer is there to let go of the video if nobody asks again.
   answer.timer = setTimeout(() => { if (frames.answer === answer) release(frames); }, ANSWER_MS);
   if (answer.timer.unref) answer.timer.unref();
   sendPart(message, frames, {codec:found.codec, description:found.description.toString('base64'), width:found.width, height:found.height,

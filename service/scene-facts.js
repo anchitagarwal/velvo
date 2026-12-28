@@ -10,6 +10,8 @@ const https = require('https');
 
 const APP = 'io.github.ftanborn.velvo';
 const TIMEOUT = 20000, BODY_MAX = 160 * 1024, REPLY_MAX = 64 * 1024;
+const QWEN_WAIT = 35000; // 30 s for the Mac job plus time for TLS and the transfer
+const QWEN_BINDING = /^[a-f0-9]{8,32}(?:\.\d+)?:(wikidata:)?qwen3vl-2b-4bit\.[a-f0-9]{12}$/;
 const PATHS = {pair: '/v1/pair', status: '/v1/status', facts: '/v1/facts'};
 const FIELDS = {pair: ['v', 'code'], status: ['v'], facts: ['v', 'language', 'work', 'scene', 'consent', 'dialogue', 'frame']};
 const NAME = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -54,14 +56,18 @@ function read(payload) {
   // CA from the viewer only that one counts, for this connection only.
   const options = {host, port, path: PATHS[action], method: 'POST', headers, agent: false, servername: name, rejectUnauthorized: true, minVersion: 'TLSv1.2'};
   if (root) options.ca = root;
-  return {action, data, options};
+  const qwen = action === 'facts' && QWEN_BINDING.exec(binding), consent = body.consent;
+  const qwenPicture = !!(qwen && typeof body.frame === 'string' && body.frame && plain(consent) &&
+    consent.disclosure === binding && consent.frame === true &&
+    (qwen[1] ? consent.wikidata === true && consent.research === true : consent.local === true));
+  return {action, data, options, qwenPicture};
 }
 
 const UNVERIFIED = /^(?:ERR_TLS|ERR_SSL|ERR_OSSL|CERT_|DEPTH_ZERO|SELF_SIGNED|UNABLE_TO_|INVALID_|PATH_LENGTH|HOSTNAME_|EPROTO)/;
 
 // request is https.request, or in tests one that leads the fixed private
 // address to this machine. It never changes how a certificate is checked.
-function create(request = https.request, timeout = TIMEOUT) {
+function create(request = https.request, timeout) {
   let current = null;
 
   function finish(session, answer) {
@@ -104,7 +110,8 @@ function create(request = https.request, timeout = TIMEOUT) {
     }
     if (current) fail(current, 'busy'); // replaced
     const session = current = {token: message.uniqueToken, message, outgoing: null, timer: null, done: false};
-    session.timer = setTimeout(() => fail(session, 'timeout'), timeout);
+    const limit = wanted.qwenPicture ? QWEN_WAIT : TIMEOUT;
+    session.timer = setTimeout(() => fail(session, 'timeout'), timeout === undefined ? limit : timeout);
     try {
       const outgoing = session.outgoing = request(wanted.options);
       outgoing.on('error', error => fail(session, UNVERIFIED.test(error.code || '') ? 'certificate' : 'offline'));

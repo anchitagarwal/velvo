@@ -5,7 +5,7 @@
 //    relay as fast as it goes, without and with the capture, and reports its
 //    peak memory, longest event loop pause and speed. The same as MP4, as MP4
 //    with its index at the end, read as a player does (the index first), and as
-//    MKV.
+//    MKV. The same for one answer of an origin that sends no ETag.
 // 2. Measured: one answer of the largest size, of an MP4 and of an MKV.
 // 3. Simulated: how often the paused picture is still there when the player
 //    has read so many seconds ahead. No player is involved.
@@ -25,10 +25,10 @@ const {mkv} = require('../../tests/mkv-video-fixture.cjs');
 
 const MIB = 1048576, noise = Buffer.alloc(8 * MIB, 0x5a);
 // A film of so many megabits a second: a quarter of each group is its first picture.
-function film(megabits, seconds, gop, {make = movie, tail = false} = {}) {
+function film(megabits, seconds, gop, {make = movie, tail = false, pad = 0} = {}) {
   const group = megabits * 125000 * gop / FPS;
   const size = item => Math.floor(item.key ? group / 4 : group * 3 / 4 / (gop - 1));
-  return make({...(tail ? {tail} : {}), gops:Math.ceil(seconds * FPS / gop), gop, sizes:[16, 1], sample(item) {
+  return make({...(tail ? {tail} : {}), ...(pad ? {pad} : {}), gops:Math.ceil(seconds * FPS / gop), gop, sizes:[16, 1], sample(item) {
     return unit(Buffer.concat([sliceHead(item.key ? 5 : 1), noise.subarray(0, size(item))]));
   }});
 }
@@ -49,12 +49,12 @@ async function child(mode, address, bytes, ranges) {
 }
 
 async function main() {
-  const kinds = [['MP4', {}], ['MP4, index at the end', {tail:true}], ['MKV', {make:mkv}]];
+  const kinds = [['MP4', {}], ['MP4, index at the end', {tail:true}], ['MKV', {make:mkv}], ['MP4, no tag', {pad:96000, plain:true}], ['MKV, no tag', {make:mkv, plain:true}]];
   for (const [megabits, seconds, kind, how] of [[4, 120], [40, 60]].flatMap(size => kinds.map(one => [...size, ...one]))) {
     const made = film(megabits, seconds, 48, how), ranges = how.tail ? `0-${made.media.start + 65535},${made.moov.start}-,${made.media.start}-${made.media.end - 1}` : '0-', server = http.createServer((req, res) => {
       if (req.url === '/movie') { res.writeHead(302, {Location:'/signed'}).end(); return; }
       const [, a, b] = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range), end = b ? +b : made.file.length - 1;
-      res.writeHead(206, {'Content-Range':`bytes ${a}-${end}/${made.file.length}`, 'Content-Length':end - a + 1, ETag:'"film"'});
+      res.writeHead(206, {'Content-Range':`bytes ${a}-${end}/${made.file.length}`, 'Content-Length':end - a + 1, ...(how.plain ? {} : {ETag:'"film"'})});
       res.end(made.file.subarray(+a, end + 1));
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

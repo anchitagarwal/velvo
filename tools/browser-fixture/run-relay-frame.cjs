@@ -11,12 +11,14 @@
 // Chrome can reach only the relays and this harness. Clips and the browser
 // profile live in temporary folders of their own and are deleted. Prints
 // counts, bytes and milliseconds. Needs ffmpeg with libx264 and Chrome.
-// Usage: node tools/browser-fixture/run-relay-frame.cjs [regular|mkv]
+// Usage: node tools/browser-fixture/run-relay-frame.cjs [regular|mkv|answer]
 // regular: only the MP4 files whose index is not at their front.
 // mkv: only the part about Matroska.
+// answer: only origins without a strong ETag, where one answer is the proof.
 'use strict';
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
+const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -51,7 +53,7 @@ const {loadService} = require('../../tests/luna-fixture.cjs');
 const {clip, readNumber, listen, relayPorts, poolOf} = require('./clips.cjs');
 
 const part = process.argv[2] || 'all';
-assert.ok(['all', 'regular', 'mkv'].includes(part), 'regular, mkv or nothing');
+assert.ok(['all', 'regular', 'mkv', 'answer'].includes(part), 'regular, mkv, answer or nothing');
 let opening = Promise.resolve();
 const median = list => list.length ? list.slice().sort((a, b) => a - b)[list.length >> 1] : null;
 const round = (n, digits = 1) => n === null ? null : +n.toFixed(digits);
@@ -65,7 +67,8 @@ function difference(file, number, jpeg, width, height) {
 
 // ---- one origin for all clips: /movie/name redirects to one address for each
 // name, or for one ending in _signed to a new address every time. One ending in
-// _weak has no strong ETag. One ending in _swap changes a byte of its index
+// _weak has no strong ETag, and one with _none has none at all. One ending in
+// _drop breaks off its first answer, a quarter into the file. One ending in _swap changes a byte of its index
 // for every answer after log.swap was set, under the same address and tag.
 // sent counts what was read from the clip's file, which is more than the relay
 // has received. What the relay's own socket took is counted by the capture, and
@@ -74,19 +77,19 @@ function difference(file, number, jpeg, width, height) {
 
 async function serve(files) {
   const reads = {}, server = http.createServer((req, res) => {
-    const [, kind, name] = /^\/(movie|signed)\/(\w+)/.exec(req.url), log = reads[name] = reads[name] || {ranges:[], answers:[], sent:0, broken:false, swap:null};
+    const [, kind, name] = /^\/(movie|signed)\/(\w+)/.exec(req.url), log = reads[name] = reads[name] || {ranges:[], answers:[], sent:0, canceled:0, broken:false, swap:null};
     if (kind === 'movie') { res.writeHead(302, {Location:'/signed/' + name + '?token=' + (/_signed$/.test(name) ? Math.random().toString(36).slice(2) : 'one')}).end(); return; }
     const file = files[name.replace(/_.*/, '')], size = fs.statSync(file).size;
     const [, a, b] = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range), end = b ? +b : size - 1;
     log.ranges.push([+a, end]);
-    res.writeHead(206, {'Content-Range':`bytes ${a}-${end}/${size}`, 'Content-Length':end - a + 1, ETag:(/_weak$/.test(name) ? 'W/' : '') + '"' + name + '"'});
+    res.writeHead(206, {'Content-Range':`bytes ${a}-${end}/${size}`, 'Content-Length':end - a + 1, ...(/_none/.test(name) ? {} : {ETag:(/_weak/.test(name) ? 'W/' : '') + '"' + name + '"'})});
     // Breaks off once, at the same place: an eighth into the file.
-    const cut = /_cut$/.test(name) && !log.broken && +a > 0 && +a < size >> 3;
+    const dropped = /_drop$/.test(name) && !log.broken && +a === 0, cut = dropped || /_cut$/.test(name) && !log.broken && +a > 0 && +a < size >> 3;
     if (cut) log.broken = true;
     // Of each answer: how much was read for it, and whether that was all.
     const answer = {from:+a, end, read:0, whole:false};
     log.answers.push(answer);
-    const stream = fs.createReadStream(file, {start:+a, end:cut ? size >> 3 : end});
+    const stream = fs.createReadStream(file, {start:+a, end:cut ? size >> (dropped ? 2 : 3) : end});
     stream.on('data', part => {
       const at = log.swap === null ? -1 : log.swap - answer.from - answer.read;
       if (at >= 0 && at < part.length) part[at] ^= 1;
@@ -95,9 +98,9 @@ async function serve(files) {
     });
     if (cut) stream.on('end', () => setTimeout(() => res.destroy(), 100));
     stream.pipe(res, {end:!cut});
-    res.on('close', () => stream.destroy());
+    res.on('close', () => { if (!res.writableFinished) log.canceled++; stream.destroy(); });
   });
-  return {server, port:await listen(server), of:name => reads[name] || {ranges:[], answers:[], sent:0}};
+  return {server, port:await listen(server), of:name => reads[name] || {ranges:[], answers:[], sent:0, canceled:0}};
 }
 
 const pages = new Set(), services = [];
@@ -224,6 +227,26 @@ function answered(name, file, answer, fps, wanted = null) {
   if (wanted === 'held') assert.deepEqual([got, hit], [0, false], say);
   return row;
 }
+// The same without a look at places in the file: all the service hands out for a
+// time, against the packets ffprobe reads from the clip. Number, sizes, times
+// and the MD5 of each, from an IDR picture to the one on screen, in the order
+// they are decoded.
+const hashed = new Map();
+function exact(name, file, answer, time, fps, slack) {
+  if (!hashed.has(file)) hashed.set(file, JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_data_hash', 'md5', '-show_entries', 'packet=pts_time,size,flags,data_hash', '-of', 'json', file], {maxBuffer:1 << 26})).packets
+    .map(row => ({time:+row.pts_time, size:+row.size, key:row.flags.includes('K'), hash:row.data_hash.replace(/^MD5:/i, '').toLowerCase()})));
+  const packets = hashed.get(file), shown = packets.slice().sort((a, b) => a.time - b.time)[Math.floor(time * fps + 1e-6)], last = packets.indexOf(shown);
+  let first = last, at = 0;
+  while (!packets[first].key) first--;
+  assert.equal(answer.units.length, last - first + 1, name + ': packets');
+  answer.units.forEach((item, i) => {
+    const packet = packets[first + i], hash = createHash('md5').update(answer.data.subarray(at, at += item.size)).digest('hex');
+    assert.deepEqual([item.size, hash, item.key], [packet.size, packet.hash, i === 0], `${name}: packet ${i}`);
+    assert.ok(Math.abs(item.stamp / 1e6 - packet.time) <= slack, `${name}: the time of packet ${i}`);
+  });
+  assert.ok(Math.abs(answer.target / 1e6 - shown.time) <= slack);
+  return answer.units.length;
+}
 const totals = log => ({requests:log.ranges.length, bytes:log.sent});
 const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
 
@@ -255,6 +278,9 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
     remux('heavymkv', 'heavy', '-an');
     remux('aacmkv', 'short');
     remux('beforemkv', 'short', '-avoid_negative_ts', 'disabled');
+    // An index longer than what the relay reads first, as that of any long film.
+    files.padded = path.join(folder, 'padded.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-i', files.steady, '-map', '0', '-c', 'copy', '-movflags', '+faststart', '-metadata', 'comment=' + 'x'.repeat(96000), files.padded]);
     print('clips', Object.fromEntries(Object.entries(files).map(([name, file]) => [name, fs.statSync(file).size])));
     origin = await serve(files);
     const url = name => `http://127.0.0.1:${origin.port}/movie/${name}`;
@@ -262,10 +288,12 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
 
     // ---- 1. The same viewing with and without: eight pauses, to the end.
     const pauses = [0.4, 3.1, 7.77, 12.2, 17.05, 22.6, 28.9, 35.3];
-    async function viewing(mode, film = 'steady') {
-      const mkv = film === 'steadymkv', app = await start(), name = film + '_' + mode, on = mode === 'on', port = app.own[0], lead = [], read = [], sweep = {}, upstream = [];
+    // tag: none or weak. Then all of it has to be one answer of the origin.
+    async function viewing(mode, film = 'steady', tag = null) {
+      const mkv = film === 'steadymkv', app = await start(), name = film + (tag ? '_' + tag : '') + '_' + mode, on = mode === 'on', port = app.own[0], lead = [], read = [], sweep = {}, upstream = [];
       try {
         const {capture} = await app.open(url(name), {keep:on, arm:on, container:mkv ? 'mkv' : 'mp4'}), cost = lates[lates.length - 1], rows = [];
+        let packets = 0;
         const apart = [];                 // pictures between ours and the last one Chrome says it presented
         for (const at of pauses) {
           const pause = await app.page.evaluate(`__pauseAt(${at})`);
@@ -276,10 +304,14 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
             // What the player read before the end of the file told where the
             // video is cannot be had, and it does not read it again.
             let hit;
-            if (film === 'late') {
-              rows.push(answered(at < 4 ? 'late, before 4 s' : 'late', files.late, answer, 24, at < 4 ? null : 'fresh'));
+            // The same for the first group, of 2 s, after an index that ends in
+            // the middle of what the player gets at once.
+            if (film === 'late' || film === 'padded') {
+              const early = at < (film === 'late' ? 4 : 2);
+              rows.push(answered(film + (early ? ', the first seconds' : '') + (tag ? ', no strong tag' : ''), files[film], answer, 24, early ? null : 'fresh'));
               hit = rows[rows.length - 1].hit && results.hits[results.hits.length - 1];
             } else hit = due(film, files[film], answer, 24, compare, mkv, capture());
+            if (tag && hit) packets += exact(film, files[film], capture().take(answer.time), answer.time, 24, mkv ? 0.00051 : 0.000002);
             upstream.push(origin.of(name).ranges.length - before);
             if (hit && pause.shown !== null) apart.push(Math.round(pause.shown * 24) - hit.number);
             lead.push(round(state.ahead));
@@ -293,42 +325,50 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
         const state = await app.page.evaluate('__state()'), player = app.page.loopbackTraffic(port), log = origin.of(name);
         assert.equal(state.error, null);
         assert.equal(state.extra, 0);
-        const out = {origin:totals(log), player:{requests:player.requests, bytes:player.bytes}, stalls:state.stalls, dropped:state.dropped, frames:state.frames};
+        if (tag) assert.equal(log.ranges.length, 1, 'one answer');
+        const out = {origin:{...totals(log), canceled:log.canceled}, player:{requests:player.requests, bytes:player.bytes, canceled:app.page.loopbackCanceled(port)}, stalls:state.stalls, dropped:state.dropped, frames:state.frames};
         if (on) {
           const stats = capture().stats();
           Object.assign(out, {bufferedAheadSeconds:lead, originReadSocketTookChromeReportedMiB:read, presentedByChromeMinusOurs:apart, everyMillisecond:sweep, newRequestsDuringCapture:upstream,
             socketTook:stats.bytes, videoKept:stats.keptBytes, evicted:stats.evicted, calls:stats.calls, cpuMs:round(stats.cpuMs), maxMs:round(stats.maxMs, 2), limited:stats.limited,
             maxMemory:stats.maxMemory, largestMessage:Math.max(...app.service.log.map(entry => entry.bytes))},
-          film === 'late' ? {lateIndex:{pieces:cost.pieces, ms:round(cost.ms, 2), maxMs:round(cost.maxMs, 2)}, pauses:rows} : {});
-          // Late pause: all has been delivered, no traffic is left to wait for.
-          await app.page.evaluate('__seek(39.2)');
-          const quiet = totals(origin.of(name));
-          await app.page.evaluate('__stop()');
-          await app.page.waitFor('__arm()');
-          check('late arm, no traffic', files[film], await app.page.evaluate('__capture()'), constant(24));
-          assert.equal(results.answers.pop().hit, false, 'nothing was kept for an arm that came too late');
-          assert.deepEqual(totals(origin.of(name)), quiet, 'and nothing was fetched for it');
-          assert.equal(captures.length && captures.filter(item => item.stats().active).length, 1);
+          film === 'late' ? {lateIndex:{pieces:cost.pieces, ms:round(cost.ms, 2), maxMs:round(cost.maxMs, 2)}, pauses:rows} : film === 'padded' ? {pauses:rows} : {});
+          if (tag) {
+            const {proof} = app.service.log.length && (await app.page.evaluate('window.__velvoFrames')).at(-1);
+            Object.assign(out, {packetsCompared:packets, proof});
+            assert.deepEqual([proof.basis, proof.answer, stats.active], ['answer', 'one', true]);
+          } else {
+            // Late pause: all has been delivered, no traffic is left to wait for.
+            await app.page.evaluate('__seek(39.2)');
+            const quiet = totals(origin.of(name));
+            await app.page.evaluate('__stop()');
+            await app.page.waitFor('__arm()');
+            check('late arm, no traffic', files[film], await app.page.evaluate('__capture()'), constant(24));
+            assert.equal(results.answers.pop().hit, false, 'nothing was kept for an arm that came too late');
+            assert.deepEqual(totals(origin.of(name)), quiet, 'and nothing was fetched for it');
+            assert.equal(captures.length && captures.filter(item => item.stats().active).length, 1);
+          }
         } else assert.ok(!app.service.loaded.includes('./frame-session') && !app.service.log.some(entry => /^frame/.test(entry.method)), 'without the wish nothing is loaded');
         await app.page.evaluate('__close()');
         return {out, ranges:log.ranges, answers:log.answers.map(one => ({...one}))};
       } finally { await app.close(); }
     }
-    async function compared(film) {
-      const both = await Promise.allSettled([viewing('on', film), viewing('off', film)]);
+    async function compared(film, tag = null) {
+      const both = await Promise.allSettled([viewing('on', film, tag), viewing('off', film, tag)]);
       for (const one of both) if (one.status === 'rejected') throw one.reason;
       const [on, off] = both.map(one => one.value);
-      print(film + ' with', on.out);
-      print(film + ' without', off.out);
-      print(film + ' ranges', on.ranges);
-      for (const what of ['origin', 'player']) assert.equal(on.out[what].requests, off.out[what].requests, what + ' requests');
+      const called = film + (tag ? {none:', no tag', weak:', weak tag'}[tag] : '');
+      print(called + ' with', on.out);
+      print(called + ' without', off.out);
+      print(called + ' ranges', on.ranges);
+      for (const what of ['origin', 'player']) for (const count of ['requests', 'canceled']) assert.equal(on.out[what][count], off.out[what][count], what + ' ' + count);
       // Answer by answer. The relay drops the first one once it has the start
       // of the file. How far the origin had read by then differs by a piece of
       // 64 KiB from run to run, also between two runs without the wish. That
       // is allowed for this one only. An MKV is read in one go, from the first
       // answer to its end, so there every answer has to be the same.
       print(film + ' answers, with and without', [on, off].map(one => one.answers.map(({from, read, whole}) => [from, read, whole])));
-      const more = on.answers[0].read - off.answers[0].read, given = {late:2, steadymkv:0}[film] ?? 1;
+      const more = on.answers[0].read - off.answers[0].read, given = {late:2, steadymkv:0, padded:0}[film] ?? 1;
       assert.ok(given ? more % 65536 === 0 && Math.abs(more) <= 131072 : more === 0, 'the opening: ' + more);
       for (const one of [on, off]) one.answers.forEach((answer, i) => assert.equal(answer.whole, i >= given, 'cut short or whole: ' + i));
       if (film === 'late') {
@@ -357,9 +397,15 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
       assert.ok(on.out.newRequestsDuringCapture.every(count => count === 0));
     }
     if (part === 'all') await compared('steady');
-    if (part !== 'mkv') { await compared('late'); await regular(); }
-    if (part !== 'regular') { await compared('steadymkv'); await matroska(); }
+    if (['all', 'regular'].includes(part)) { await compared('late'); await regular(); }
+    if (['all', 'mkv'].includes(part)) { await compared('steadymkv'); await matroska(); }
     if (part === 'all') await front();
+    // Last: its long index stays in the service's memory, where the short one of
+    // a warm start above would not take its place.
+    if (['all', 'answer'].includes(part)) {
+      for (const tag of ['none', 'weak']) for (const film of ['steadymkv', 'padded']) await compared(film, tag);
+      await unnamed();
+    }
     summary();
 
     // The same opening, eight times each way: which ranges it takes.
@@ -521,7 +567,56 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
     } finally { await app.close(); }
     }
 
-    // ---- 4. One page for the rest.
+    // ---- 4. Origins without a strong tag, where it is not one answer, or
+    // stops being one. No picture then, never a wrong one, and it plays.
+    async function unnamed() {
+    const app = await start(12), {page} = app, rows = [];
+    try {
+      const last = () => page.evaluate('window.__velvoFrames[window.__velvoFrames.length - 1]'), whole = () => page.evaluate('__capture()');
+      const plays = async name => { assert.equal((await page.evaluate('__state()')).error, null, name + ' plays'); };
+      const row = async (what, name, clip, answer, wanted, mkv = false) => {
+        const hit = check(what, files[clip], answer, constant(24), false, mkv ? MKV_TIME : undefined), {state, reason, proof} = await last();
+        rows.push({what, hit:!!hit, state, reason, answer:proof.answer, answers:origin.of(name).ranges.length});
+        assert.equal(!!hit, wanted === null, what + JSON.stringify(rows[rows.length - 1]));
+        if (wanted) assert.ok(wanted.includes(state === 'refused' ? proof.answer : reason), what + ' ' + JSON.stringify(rows[rows.length - 1]));
+        await plays(what);
+      };
+      // Never one answer.
+      for (const [what, name, clip, options, wanted] of [['a short index', 'steady_none', 'steady', {}, ['short-index']], ['an index at the end', 'late_none', 'late', {}, ['no-index']],
+        ['resumed at 16 s, MP4', 'padded_none_resumed', 'padded', {resumeAt:16}, ['aborted', 'second-answer']], ['resumed at 16 s, MKV', 'steadymkv_none_resumed', 'steadymkv', {resumeAt:16}, ['aborted', 'second-answer']],
+        ['the origin breaks off, MP4', 'padded_none_drop', 'padded', {}, ['interrupted']], ['the origin breaks off, MKV', 'steadymkv_none_drop', 'steadymkv', {}, ['interrupted']]]) {
+        const mkv = /mkv/.test(name), at = options.resumeAt || (/_drop/.test(name) ? 16 : 5);
+        await app.open(url(name), {container:mkv ? 'mkv' : 'mp4', ...options});
+        await page.evaluate(`__pauseAt(${at + 0.52})`);
+        await sleep(300);
+        await row(what, name, clip, await whole(), wanted, mkv);
+        await page.evaluate('__play()'); await page.evaluate(`__pauseAt(${at + 2})`);
+        await page.evaluate('__close()');
+      }
+      // One answer, until the player gets a byte of another. The app may read
+      // what it likes.
+      for (const [clip, mkv] of [['padded', false], ['steadymkv', true]]) {
+        const name = clip + '_weak_second', kind = mkv ? 'MKV' : 'MP4', size = fs.statSync(files[clip]).size;
+        const film = await app.open(url(name), {container:mkv ? 'mkv' : 'mp4'});
+        await page.evaluate('__pauseAt(5.02)');
+        if (mkv) await arrived(film.capture(), 5.02);
+        await fetch(app.relay(), {headers:{Range:`bytes=${size >> 1}-${(size >> 1) + 9999}`, Origin:'null'}}).then(answer => answer.arrayBuffer());
+        await row('the app read elsewhere, ' + kind, name, clip, await whole(), null, mkv);
+        await fetch(app.relay(), {headers:{Range:`bytes=${size >> 1}-${(size >> 1) + 9}`}}).then(answer => answer.arrayBuffer());
+        await sleep(100);
+        await row('the player got a second answer, ' + kind, name, clip, await whole(), ['second-answer'], mkv);
+        await page.evaluate('__stop(), __arm()'); await sleep(200);
+        await row('the same, armed again, ' + kind, name, clip, await whole(), ['second-answer'], mkv);
+        await page.evaluate('__play()'); await page.evaluate('__pauseAt(7)');
+        assert.equal(captures.filter(item => item.stats().active || item.stats().memory).length, 0, 'nothing is kept');
+        await page.evaluate('__close()');
+      }
+      assert.equal((await page.evaluate('__state()')).extra, 0);
+      for (const one of rows) print('no strong tag', one);
+    } finally { await app.close(); }
+    }
+
+    // ---- 5. One page for the rest.
     async function front() {
     const app = await start(16), page = app.page;
     try {

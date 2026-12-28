@@ -5,7 +5,8 @@
 // recorded, so no address appears in output. loopback lists the ports on
 // 127.0.0.1 a fixture may reach: servers it started itself. Chrome connects to
 // nothing else, any other port on this machine included, and counts it as
-// external. Requests to these ports and the bytes they bring are counted.
+// external. Requests to these ports and the bytes they bring are counted, and
+// apart from that how many were given up or failed (loopbackCanceled).
 // opaque: local pages say that their origin is null, as on the TV, which is
 // what the relay answers to. Otherwise Chrome names them file://.
 const {spawn} = require('node:child_process');
@@ -52,12 +53,16 @@ async function launch({width = 1920, height = 1080, loopback = [], opaque = fals
   const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
   const page = (method, params) => send(method, params, sessionId);
   let external = 0;
-  const local = new Map(loopback.map(port => [port, {requests:0, bytes:0}])), owners = new Map();
+  const local = new Map(loopback.map(port => [port, {requests:0, bytes:0}])), canceled = new Map(), owners = new Map();
   listeners.push(message => {
     if (message.sessionId !== sessionId) return;
     if (message.method === 'Network.dataReceived') {
       const owner = owners.get(message.params.requestId);
       if (owner) owner.bytes += message.params.dataLength;
+    }
+    if (message.method === 'Network.loadingFailed') {
+      const owner = owners.get(message.params.requestId);
+      if (owner) canceled.set(owner, (canceled.get(owner) || 0) + 1);
     }
     if (message.method !== 'Network.requestWillBeSent') return;
     const {url} = message.params.request, port = /^http:\/\/127\.0\.0\.1:(\d+)\//.exec(url), known = port && local.get(+port[1]);
@@ -137,7 +142,7 @@ async function launch({width = 1920, height = 1080, loopback = [], opaque = fals
     child.kill();
     fs.rmSync(profile, {recursive: true, force: true});
   }
-  return {evaluate, waitFor, key, hold, move, click, wheel, screenshot, open, close, externalCount: () => external, loopbackTraffic: port => Object.assign({}, local.get(port)), realStorageCount, sleep};
+  return {evaluate, waitFor, key, hold, move, click, wheel, screenshot, open, close, externalCount: () => external, loopbackTraffic: port => Object.assign({}, local.get(port)), loopbackCanceled: port => canceled.get(local.get(port)) || 0, realStorageCount, sleep};
 }
 
 module.exports = {launch, sleep};

@@ -48,7 +48,9 @@ const MAX_WHOLE = 1024;               // pictures of a whole Matroska group
 const GUARD = 0.0005, TINY = 1e-9;
 
 // options: container, header (of a Matroska file, as the relay holds it), single (every byte of this relay, the index included,
-// comes from the same address with the same strong ETag), index() ({state: 'none', 'partial' or
+// comes from the same address with the same strong ETag), sole() (asked if that is not so: whether the index and every byte that
+// native playback ever got came with one answer of the origin. reset() is called before that ends), through() (for that: how far
+// native playback has the file without a gap from its first byte on), index() ({state: 'none', 'partial' or
 // 'whole', bytes (all of its length in any state), mediaData}), total, held()
 // (pieces of the file in memory), detach() (called once, first, however this
 // ends), onEnd(reason), late() (the late index, if index() says 'none').
@@ -59,6 +61,7 @@ function createFrameCapture(options) {
   // Numbers only: no address, position or content.
   const stats = {calls:0, bytes:0, kept:0, keptBytes:0, evicted:0, oversized:0, unsynced:0, resets:0,
     limited:0, rests:0, cpuMs:0, maxMs:0, maxMemory:0, hits:0, misses:0};
+  let alone = false;                  // one answer is all the proof there is
   let ended = false, reading = false, readBy = 0, track = null, late = null, adrift = 0;
   let follow = null, place = null, ready = false; // the way to the media data, where it is, and whether both fit
   let blocks = [], head = 0;          // the ring, and how much was ever reserved in it
@@ -337,7 +340,13 @@ function createFrameCapture(options) {
     });
   }
 
-  // Reads the index as soon as playback has all of it.
+  // Bytes are on their way to native playback and will be observed once they
+  // got there. The index may be whole by now. Never throws.
+  function prepare() {
+    if (!ended && !ready && !reading) work(begin);
+  }
+
+  // Reads the index as soon as the relay has all of it.
   function begin() {
     if (reading || ended) return;
     const index = options.index();
@@ -375,10 +384,16 @@ function createFrameCapture(options) {
   // Everything needed to decode the picture shown at a time on the player's
   // clock: {config, units:[{size, stamp, key}], data, target, seconds}, in
   // decoding order and in memory of its own. Otherwise {reason}: ended,
-  // pending (nothing could be kept yet), range, boundary, timing, missing,
-  // limit or malformed.
+  // pending (nothing could be kept yet), undelivered, range, boundary, timing,
+  // missing, limit or malformed.
+  //
+  // undelivered: the relay read all that a picture rests on besides its own
+  // video from one answer, but the player does not have all of it. That is all
+  // up to the media data of an MP4, the header of that box included, and up to
+  // the first cluster of a Matroska file.
+  const undelivered = () => alone && !(options.through() >= (film ? film.track.first : place.start));
   function take(seconds) {
-    const answer = ended ? {reason:'ended'} : !ready ? {reason:'pending'} : film ? findInFilm(seconds) : find(seconds);
+    const answer = ended ? {reason:'ended'} : !ready ? {reason:'pending'} : undelivered() ? {reason:'undelivered'} : film ? findInFilm(seconds) : find(seconds);
     if (answer.reason) stats.misses++; else stats.hits++;
     return answer;
   }
@@ -424,15 +439,17 @@ function createFrameCapture(options) {
   }
 
   if (options.container !== 'mp4' && options.container !== 'mkv') end('container');
-  else if (options.single !== true) end('no-validator'); // two copies could not be told apart
+  else if (options.single !== true && !(alone = !!options.sole && options.sole() === true)) end('no-validator'); // two copies could not be told apart
   else if (matroska) work(() => openFilm(options.header)); // its limits hold for this as well
   else begin();
 
   return {
     observe,
+    prepare,
     take,
     // The origin broke off under native playback, or answered from another
-    // address ('resource'). It is over: what follows is never joined to what
+    // address ('resource'), or playback is about to get bytes of a second
+    // answer where one was all the proof there is. It is over: what follows is never joined to what
     // came before, and nothing of that is given out.
     reset(reason = 'reset') {
       if (ended) return;

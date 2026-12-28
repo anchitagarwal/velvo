@@ -147,7 +147,7 @@ async function viewing({name, file, vlm, home, lang = 'en', keep = true, web = n
     }
     for (const [i, time] of times.entries()) {
       const runs = spawned.length, had = facts.length, requests = await press(time);
-      await page.waitFor('/^(?:none|results)$/.test(__state().panel)', 20000);
+      await page.waitFor('/^(?:none|results)$/.test(__state().panel)', keep ? 50000 : 20000);
       const now = await state(), body = facts[had], seen = await page.evaluate('(function () { var n = document.querySelector(".fp-seen"); return n && n.textContent; }())'), cards = await page.evaluate('Array.prototype.map.call(document.querySelectorAll(".fp-card"), function (n) { return n.querySelector(".fp-value").textContent + (n.classList.contains("related") ? " related" : " title"); })');
       assert.equal(facts.length, had + 1, 'one request');
       assert.equal(now.paused, true);
@@ -225,7 +225,8 @@ if (!orphan) (async () => {
       // Back while the model is at it.
       const runs = spawned.length;
       await press(11);
-      for (let i = 0; i < 100 && spawned.length === runs; i++) await sleep(50);
+      const deadline = performance.now() + 20000; // status, picture capture, TLS and redraw before the model starts
+      while (spawned.length === runs && performance.now() < deadline) await sleep(50);
       assert.equal(spawned.length, runs + 1);
       await sleep(900);
       const {time} = await state(), {pid} = spawned.at(-1);

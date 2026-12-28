@@ -86,9 +86,9 @@ function play({ kind = 'mp4', front = true, able = true, hold = false, refuse = 
   let position = 0;
   const o = app({ clock, ...options, before(o) {
     const { A } = o;
-    if (able !== null) A.relayFrame = { supported: () => able, arm(source, isCurrent, onEnd) {
+    if (able !== null) A.relayFrame = { supported: () => able, arm(source, isCurrent, onEnd, before, quiet) {
       if (!isCurrent()) return null;
-      const one = { source, isCurrent, end: onEnd, stopped: 0, src: o.video.src, asks: [], at: position,
+      const one = { source, isCurrent, quiet: quiet === true, end: onEnd, stopped: 0, src: o.video.src, asks: [], at: position,
         session: { stop() { one.stopped++; }, capture(seconds, still, done) {
           const ask = { seconds, still, done, canceled: 0, status: o.checks.length, sent: o.sent.length };
           one.asks.push(ask);
@@ -202,11 +202,13 @@ test('permission withdrawn while the relay opens: what was kept from the opening
   s.A.sceneFacts.saveConsent(s.A.sceneFacts.companion(), { research: true, frame: true, keep: false });
   s.opens[0].ready();
   assert.deepEqual([s.opens[0].keep, s.arms.length, s.live, s.video.src], [true, 1, 0, RELAY]);
+  assert.equal(s.arms[0].quiet, true, 'and leaves no record');
   // Not permitted at the opening and allowed since: from here on.
   const later = play({ hold: true, consent: { frame: true } });
   later.A.sceneFacts.saveConsent(later.A.sceneFacts.companion(), { research: true, frame: true, keep: true });
   later.opens[0].ready();
   assert.deepEqual([later.opens[0].keep, later.live], [false, 1]);
+  assert.equal(later.arms[0].quiet, false);
 });
 
 test('the permission is stored with the picture only, is never sent, and ends with whatever it depends on', () => {

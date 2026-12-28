@@ -10,7 +10,8 @@
   'use strict';
 
   var VERSION = 1, STORE = 'velvo_scene_companion', PORT = 8765;
-  var TIMEOUT = 22000, CHECK = 8000; // for a press in all, and for the check of the Mac
+  var TIMEOUT = 22000, CHECK = 8000; // standard press budget and status budget
+  var QWEN_WAIT = 37000; // from sending a Qwen picture, including the 35 s bridge wait
   var FRAME_WAIT = 3000; // of that for the picture. The search goes on without it
   var FRAME_MAX = 96 * 1024, CACHE_MAX = 24, CACHE_FOR = 30 * 60000;
   // An OK this soon after the panel changed was meant for what was there
@@ -844,7 +845,9 @@
         if (lines.length) wanted.dialogue = lines;
         if (had) wanted.frame = picture;
         picture = null; // the request has it, nothing else keeps it
-        send('facts', mac, wanted, Math.max(1, Math.min(TIMEOUT, until - Date.now())), function (reply) {
+        var qwen = had && (choice.local || choice.web && choice.research) && /:qwen3vl-2b-4bit\.[a-f0-9]{12}$/.test(wanted.consent.disclosure);
+        var limit = qwen ? QWEN_WAIT : Math.max(1, Math.min(TIMEOUT, until - Date.now()));
+        send('facts', mac, wanted, limit, function (reply) {
           if (!fits(mac, reply)) { renew(mac); problem('changed'); return; }
           var answer = readAnswer(reply, time, {disclosure: mac.disclosure, research: choice.research, frame: choice.frame, picture: had, lines: lines});
           if (!answer) { problem('failed'); return; }

@@ -68,7 +68,8 @@ async function upstream(origin, start, end, state, expectedTotal, etag, modified
         last >= start && last < total && (end === null || last <= end) &&
         (!length || +length === last - start + 1) && (!encoding || encoding === 'identity') &&
         (!expectedTotal || total === expectedTotal) && (!etag || etag === tag) && (!modified || modified === stamp)) {
-      return {response, total, last, location: url, redirected: redirects > 0, etag: tag, modified: stamp};
+      // answer: a name of its own for this one response, compared in memory only.
+      return {response, total, last, location: url, redirected: redirects > 0, etag: tag, modified: stamp, answer: Symbol('answer')};
     }
     response.destroy();
     const error = new Error('Upstream declined the media range');
@@ -131,6 +132,7 @@ function unwatch(media, watcher) {
   if (media.watcher === watcher) media.watcher = null;
   if (watcher.over) return;
   watcher.over = true;
+  watcher.staged.clear();
   try { if (watcher.capture) watcher.capture.stop(); } catch (_) { /* it is gone either way */ }
 }
 
@@ -151,11 +153,14 @@ function interrupted(media, reason) {
 // another address than the relay's first, down to the query, or with another
 // tag, may be another file, whatever its tag and length. Playback takes it as
 // ever. A watcher that joins pieces of video must not: it ends, and there is
-// no other for this relay, since its index and prepared bytes are shared.
+// no other for this relay, since its index and prepared bytes are shared. One
+// that lives on a single answer joins nothing, and only what playback gets of
+// others counts there (feed).
 function sameResource(media, part) {
-  if (!media.mixed && (part.location.href !== media.location.href || part.etag !== media.etag)) {
-    media.mixed = true;
-    interrupted(media, 'resource');
+  const moved = part.location.href !== media.location.href;
+  if (!media.mixed && (moved || part.etag !== media.etag)) {
+    media.mixed = moved ? 'address' : 'tag';
+    if (!media.watcher || !media.watcher.sole) interrupted(media, 'resource');
     forgetLate(media);
   }
   return part;
@@ -199,6 +204,126 @@ function oneCopy(media) {
   return ONE_COPY.test(media.etag || '') && !media.mixed && !(remembered && index.bytes.length > PREFIX);
 }
 
+// ---- One answer
+// Without a strong tag nothing says that two answers of the origin are of one
+// copy, whatever address, length or date they have. One answer needs no such
+// word: if the header or index and all media that native playback ever got
+// through this relay came with the answer to the opening, they belong together.
+//
+// So every answer has a name of its own, and so has whatever is kept of one:
+// the index, a prepared range, the tail. Before any byte is written to native
+// playback its name is compared (feed), whether or not anyone watches. The
+// first one of another answer, or anything that leaves it open what the player
+// got, ends this for the relay: no later watcher gets it back. What the app
+// reads is not playback and proves nothing. It only matters if it takes the
+// answer away or adds to the index.
+//
+// This changes nothing about what is requested, held or written.
+function endSole(media, reason) {
+  const sole = media.sole;
+  if (!sole || sole.lost) return;
+  sole.lost = reason;
+  const watcher = media.watcher;
+  if (!watcher || !watcher.sole) return;
+  interrupted(media, reason);
+  unwatch(media, watcher);             // whatever it made of that
+}
+
+// That bytes were handed to a response does not mean that they left it. Here
+// they count once the connection took them: when the write calls back, and at
+// the end of a response when that has finished. Until then they are staged: the
+// watcher of that moment holds them, and they go with it. They are the very
+// bytes the response still holds itself, so nothing is copied, and no more of
+// them wait than it takes before it asks to be drained.
+//
+// sole.through is how far native playback has the file without a gap, from its
+// first byte on, whether or not anyone watches. A read that begins beyond it
+// adds nothing. That is a number only. What a picture rests on in the header or
+// index has to lie before it (frame-capture.js).
+function stage(media, from, bytes) {
+  const watcher = media.watcher, entry = {from, to:from + bytes.length, watcher:watcher && watcher.sole ? watcher : null};
+  if (!entry.watcher) return entry;
+  watcher.staged.set(entry, bytes);
+  // Reading a whole index can begin now. It proves nothing yet.
+  try { if (watcher.capture.prepare) watcher.capture.prepare(); } catch (_) { unwatch(media, watcher); }
+  return entry;
+}
+function unstage(entry) {
+  if (entry.watcher) entry.watcher.staged.delete(entry);
+}
+// The connection did not take them. Nobody knows what of it the player got, and
+// that holds from now on, not only once the response closes.
+function failed(media, entry) {
+  unstage(entry);
+  endSole(media, 'aborted');
+}
+function arrived(media, entry) {
+  const {from, to, watcher} = entry, sole = media.sole, bytes = watcher && watcher.staged.get(entry);
+  unstage(entry);
+  if (sole.lost) return;
+  if (from <= sole.through) sole.through = Math.max(sole.through, to);
+  if (bytes && media.watcher === watcher) show(media, from, bytes);
+}
+
+// The answer to the opening may break off while nothing reads it: before the
+// player came, or while the player holds the relay back. What reads it hears of
+// that only when it goes on. The proof ends in the very event. That includes
+// the relay's own timeout for an idle connection.
+//
+// Nothing else changes with it: whatever is asked for again is asked for when
+// it was before. An answer that arrived whole broke nothing, and neither did
+// one that the relay closes itself (letGo). The listeners stay as long as the
+// response, since one for 'error' decides whether Node.js emits it.
+function guardAnswer(media, request) {
+  const {response} = media;
+  function broke() {
+    if (!media.done && !response.complete) endSole(media, 'interrupted');
+  }
+  media.request = request;
+  for (const name of ['aborted', 'error', 'close']) response.on(name, broke);
+  request.on('error', broke);
+  if (response.aborted || response.destroyed) broke();
+}
+// The relay is about to close this request, for a reason of its own.
+function letGo(media, request) {
+  if (request && request === media.request) media.done = true;
+}
+
+// Bytes of an answer are about to go to whoever reads. reason: what it means
+// if they are not of the first one.
+function feed(media, state, answer, reason) {
+  if (!state.native) return;
+  state.fed = true;
+  if (answer !== media.answer) endSole(media, reason);
+}
+
+// What the opening left. Its answer goes on only if more than the first bytes
+// is needed for the header or index (media.initial), or was all there is.
+function openSole(media, type) {
+  const index = media.index;
+  if (!index) return 'no-index';
+  if (index.hit || index.partialHit) return 'remembered-index';
+  if (media.initial || index.next === media.total) return null;
+  return type === 'video/mp4' && index.next === index.bytes.length ? 'short-index' : 'short-opening';
+}
+
+function tagKind(tag) {
+  return !tag ? 'absent' : /^W\//i.test(tag) ? 'weak' : ONE_COPY.test(tag) ? 'strong' : 'malformed';
+}
+
+// Only for a copy that has no strong name. With one, the rules above hold.
+function oneAnswer(media) {
+  return media.tagKind !== 'strong' && !!media.sole && !media.sole.lost;
+}
+
+// Why there can be pictures or not, in fixed words. Nothing of the file, the
+// tag or the address is in it.
+function proofOf(media) {
+  const index = media.index;
+  return {basis:oneCopy(media) ? 'tag' : oneAnswer(media) ? 'answer' : 'none', tag:media.tagKind,
+    index:!index ? 'late' : index.hit || index.partialHit ? 'remembered' : 'fresh', resource:media.mixed || 'same', answer:media.sole.lost || 'one'};
+}
+
 // How much of the index is in memory by now: none ever, part or the whole.
 function heldIndex(media, mp4) {
   const index = media.index;
@@ -208,9 +333,10 @@ function heldIndex(media, mp4) {
 
 // Parts of the file already in memory that may say where its media data lies:
 // the first bytes of a prepared range right after an MP4 index, and what
-// holds the Cues of a Matroska file. These are views, for use at once.
-function heldPieces(media, mp4) {
-  const pieces = [], index = media.index, ahead = media.ahead, tail = media.tail;
+// holds the Cues of a Matroska file. These are views, for use at once. sole:
+// nothing of another answer.
+function heldPieces(media, mp4, sole) {
+  const pieces = [], index = media.index, ahead = sole ? null : media.ahead, tail = sole ? null : media.tail;
   if (mp4) {
     const end = index ? index.bytes.length : 0;
     if (end && ahead && ahead.start === end) pieces.push({start:end, bytes:ahead.bytes.subarray(0, Math.min(64, ahead.next - end))});
@@ -494,8 +620,10 @@ function finishRefill(media, state, elapsed) {
 function discardInitial(media) {
   if (!media.initial) return;
   clearTimeout(media.initial.timer);
+  letGo(media, media.initial.request);
   media.initial.request.destroy();
   media.initial = null;
+  endSole(media, 'released');
 }
 
 function cancelAhead(media) {
@@ -517,6 +645,7 @@ async function prepareAhead(origin, media, userAgent, resume) {
   const ahead = media.ahead = {start, next:start, userAgent, bytes:Buffer.alloc(length)};
   try {
     const part = sameResource(media, await startupRange(origin, start, start + length - 1, ahead, media, media.etag));
+    ahead.answer = part.answer;
     ahead.etag = part.etag;
     ahead.modified = part.modified;
     for await (const chunk of part.response) {
@@ -539,6 +668,7 @@ async function prepareMatroska(origin, media, userAgent, seconds) {
   const tail = media.tail = {start, next:start, userAgent, bytes:Buffer.alloc(end - start + 1)};
   try {
     const part = sameResource(media, await startupRange(origin, start, end, tail, media, media.etag));
+    tail.answer = part.answer;
     for await (const chunk of part.response) {
       if (tail.closed || tail.next + chunk.length > part.last + 1) return;
       tail.next += chunk.copy(tail.bytes, tail.next - start);
@@ -616,15 +746,22 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
   // took its place since, as while a write drained, neither sees those bytes
   // nor ends with the connection they came from.
   let watcher = state.native ? media.watcher : null;
-  function write(bytes) {
+  // Where one answer is the proof. A resume that is still guarded never is.
+  const staging = () => state.native && writer === res && oneAnswer(media);
+  function write(bytes, from) {
     watcher = state.native ? media.watcher : null;
-    return writer.write(bytes);
+    if (!staging()) return writer.write(bytes);
+    const entry = stage(media, from, bytes);
+    try {
+      return res.write(bytes, null, error => { if (error || state.closed) failed(media, entry); else arrived(media, entry); });
+    } catch (error) { failed(media, entry); throw error; }
   }
-  // Bytes at from went to native playback.
+  // Bytes at from went to native playback. Staged ones come by themselves.
   function observe(from, bytes) {
-    if (watcher && media.watcher === watcher && !state.closed && (writer === res || writer.accepted)) show(media, from, bytes);
+    if (watcher && !watcher.sole && media.watcher === watcher && !state.closed && (writer === res || writer.accepted)) show(media, from, bytes);
   }
   function brokeOff() {
+    if (state.native && !state.closed) endSole(media, 'interrupted');
     if (watcher && media.watcher === watcher && !state.closed) interrupted(media);
     watcher = null;
   }
@@ -650,7 +787,10 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     if (from !== null) ended(from, to, upstream);
     if (preparedEnd && !state.closed) state.preparedEnd = preparedEnd;
     watcher = state.native ? media.watcher : null;
+    if (bytes && staging()) state.final = stage(media, from, bytes); // it may finish at once
     try { writer.end(bytes); } catch (error) {
+      if (state.final) failed(media, state.final);
+      state.final = null;
       if (state.last) { leave(state.last.draining, 'drain'); state.last = null; }
       state.preparedEnd = null;
       throw error;
@@ -672,9 +812,10 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     }
     const from = next, stop = Math.min(range.end + 1, index.next);
     const bytes = index.bytes.subarray(next, stop);
+    feed(media, state, index.answer, 'index-filled');
     if (stop > range.end) { finish(bytes, from, stop, false); return; }
     next = stop;
-    if (!write(bytes)) await drain(from);
+    if (!write(bytes, from)) await drain(from);
     sent(from, stop, false);
     observe(from, bytes);
   }
@@ -700,6 +841,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       }
       const from = next, stop = Math.min(range.end + 1, ahead.next);
       const bytes = ahead.bytes.subarray(next - ahead.start, stop - ahead.start);
+      feed(media, state, ahead.answer, 'prepared');
       if (prepared) preparedPending = true;
       if (stop > range.end) {
         // A response that ends exactly on the final prepared byte is the
@@ -710,7 +852,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         return;
       }
       next = stop;
-      const flushed = write(bytes);
+      const flushed = write(bytes, from);
       settleHit();
       if (!flushed) await drain(from);
       sent(from, stop, false);
@@ -745,6 +887,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         state.request = media.initial.request;
         media.initial = null;
         part = media;
+        if (!state.native) endSole(media, 'released');
       } else {
         const list = meters(media, state, next), refill = state.refill;
         const attempt = list === NONE ? null : () => { list.forEach(m => { m.requests++; }); };
@@ -788,6 +931,10 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
           const before = index.next;
           index.append(next, chunk);
           if (index.next > before) {
+            if (part.answer !== index.answer) {
+              index.answer = null;           // of more than one, for good
+              endSole(media, 'index-filled');
+            }
             evidence(media, 'indexFillStart');
             if (index.next === index.bytes.length) evidence(media, 'indexFilled');
           }
@@ -798,7 +945,8 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         const from = next;
         next += bytes.length;
         if (reportResume && onResume) { onResume(); reportResume = false; }
-        const flushed = write(bytes);
+        feed(media, state, part.answer, 'second-answer');
+        const flushed = write(bytes, from);
         settleHit();
         // This keeps no media. Before anything is waited for, and before the
         // watcher sees these bytes.
@@ -806,7 +954,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         if (!flushed) await drain(from);
         sent(from, next, true);
         observe(from, bytes);
-        if (next > range.end) break;
+        if (next > range.end) { letGo(media, state.request); break; }
         waiting = enter(meters(media, state, next), 'wait', state);
       }
       if (retrying && !writer.accepted && next <= range.end) throw new Error('Incomplete resume validation');
@@ -963,6 +1111,10 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   }
   // An MP4 without its index at hand. Only for these is any of it looked at.
   media.regular = type === 'video/mp4' && !media.index;
+  media.tagKind = tagKind(media.response.headers.etag);
+  if (media.index) media.index.answer = media.index.hit || media.index.partialHit ? null : media.answer;
+  media.sole = {lost:openSole(media, type), through:0};
+  if (media.initial) guardAnswer(media, media.initial.request);
   media.onHit = probe.onHit;
   media.resumeAt = type === 'video/mp4' && Number.isFinite(probe.warmSeconds) && probe.warmSeconds > 30 ? probe.warmSeconds : 0;
   media.onInvalidResume = probe.onInvalidResume;
@@ -1057,15 +1209,26 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     // not count, so a close there is undercounted, never overcounted.
     let settled = false;
     const socket = req.socket;
+    // The last bytes of a response have no callback of their own. An error of
+    // the connection is known before the response closes.
+    function broken() { if (state.fed) endSole(media, 'aborted'); }
+    socket.on('error', broken);
     function settle(finished) {
       if (settled) return;
       settled = true;
+      socket.removeListener('error', broken);
+      // Cut short, nobody knows what of it the player got.
+      const final = state.final;
+      state.final = null;
+      if (final) { if (finished) arrived(media, final); else unstage(final); }
+      if (!finished && state.fed) endSole(media, 'aborted');
       settleDelivery(media, state, finished);
     }
     res.on('finish', () => settle(socket.errored === undefined ?
       socket.writable === true || socket.writableEnded === true : !socket.errored));
     res.on('close', () => {
       state.closed = true;
+      letGo(media, state.request);
       if (state.request) state.request.destroy();
       clients.delete(res);
       settle(false);
@@ -1077,6 +1240,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       if (index && range.end + 1 === index.bytes.length) prime();
     }).catch(() => {
       state.failed = true;
+      broken();                         // before the response closes
       res.destroy();
     }).finally(() => {
       if (media.filling === state) media.filling = null;
@@ -1105,14 +1269,19 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     // has to call detach once it ends by itself, so that another can follow.
     // One at a time: null when one is installed, or when this one was refused.
     // single: all bytes here are one named copy of one resource (oneCopy).
+    // sole(): if not, whether all that playback ever got is of one answer
+    // (oneAnswer). Whoever asks and hears yes lives on that: it is told by
+    // reset, before a byte of another is written, and that is its end. It sees
+    // bytes only once the connection took them, and through() is how far
+    // playback has the file from its first byte on.
     watch(create) {
       if (probe.closed || media.watcher) return null;
       const index = media.index, mp4 = type === 'video/mp4', whole = index && (!mp4 || index.next === index.bytes.length);
-      const watcher = media.watcher = {capture:null, over:false};
+      const single = oneCopy(media), watcher = media.watcher = {capture:null, over:false, sole:false, staged:new Map()};
       let capture = null, sound = false;
       try {
-        capture = create({container:mp4 ? 'mp4' : 'mkv', header:whole ? index.bytes : null, total:media.total, single:oneCopy(media),
-          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4), index:() => heldIndex(media, mp4), detach:() => unwatch(media, watcher),
+        capture = create({container:mp4 ? 'mp4' : 'mkv', header:whole ? index.bytes : null, total:media.total, single, sole:() => { watcher.sole = !single && oneAnswer(media); return watcher.sole; }, through:() => media.sole.through,
+          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4, watcher.sole), index:() => heldIndex(media, mp4), detach:() => unwatch(media, watcher),
           late:() => media.regular ? lateIndex(media) : null});
         // Looking at what it returned may throw as well.
         sound = !!capture && typeof capture.observe === 'function' && !watcher.over;
@@ -1125,6 +1294,8 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       try { if (capture) capture.stop(); } catch (_) { /* it was never installed */ }
       return null;
     },
+    // Why there can be pictures or not (proofOf). For diagnosis only.
+    proof:() => proofOf(media),
     // No one may use the index that was put together for a watcher any more.
     forgetIndex() { forgetLate(media); },
     close() {

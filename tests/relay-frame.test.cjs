@@ -773,7 +773,7 @@ async function read(url, range, headers = {}) {
 // The app's own scripts in a page of their own. Its bus is the service given,
 // unless a test answers itself through fault(method, payload, deliver).
 function client(service, {fault = null, decoder = {}} = {}) {
-  const requests = [], frames = {open:0, made:0}, timers = new Map(), page = {timers};
+  const requests = [], frames = {open:0, made:0}, timers = new Map(), page = {timers, ahead:0};
   let timer = 0;
   class VideoDecoder {
     constructor(on) { Object.assign(this, {on, state:'unconfigured', decodeQueueSize:0, got:[]}); page.decoders.push(this); }
@@ -792,7 +792,7 @@ function client(service, {fault = null, decoder = {}} = {}) {
     frame(chunk) { frames.open++; frames.made++; let closed = false; return {timestamp:chunk.timestamp, displayWidth:decoder.width || 1280, displayHeight:decoder.height || 720, number:numberOf(Buffer.from(chunk.data)), close() { if (!closed) { closed = true; frames.open--; } }}; }
     close() { this.state = 'closed'; page.closed++; }
   }
-  const window = {VideoDecoder, EncodedVideoChunk:function (init) { Object.assign(this, init, {data:Uint8Array.from(init.data)}); }, atob, HTMLCanvasElement:function () {},
+  const window = {performance:{now:() => performance.now() + page.ahead}, VideoDecoder, EncodedVideoChunk:function (init) { Object.assign(this, init, {data:Uint8Array.from(init.data)}); }, atob, HTMLCanvasElement:function () {},
     FileReader:function () { this.readAsArrayBuffer = blob => setImmediate(() => { this.result = Uint8Array.from(blob.bytes).buffer; page.encoded.push(new Uint8Array(this.result)); this.onload(); if (decoder.queued) decoder.queued(); }); },
     webOS:{service:{request(uri, options) {
       assert.equal(uri, 'luna://io.github.ftanborn.velvo.stream');
@@ -813,7 +813,7 @@ function client(service, {fault = null, decoder = {}} = {}) {
     setTimeout(fn, ms) { const id = ++timer; timers.set(id, {fn, ms, real:ms < 100 ? setTimeout(() => { timers.delete(id); fn(); }, ms) : null}); return id; },
     clearTimeout(id) { const item = timers.get(id); if (item && item.real) clearTimeout(item.real); timers.delete(id); }};
   for (const file of ['vod-relay', 'relay-frame']) vm.runInNewContext(fs.readFileSync(`app/js/${file}.js`, 'utf8'), context);
-  Object.assign(page, {App, requests, frames, decoders:[], encoded:[], closed:0, numberIn:jpeg => jpeg[2] * 256 + jpeg[3],
+  Object.assign(page, {App, window, requests, frames, decoders:[], encoded:[], closed:0, numberIn:jpeg => jpeg[2] * 256 + jpeg[3],
     replyTo:request => service.call(request.method, request.payload).replies[0],
     elapse(ms) { for (const [id, item] of [...timers]) if (!item.real && item.ms <= ms) { timers.delete(id); item.fn(); } }, waiting:() => timers.size,
     // Resolves to the number, 'null' or 'silence', checking all that holds for any picture.
@@ -1104,10 +1104,19 @@ test('bytes written for an old watcher never reach the one that follows, nor doe
       seen.to = from + bytes.length;
     }, reset() { seen.resets++; }, stop() {}}; }); return seen; };
     const old = watcher(), chunks = [];
+    // Count actual writes to the player. A quiet origin can also leave old.to
+    // unchanged, even though there is no write waiting for the player.
+    let written = 0;
+    const write = http.ServerResponse.prototype.write;
+    const count = t.mock.method(http.ServerResponse.prototype, 'write', function (bytes, ...args) {
+      const more = write.call(this, bytes, ...args);
+      if (this.getHeader('Access-Control-Allow-Origin')) written += bytes.length;
+      return more;
+    });
     // A player that does not read yet: the relay waits for it to go on.
     const response = await new Promise((resolve, reject) => http.get(relay.url, {headers:{Range:'bytes=0-'}}, resolve).on('error', reject));
-    let known = -1;
-    await until(() => { const same = old.to !== null && old.to === known; known = old.to; return same; }, 'a full connection');
+    await until(() => old.to !== null && written > old.to, 'a pending write to the player');
+    count.mock.restore();
     assert.ok(old.to < breakAt);
     old.detach();
     const fresh = watcher();
@@ -1116,6 +1125,7 @@ test('bytes written for an old watcher never reach the one that follows, nor doe
     await new Promise((resolve, reject) => { response.on('data', part => chunks.push(part)); response.on('end', resolve); response.on('error', reject); });
     assert.ok(Buffer.concat(chunks).equals(film.file));
     assert.ok(fresh.from > old.to, 'the write that was waiting belongs to neither');
+    assert.equal(fresh.from, written, 'the new watcher starts with the next write');
     assert.deepEqual([old.resets, fresh.resets, fresh.to], [0, broken ? 1 : 0, film.file.length]);
   }
 });
@@ -1204,7 +1214,8 @@ test('halves of a group from two addresses with one tag and length are never joi
     assert.equal(service.log.filter(entry => entry.reason === 'resource').length, 1);
     // No later arm of this relay is taken, even if the first address returns.
     const ranges = source.ranges.length, refused = service.call('frames', {relay, subscribe:true});
-    assert.deepEqual(refused.replies, [{returnValue:false, errorText:'Frames unavailable', reason:'no-validator'}]);
+    assert.deepEqual(refused.replies, [{returnValue:false, errorText:'Frames unavailable', reason:'no-validator',
+      proof:{basis:'none', tag:'strong', index:'fresh', resource:'address', answer:'short-index'}}]);
     assert.equal(source.ranges.length, ranges);
     page.close();
   }
@@ -1391,6 +1402,100 @@ test('while the confirmation is out, all that ends a question ends it, and its r
     assert.ok(page.encoded.every(bytes => bytes.every(byte => byte === 0)), action + ': wiped');
     page.close();
   }
+});
+
+// Where one answer is the proof, a second one ends it. Who wins is decided by the
+// service, in one step. What two processes cannot decide is the last case: the
+// yes was given, and what came after it is not known here yet.
+test('a second answer and the confirmation: the service decides which came first, and a yes counts only for a second', async t => {
+  const film = movie({gops:8, gop:24, pad:96000});
+  for (const [action, wanted] of [['before the question reaches the service', 'null'], ['after the yes, and the end is known first', 'null'], ['after the yes, which is known first', 100], ['after the yes, which takes too long', 'null'],
+    ['after the yes, late, while the timer is late as well', 'null'], ['after the yes, just in time', 100], ['after the yes, by a clock that goes back', 'null'], ['after the yes, without a clock', 'null']]) {
+    let held = null, notice = null;
+    const {page, address, arm, service} = await opened(t, film, {options:{origin:{tag:null}, fault(request, deliver) {
+      if (request.method === 'frames') { request.call = service.call('frames', request.payload, reply => { if (reply.event === 'end') notice = () => deliver(reply); else setImmediate(deliver, reply); }); return true; }
+      if (request.method !== 'frame' || !request.payload.confirm) return false;
+      held = {payload:request.payload, deliver};
+      return true;
+    }}}), session = arm(), ask = () => service.call('frame', held.payload).replies[0];
+    await read(address, '0-');
+    await settle();
+    const asked = page.ask(session, frameTime(100), undefined, 3000);
+    await until(() => held, 'the confirmation');
+    const yes = /^after/.test(action) ? ask() : null;
+    if (yes) assert.equal(yes.status, 'confirmed');
+    await read(address, `${film.samples[60].offset}-${film.samples[60].offset + 9}`);
+    await until(() => notice, 'the end');
+    assert.deepEqual([ask().status, ask().reason], ['miss', 'stale'], 'never a yes after that');
+    if (action.endsWith('the end is known first')) notice();
+    if (action.endsWith('too long')) page.elapse(1000);
+    // The page stood still: its timer has not fired, and the reply comes first.
+    if (action.endsWith('late as well')) page.ahead = 1001;
+    if (action.endsWith('in time')) page.ahead = 500;
+    if (action.endsWith('goes back')) page.ahead = -5000;
+    if (action.endsWith('without a clock')) page.window.performance = undefined;
+    held.deliver(yes || ask());
+    assert.equal(await asked, wanted, action);
+    notice();
+    await settle();
+    assert.ok(page.encoded.every(bytes => bytes.every(byte => byte === 0)), action + ': wiped');
+    page.close();
+  }
+});
+
+test('an answer runs out after 10 s by a clock that no one sets, also if the timer is late', async t => {
+  const film = movie({gops:3, gop:24, sizes:[700000, 60000]}), real = {time:process.hrtime, timer:globalThis.setTimeout, date:Date.now}, timers = [];
+  let ahead = 0;
+  t.mock.method(process, 'hrtime', () => { const [seconds, nanos] = real.time(), at = seconds * 1000 + nanos / 1e6 + ahead; return [Math.floor(at / 1000), at % 1000 * 1e6]; });
+  // The timer of an answer never fires by itself here.
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => { if (ms !== 10000) return real.timer(fn, ms, ...rest); timers.push(fn); return {unref() {}}; });
+  const {address, service} = await opened(t, film);
+  const call = service.call('frames', {relay:address, subscribe:true}), {arm} = call.replies[0], ask = payload => service.call('frame', {arm, id:1, ...payload}).replies[0];
+  await read(address, '0-');
+  await settle();
+  const {parts} = ask({seconds:frameTime(30)}), wait = ms => { ahead += ms; }, said = reply => reply.reason || reply.status;
+  assert.ok(parts > 2);
+  const collect = () => { assert.equal(said(ask({seconds:frameTime(30)})), 'hit'); for (let part = 1; part < parts; part++) assert.equal(said(ask({part})), 'hit'); };
+  // In time.
+  collect(); wait(9900);
+  assert.equal(said(ask({confirm:true})), 'confirmed');
+  // Late, for the confirmation and for each part.
+  collect(); wait(10001);
+  assert.equal(said(ask({confirm:true})), 'stale');
+  for (let part = 1; part < parts; part++) {
+    ask({seconds:frameTime(30)});
+    for (let i = 1; i < part; i++) assert.equal(said(ask({part:i})), 'hit');
+    wait(10001);
+    const late = ask({part});
+    assert.deepEqual([late.status, late.reason, 'data' in late], ['miss', 'stale', false], 'part ' + part);
+    assert.equal(said(ask({part})), 'stale');
+  }
+  // Every part in time does not make the whole any longer.
+  ask({seconds:frameTime(30)}); wait(6000);
+  assert.equal(said(ask({part:1})), 'hit'); wait(6000);
+  assert.equal(said(ask({part:2})), 'stale');
+  // It is let go then, and does not come back with the clock.
+  collect(); wait(10001);
+  assert.equal(said(ask({id:2, confirm:true})), 'stale');
+  wait(-10001);
+  assert.equal(said(ask({confirm:true})), 'stale');
+  // A clock that went back tells nothing.
+  collect(); wait(-5000);
+  assert.equal(said(ask({confirm:true})), 'stale');
+  // The time of day may change as it likes.
+  for (const change of [-1e9, 1e9]) {
+    collect();
+    Date.now = () => real.date() + change;
+    try { assert.equal(said(ask({confirm:true})), 'confirmed'); } finally { Date.now = real.date; }
+  }
+  // The timer does as before, and one of an earlier answer touches no later one.
+  collect(); const own = timers.at(-1);
+  timers.slice(0, -1).forEach(fire => fire());
+  own();
+  assert.equal(said(ask({confirm:true})), 'stale');
+  collect(); own();
+  assert.equal(said(ask({confirm:true})), 'confirmed');
+  call.cancel();
 });
 
 test('the service confirms the newest question of the current arm, once, when all of it was collected', async t => {
@@ -1648,6 +1753,53 @@ test('another account, profile or load ends the session for good', async t => {
   assert.equal(page.requests.length, 1, 'nothing was sent');
 });
 
+test('window.__velvoFrames says in fixed words why there were pictures or none, for the last eight sessions', async t => {
+  const film = movie({gops:8, gop:24, pad:96000}), {page, address, arm, service, source} = await opened(t, film, {options:{origin:{tag:null}}}), session = arm(), plain = value => JSON.parse(JSON.stringify(value));
+  const last = () => plain(page.window.__velvoFrames.at(-1)), proof = {basis:'answer', tag:'absent', index:'fresh', resource:'same', answer:'one'};
+  assert.equal(last().state, 'asked');
+  await read(address, '0-');
+  assert.equal(await page.ask(session, frameTime(100)), 100);
+  for (const time of [frameTime(1e4), 100 / FPS - 0.0002, 100 / FPS - 0.0002]) assert.equal(await page.ask(session, time), 'null');
+  assert.deepEqual(last(), {state:'armed', reason:null, proof, pictures:1, misses:{range:1, boundary:2}});
+  // Read again: that is a second answer.
+  await read(address, `${film.samples[60].offset}-`);
+  await settle();
+  assert.equal(source.ranges.length, 2);
+  assert.equal(await page.ask(session, frameTime(100)), 'null');
+  assert.deepEqual([last().state, last().reason], ['ended', 'second-answer']);
+  const refused = arm();
+  await settle();
+  assert.deepEqual(last(), {state:'refused', reason:'no-validator', proof:{...proof, basis:'none', answer:'second-answer'}, pictures:0, misses:{}});
+  refused.stop();
+  for (let i = 0; i < 9; i++) { arm(); await settle(); }
+  assert.equal(page.window.__velvoFrames.length, 8);
+  assert.ok(!/127\.0|movie|media\?|[a-f0-9]{16}/.test(JSON.stringify(page.window.__velvoFrames)));
+  // Whatever arrives, only words of that kind stay.
+  const bad = {basis:'http://a.example/x?token=1', tag:'"secret"', index:7, resource:{a:1}, title:'x'}, answers = [{returnValue:false, reason:'A Title 2026', proof:bad}, {returnValue:true, event:'end', reason:'../x', proof:bad}];
+  const odd = await opened(t, film, {options:{fault:(request, deliver) => { if (request.method !== 'frames') return false; setImmediate(deliver, answers.shift()); return true; }}});
+  odd.arm(); await settle(); odd.arm(); await settle();
+  assert.deepEqual(plain(odd.page.window.__velvoFrames), [{state:'refused', reason:null, proof:{basis:null, tag:null, index:null, resource:null, answer:null}, pictures:0, misses:{}}, {state:'ended', reason:null, proof:null, pictures:0, misses:{}}]);
+  assert.ok(service.log.every(entry => entry.bytes < 400000));
+});
+
+test('an arm that only lets go of what was kept leaves no record', async t => {
+  const film = movie({gops:3, gop:24}), {page, address, service} = await opened(t, film), {relayFrame} = page.App;
+  const unwanted = relayFrame.arm(address, () => true, null, null, true);
+  unwanted.stop();
+  await settle();
+  assert.equal(page.window.__velvoFrames, undefined);
+  const [call] = page.requests.filter(request => request.method === 'frames');
+  assert.ok(call.canceled && call.call, 'the service heard of it');
+  await read(address, '0-');
+  assert.equal(await page.ask(unwanted, frameTime(30)), 'silence');
+  // Nothing was left of what was kept from the opening on.
+  const session = relayFrame.arm(address, () => true);
+  await settle();
+  assert.equal(await page.ask(session, frameTime(30)), 'null');
+  assert.deepEqual(JSON.parse(JSON.stringify(page.window.__velvoFrames)).map(({state, misses}) => [state, misses]), [['armed', {missing:1}]]);
+  assert.ok(service.log.length);
+});
+
 test('silence from the service or the decoder ends in one null, and late replies are ignored', async t => {
   const film = movie({gops:2, gop:24}), held = [];
   const lost = name => request => { if (request.method !== name) return false; held.push(request); return true; };
@@ -1759,14 +1911,14 @@ test('Matroska: a header with too much in it is given up at every arm, and playb
   assert.ok((await read(address, '0-')).equals(film.file));
 });
 
-test('Matroska: an unnamed copy, another address, a break and a header that is too long give nothing, and playback goes on', async t => {
+test('Matroska: an unnamed copy counts while it is one answer. Another address, a break and a header that is too long give nothing, and playback goes on', async t => {
   const film = mkv({gops:6, gop:24});
-  for (const [what, options, reason, made = film] of [['no tag', {tag:null}, 'no-validator'], ['a weak one', {tag:'W/"a"'}, 'no-validator'], ['a long header', {}, 'no-index', mkv({gops:6, gop:24, extras:[el('ec', Buffer.alloc(70000))]})],
+  for (const [what, options, reason, made = film] of [['no tag', {tag:null}, null], ['a weak one', {tag:'W/"a"'}, null], ['a long header', {}, 'no-index', mkv({gops:6, gop:24, extras:[el('ec', Buffer.alloc(70000))]})],
     ['HEVC', {}, 'codec', mkv({gops:6, gop:24, codec:'V_MPEGH/ISO/HEVC'})]]) {
     const {page, address, arm, service} = await matroska(t, made, {options:{origin:options}}), session = arm();
     assert.ok((await read(address, '0-')).equals(made.file), what);
-    assert.equal(await page.ask(session, frameTime(30)), 'null', what);
-    assert.deepEqual(service.log.filter(entry => entry.reason).map(entry => entry.reason), [reason], what);
+    assert.equal(await page.ask(session, frameTime(30)), reason ? 'null' : 30, what);
+    assert.deepEqual(service.log.filter(entry => entry.reason).map(entry => entry.reason), reason ? [reason] : [], what);
   }
   // The second connection leads elsewhere, with the same tag and length.
   const other = mkv({gops:6, gop:24, sample:(item, r) => picture(item.number + 100, item.key ? 5 : 1, film.samples[item.index].bytes.length - 4, r)}), cut = film.samples[60].offset + 9;
@@ -1810,7 +1962,8 @@ test('one watcher at a time, and one that cannot be reset disturbs nothing', asy
   const speech = relay.watch(() => ({observe() {}, stop() {}}));
   assert.ok(speech);
   session.arm(own, {uniqueToken:'1', respond(reply) { replies.push(reply); }});
-  assert.deepEqual(replies, [{returnValue:false, errorText:'Frames unavailable', reason:'busy'}]);
+  assert.deepEqual(replies, [{returnValue:false, errorText:'Frames unavailable', reason:'busy',
+    proof:{basis:'tag', tag:'strong', index:'fresh', resource:'same', answer:'short-index'}}]);
   // A watcher without reset, or with a broken one, leaves delivery alone.
   const broken = await origin(t, film, {breakAt:film.samples[30].offset});
   for (const reset of [undefined, () => { throw new Error('broken'); }]) {

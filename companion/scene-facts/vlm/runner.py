@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-SECONDS = 14  # a little more than vlm.js waits
+SECONDS = 35  # fallback watchdog after the 30-second job deadline in vlm.js
 MEMORY = 4 * 1024 ** 3
 BYTES, SIDES = 400 * 1024, (64, 640)
 TYPE = (
