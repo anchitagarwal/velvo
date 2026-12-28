@@ -73,7 +73,7 @@ test('the TV pairs and asks for facts over verified TLS', async t => {
   assert.equal(paired.returnValue, true);
   assert.deepEqual([paired.reply.instance, paired.reply.binding, paired.reply.disclosure], [INSTANCE, INSTANCE + ':brave', service.disclosure]);
   const status = await ask(client, checking(port, { token: paired.reply.token }));
-  assert.deepEqual(status.reply, { v: 1, instance: INSTANCE, binding: INSTANCE + ':brave', disclosure: service.disclosure });
+  assert.deepEqual(status.reply, { v: 1, instance: INSTANCE, binding: INSTANCE + ':brave', disclosure: service.disclosure, scene: ['past'] });
   const body = facts({ consent: { disclosure: service.disclosure.id, research: true, frame: false, dialogue: false } });
   const one = subscribe(client, payload(port, { token: paired.reply.token, body })), answer = await one.done();
   assert.deepEqual([answer.reply.research, answer.reply.cards.length], ['done', 2]);

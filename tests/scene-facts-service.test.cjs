@@ -64,6 +64,10 @@ test('the search request is the documented one and carries the title and the key
     assert.ok(!/tonight|meet/i.test(url.searchParams.get('q')), 'a line of dialogue is never searched');
   });
   assert.equal(new URL('https://x.invalid' + calls[1].path).searchParams.get('q'), '"Glass Harbor" 2031 film lighthouse scene filming location');
+  // The paused moment goes to no search, neither its second nor anything finer.
+  const later = cloud(() => brave(PAGES));
+  await later.ask({ dialogue: ['Meet me at the lighthouse tonight.'], scene: { time: 1234, duration: 7200, past: true } }, { dialogue: true });
+  assert.deepEqual(later.calls.map(call => [call.host, call.path, call.headers, call.body]), calls.map(call => [call.host, call.path, call.headers, call.body]));
 });
 
 test('a scene card needs its clue in this very scene, and says that it is about the title and not which scene', async () => {
@@ -249,6 +253,10 @@ test('a request holds only what the contract names and was permitted', () => {
   bad({ consent: allowed, frame: 'data:image/png;base64,AAAA' }); bad({ consent: allowed, frame: 'https://x.invalid/a.jpg' });
   bad({ consent: allowed, frame: 'data:image/jpeg;base64,' + Buffer.alloc(200, 1).toString('base64') });
   bad({ scene: { time: 10, duration: 5 } }); bad({ scene: { time: -1, duration: 5 } }); bad({ scene: { time: 1.5, duration: 5 } });
+  // Only word that the moment is past time, and only as true.
+  assert.deepEqual([parseRequest(facts()).scene, parseRequest(facts({ scene: { time: 5, duration: 5, past: true } })).scene], [{ time: 600, duration: 7200, past: false }, { time: 5, duration: 5, past: true }]);
+  for (const past of [false, 1, 'true', null, 0.5]) bad({ scene: { time: 5, duration: 5, past } });
+  bad({ scene: { time: 5.5, duration: 5, past: true } }); bad({ scene: { time: 5, duration: 5, exact: true } });
   bad({ work: work({ season: 1, episode: 1 }) }); bad({ work: work({ kind: 'episode' }) });
   ['http://10.0.0.1/movie/user/pass/1.mkv', 'panel.example.com', 'get.php?username=x', '192.168.1.4', 'a'.repeat(40), 'x\u202ey', '---', '', 'name@host.tv', 'host.example:8080/x', 'user: someone', 'Şifre: gizli', 'KULLANICI ADI = biri', 'ab12cd34ef56ab78'].forEach(text => {
     bad({ work: work({ title: text }) });
@@ -350,6 +358,28 @@ test('notes of this Mac need no network, and a timed one only shows at its time 
   invalid(note => { delete note.facts[0].source; }); invalid(note => { note.facts[0].source.url = 'http://example.org/'; });
   invalid(note => { note.facts[0].template = 'constructor'; }); invalid(note => { note.facts[1].to = 100; }); invalid(note => { note.facts[0].extra = 1; });
   invalid(note => { note.facts[0].clue = 'bridge'; }); // about the whole title
+});
+
+test('a timed note counts from its first second to its last one, both included, and not a fraction of a second after that', async () => {
+  const notes = [readNote(NOTE)], service = createService({ instance: 'mac1', notes: () => notes });
+  const at = async scene => (await service.facts(parseRequest(facts({ scene: { duration: 7200, ...scene } })), new AbortController().signal)).cards.map(card => card.match).join();
+  // From 590 to 640. past: the moment is later than time, as 640.5 is.
+  for (const [time, past, shown] of [[589, true, 'title'], [590, false, 'scene,title'], [590, true, 'scene,title'], [639, true, 'scene,title'], [640, false, 'scene,title'], [640, true, 'title'], [641, false, 'title']])
+    assert.equal(await at({ time, ...(past ? { past } : {}) }), shown, `${time}${past ? ' and more' : ''}`);
+});
+
+test('a fact with a time comes before any number of others, and the limit never cuts it off', async () => {
+  const source = { title: 'Location book', url: 'https://example.org/book' }, fact = (text, over) => ({ template: 'note', kind: 'prop', values: { text }, source, ...over }), many = Array.from({ length: 20 }, (_, i) => fact(`General ${i}.`));
+  const notes = [readNote({ work: NOTE.work, facts: [...many, fact('Timed.', { from: 590, to: 640 }), fact('Later.', { from: 900, to: 950 }), ...many] })];
+  const see = async (service, over) => (await service.facts(parseRequest(facts(over)), new AbortController().signal)).cards.map(card => card.values.text + ' ' + card.match);
+  const local = createService({ instance: 'mac1', notes: () => notes });
+  const first = await see(local);
+  assert.deepEqual([first.length, first[0], first.filter(text => / scene$/.test(text))], [LIMITS.cards, 'Timed. scene', ['Timed. scene']]);
+  assert.ok((await see(local, { scene: { time: 700, duration: 7200 } })).every(text => / title$/.test(text)), 'and at another time there is none');
+  // Past its end, the note leaves its place to another.
+  assert.deepEqual((await see(local, { scene: { time: 640, duration: 7200 } }))[0], 'Timed. scene');
+  const over = await see(local, { scene: { time: 640, duration: 7200, past: true } });
+  assert.deepEqual([over.length, over.filter(text => / scene$/.test(text))], [LIMITS.cards, []]);
 });
 
 // --- Settings and the private API ---------------------------------------
@@ -493,7 +523,7 @@ test('facts need a paired token, and revoking it works at once', async t => {
 test('status tells a paired player which installation and providers this is, and takes nothing else', async t => {
   const { service, calls } = cloud(() => brave(PAGES), { revision: 3 }), { port, token, store, logs } = await running(t, service), auth = { Authorization: 'Bearer ' + token };
   const status = (body = { v: 1 }, headers = auth) => call(port, { url: '/v1/status', body, headers });
-  assert.deepEqual((await status()).json, { v: 1, instance: 'mac1', binding: 'mac1.3:brave', disclosure: { id: 'mac1.3:brave', search: 'Brave Search', analysis: null } });
+  assert.deepEqual((await status()).json, { v: 1, instance: 'mac1', binding: 'mac1.3:brave', disclosure: { id: 'mac1.3:brave', search: 'Brave Search', analysis: null }, scene: ['past'] });
   assert.equal((await status({ v: 1 }, {})).status, 401);
   for (const body of [{}, { v: 2 }, { v: 1, work: work() }, []]) assert.equal((await status(body)).status, 400);
   store.revoke('all');

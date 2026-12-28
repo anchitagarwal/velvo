@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Facts the owner of this Mac wrote down, one JSON file per title. They need
 // no network. Each must name its source. A fact with a time is used only for
-// the same edition and length, and only once that time has been reached.
+// the same edition and length, and only from that time to its end, both
+// included. A moment that the player says is past the end's second is not.
 'use strict';
 
 const fs = require('node:fs');
@@ -70,7 +71,7 @@ function cardsAt(notes, work, scene, language, seen = []) {
     note.facts.forEach(fact => {
       if (fact.episode !== null && (fact.season !== work.season || fact.episode !== work.episode)) return;
       const timed = fact.from !== null;
-      if (timed && (work.cut !== mine.cut || !mine.duration || Math.abs(mine.duration - scene.duration) > 5 || scene.time < fact.from || scene.time > fact.to)) return;
+      if (timed && (work.cut !== mine.cut || !mine.duration || Math.abs(mine.duration - scene.duration) > 5 || scene.time < fact.from || (scene.past ? scene.time >= fact.to : scene.time > fact.to))) return;
       const values = {...fact.values};
       if (values.textTr) { if (language === 'tr') values.text = values.textTr; delete values.textTr; }
       const maybe = seen.includes(fact.clue) && work.cut === mine.cut && !!mine.duration && Math.abs(mine.duration - scene.duration) <= 5 && (work.kind === 'movie' || fact.episode !== null);

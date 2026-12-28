@@ -394,6 +394,11 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .fp-seen { padding: 18px 22px; margin-bottom: 14px; border: 2px dashed rgba(255,193,77,.55); border-radius: 14px; }
 .fp-seen .fp-kind { font-size: 25px; color: #ffd88c; }
 .fp-seen .fp-value { display: block; font-size: 40px; color: #fff; }
+.fp-row { position: relative; padding: 18px 64px 18px 22px; margin-bottom: 14px; border: 2px solid rgba(255,255,255,.2); border-radius: 14px; }
+.fp-row::after { content: ''; position: absolute; right: 28px; top: 50%; width: 14px; height: 14px; margin-top: -9px; border-top: 4px solid #aeb3bd; border-right: 4px solid #aeb3bd; transform: rotate(45deg); }
+.fp-row.focus { border-color: #fff; background: rgba(255,255,255,.14); }
+.fp-row b { display: block; font-size: 27px; }
+.fp-row small { display: block; margin-top: 4px; font-size: 22px; color: #c3c7cf; }
 .fp-more { padding: 10px; border: 2px solid transparent; border-radius: 18px; }
 .fp-more.focus { border-color: #fff; }
 .fp-guess { padding: 14px 20px; border: 2px dashed rgba(255,193,77,.55); border-radius: 14px; font-size: 22px; color: #ffd88c; }

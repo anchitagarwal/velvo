@@ -672,7 +672,7 @@ test('the TV asks for this analyzer by its name, in both modes and languages', (
 });
 
 test('a clue is shown first and by itself, with no note, no place and no search, and never as a fact', () => {
-  const texts = { en: [/^Possible visual clueYour Mac's guess from the picture, not a fact: BridgeIt may be wrong\. It does not tell which scene or place this is\.$/, /Facts found|This scene/], tr: [/^Olası görsel ipucuMac'in görüntüden tahmini, bilgi değil: KöprüYanlış olabilir\. Hangi sahne ya da yer olduğunu göstermez\.$/, /Bulunan bilgiler|Bu sahne:/] };
+  const texts = { en: [/^Possible visual clueYour Mac's guess from the picture, not a fact: BridgeIt may be wrong\. It does not tell which scene or place this is\.$/, /Scene facts for this moment|This scene/], tr: [/^Olası görsel ipucuMac'in görüntüden tahmini, bilgi değil: KöprüYanlış olabilir\. Hangi sahne ya da yer olduğunu göstermez\.$/, /Bu anın sahne bilgileri|Bu sahne:/] };
   for (const [lang, [right, wrong]] of Object.entries(texts)) for (const [mac, answer] of [[LOCAL, SEEN], [WEB, FOUND], [WEB, { ...FOUND, research: 'network' }], [WEB, { ...FOUND, research: 'identity' }]]) {
     const s = tv({ mac, lang, answer, consent: {} });
     assert.equal(s.state, 'none');
@@ -683,10 +683,12 @@ test('a clue is shown first and by itself, with no note, no place and no search,
   }
   // Nothing recognized, or no look at all: nothing is claimed.
   for (const vision of ['none', 'late', 'busy', 'failed']) { const s = tv({ answer: { ...SEEN, vision, clues: [] }, consent: {} }); assert.deepEqual([s.state, s.seen()], ['none', null], vision); }
-  // With places the clue stays first, and the way with the remote begins at a card.
+  // With places the clue stays first, and the way with the remote begins at the way to them.
   const place = { kind: 'location', template: 'filmed_at', values: { place: 'Verrin Bridge' }, match: 'title', clue: null, from: null, to: null, origin: 'wikidata', source: { title: 'Wikidata', url: 'https://www.wikidata.org/wiki/' + WORK + '#P915', place: 'https://www.wikidata.org/wiki/' + AT.bridge } };
   const s = tv({ mac: WEB, answer: { ...FOUND, cards: [place] }, consent: {} });
-  assert.deepEqual([s.state, s.seen().parentNode.children[0] === s.seen(), s.focused().getAttribute('data-key')], ['results', true, 'facts-card-0']);
+  assert.deepEqual([s.state, s.seen().parentNode.children[0] === s.seen(), s.focused().getAttribute('data-key')], ['none', true, 'facts-title']);
+  s.press('facts-title');
+  assert.equal(s.seen(), null, 'the guess is not among the facts');
   assert.match(s.node('facts-card-0').textContent, /The title in general/);
 });
 

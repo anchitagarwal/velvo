@@ -10,11 +10,13 @@ It answers one question: which picture does the file show at the time the player
 |---|---|
 | `service/avc-track.js` | Reads the one video track from index bytes the relay holds, or names the reason it will not. Finds the sample shown at a time |
 | `service/avc-mkv.js` | The same for a Matroska file, from the header the relay holds, and follows its blocks from the first cluster on |
+| `service/hevc-track.js`, `service/hevc-params.js` | The same for HEVC in a Matroska file: strict VPS/SPS/PPS parsing through RBSP trailing bits (mirrored in `companion/scene-facts/hevc-params.js`), what one picture is, the order shown, and the bytes that go to the Mac ([HEVC](#hevc)) |
 | `service/mp4-late-index.js` | Puts the index of an MP4 together that the relay did not have at the opening, mostly since it is at the end of the file. From ranges that are read anyway |
 | `service/mp4-startup.js` | For that, `boxWalk` and `walkOn`: follow the boxes of a file by their sizes, from its first byte |
 | `service/frame-capture.js` | Keeps whole compressed video samples in a ring of 24 MiB and gathers what one picture needs |
 | `service/frame-session.js` | Who may keep video and collect an answer: arms, parts, expiry |
-| `service/index.js` | Two private Luna methods, `frames` (a subscription) and `frame`, and the wish `frames: true` on `open` |
+| `service/index.js` | Private Luna methods: `frames` (a subscription), `frame` and, for HEVC, `sceneStill` (a subscription). The wishes `frames: true` and `hevc: true` on `open` |
+| `service/scene-facts.js`, `companion/scene-facts/video.js` | For HEVC only: the way over verified TLS to the paired Mac, and the decoder there |
 | `service/vod-relay.js` | `relay.watch(create)`: hands over bytes once playback's socket accepted them, and now says when the origin broke off (`reset`), how much of the index is there (`index`, `late`) whether all its bytes are one named copy from one address (`single`), and if not, whether all that playback got is of one answer (`sole`). `relay.proof()` says why, in fixed words |
 | `app/js/relay-frame.js` | `A.relayFrame.arm`: transport, WebCodecs, JPEG, guards. ES5 |
 | `app/js/vod-relay.js` | Optional last argument `keepFrames` of `A.openVodRelay` |
@@ -259,7 +261,7 @@ The relay also notes how far the player has the file without a gap from its firs
 - `frame` takes a time, the number of the next part, or a request to drop the answer. There is no way to ask for a place or range in the file, and the reply holds no address, position, title or token. There is no HTTP route.
 - One message holds at most 256 KiB of video (about 350 KB as text). The app fetches one part after the other, so one is in flight. An answer not collected and confirmed within 10 s is dropped. A timer does that, and since a timer may be late itself, each part and the confirmation also check a clock that no one sets (`process.hrtime`). If that went back, the answer is dropped as well.
 - The index and media are treated as hostile. Tables are checked in slices of 8,192 entries and can be given up at each one.
-- Nothing is stored, logged or sent. `stats()` holds counts, bytes and milliseconds.
+- Nothing is stored or logged. Video is sent only for [HEVC](#hevc), with a permission of its own. `stats()` holds counts, bytes and milliseconds.
 
 ## Limits on work and memory
 
@@ -538,8 +540,8 @@ An MKV has no list of samples. What a picture is and when it is shown is known o
 **What the file has to be**
 
 - `matroska`, with one info, one track list and clusters of known size. The seek head has to agree with what is found, and may name only the usual parts of a file. One that names another seek head is refused before anything is kept, since that one could tell of ordered chapters where playback has not been yet. A further seek head after the first cluster ends the capture when playback comes to it. No linked files and no ordered chapters.
-- Exactly one video track, enabled, `V_MPEG4/ISO/AVC` to the byte, not encoded or compressed by the container, square pixels, progressive or unstated (`FlagInterlaced` 0 or 2, anything else is refused), no cropping, projection, stereo or alpha. Its codec record passes the same check as an MP4's.
-- No codec delay or track offset on any track, no track scale but 1.
+- Exactly one video track, enabled, `V_MPEG4/ISO/AVC` to the byte (or `V_MPEGH/ISO/HEVC`, [if that is wished for](#hevc)), not encoded or compressed by the container, square pixels, progressive or unstated (`FlagInterlaced` 0 or 2, anything else is refused), no cropping, projection, stereo or alpha. Its codec record passes the same check as an MP4's.
+- No codec delay or track offset on any track, no track scale but 1. With [HEVC](#hevc) alone a small delay of the sound is allowed for.
 - The first cluster and the first picture at time zero, and no block of any track before zero. No answer is given until a plain block of every sound track has come by to its last byte. One that is empty, laced, not shown or has reserved bits does not count, and one in a block group counts only if it is alone in it, once all of the group has come by. What else a group may say, even a plain duration, is not checked for sound, so it is no proof. The times of clusters need not rise, so nothing else rules out that one begins before zero.
 - If a duration is declared, it is one finite positive number. A picture that begins after it ends the capture (`timing`), and nothing is shown beyond it.
 
@@ -573,13 +575,41 @@ It does not go on at the next IDR picture after any of these, since that one cou
 - Ordered chapters at the end of a file that its header does not mention are noticed only when playback gets there.
 - Groups that do not fit into 24 MiB together with the start of the next. An MKV therefore reaches less far than an MP4 at a high bit rate.
 - **Many ffmpeg remuxes.** By default ffmpeg 8.1.2 moves the video of a film with AAC to 21 ms, and without that shift the sound begins at -21 ms (`start`). AAC it encoded itself has a codec delay (`edits`), as Opus does. Films of uneven picture durations get block groups (`blocks`). How players place such a start on their clock is not known here, so none is guessed.
-- WebM, HEVC and all that is not covered in an MP4.
+- WebM and all that is not covered in an MP4. HEVC, unless [the Mac may decode it](#hevc).
 
 As with an MP4, a miss while the session is alive is not followed by a try with the canvas. Once a file was refused there is no session, and the ordinary permitted try with the canvas is made as without this feature.
 
 ### HEVC
 
-Looked at and declined, in both containers. The check of parameter sets, slices and order that makes an H.264 answer certain would have to be written anew for VPS, SPS, PPS and slice headers. Pictures that lead an open random access point (CRA with RASL) are dropped after a start there, so a group is not closed as it is here. Most such films are 10 bit and HDR, which a small JPEG would not show rightly without tone mapping. It could not be proven offline either: in a separate check by the lead, headless Chrome said `isConfigSupported: false` to a synthetic `hvc1.1.6.L63.90` with its record. Such files are refused (`codec`): the relay keeps no video of them. With no session left, the ordinary permitted try with the canvas remains, as it does without this feature. On the C3 that has given no picture so far.
+Status: experimental, tested offline and in Chrome on a Mac, **not on the C3**. Matroska only.
+
+On the C3, WebCodecs said it could decode HEVC and gave no picture, with either form of the samples. So the paired Mac does it, and only with a further permission that is **off by default** on both sides: `video on` on the Mac, then **Send HEVC video to my Mac to decode** on the TV, below the permission to keep video. Without it HEVC is refused as before (`codec`), and nothing is kept of it. H.264 never leaves the TV.
+
+**The way.** The video never goes to the app.
+
+1. The app opens the relay and arms with `hevc: true`. For HEVC the service answers `remote: true`.
+2. At a press, after the Mac has confirmed itself and only if the answer is not remembered, the app calls `sceneStill` with the arm, its question, the time and the pairing.
+3. The service gathers what that picture needs into one body and opens a TLS connection to the Mac, verified as for the facts. The body leaves only after the Mac accepted the token, the binding and the length (`100-continue`).
+4. The Mac decodes it and returns one JPEG of at most 320 × 180 and 70 KiB with its size and the time of the picture. The service compares these with what it asked for, and whether the arm and the question still count. Then the app confirms it exactly like a picture of its own and uses it in the ordinary request for facts.
+
+**What is sent.** The three kinds of parameter sets the header declares (VPS, SPS, PPS), and the slices of the pictures from the last place to start up to the wanted one, in decoding order. Pictures that nothing refers to are left out, except the wanted one. For each there is its size and its time after the first one. Notes in the video (SEI), delimiters, filler, sound, subtitles, names, addresses, the place in the film and everything else of the container are omitted. Parameter sets are parsed strictly through their RBSP trailing bits on both the TV and the Mac, rejecting trailing bytes, bad escapes and unsupported extensions. Slice payloads beyond their slice headers are not verified; damage or unexpected bytes inside a slice payload are left to the decoder, as with H.264 above. At most 8 MiB, 360 pictures and 10 seconds (from the first sent picture to any sent picture, reordered references included, and to the paused moment), else there is no picture (`limit`). Nothing more is read from the origin.
+
+**What the file has to be.** As for H.264 above, and:
+
+- Main or Main 10, 4:2:0, progressive, square pixels, up to 4096 × 2304, one VPS, one SPS and up to 8 PPS, each parsed strictly through its RBSP trailing bits with no extensions or trailing bytes, and identical wherever repeated.
+- One layer. Each sample is one whole picture whose slices belong together. Anything else ends the capture (`malformed`).
+
+**Groups may be open.** A group begins at any IRAP picture (IDR, CRA, BLA). Pictures that follow such a start but are shown before it (RASL, RADL) are never sent and never the answer (`leading`). Inside a group the order the slices state has to be the order of the times, or there is none (`timing`). The end of a picture is certain if the next one in the count is there, or the whole group.
+
+**A sound track that says it is late.** AC-3 and Opus from ffmpeg declare a codec delay, of 5.3 and 6.5 ms. Whether a player moves its clock by it is not known, nor in which direction. So up to 20 ms on a sound track is allowed for: the picture has to be the same with the clock moved forward, back and not at all. The margin at each change of picture grows from 1.5 ms by the longest delay, and within it there is no answer (`boundary`). At 24 pictures a second and 5.3 ms that is about a third of all moments, with 20 ms all of them. A delay of the video, of subtitles or beyond 20 ms, a track offset, ordered chapters and linked files are refused (`edits`).
+
+**What ends it.** Back, a seek, a newer press, the end of the relay, a withdrawn permission, a revoked player or changed settings on the Mac, or 9 s in the service. The connection is closed and the Mac kills the program. The app waits up to 12 s for the picture in place of 3 s, and the whole press may take that much longer. The time a Qwen model has for the picture stays the same.
+
+**What a picture does not say.** It is the one the file shows at the player's clock. What the screen shows at that moment is not known, and a paused Chrome often shows the next one. HDR is not tone mapped, so its pictures look brighter or flatter.
+
+**Measured offline.** `node tools/browser-fixture/run-scene-video.cjs` plays numbered clips of 1920 × 800 at 23.976 pictures a second, made by x265 with open groups and B pictures, in Chrome through the real app, service, TLS connection and decoder. The analysis is a stand-in. Of 33 questions in three clips (Main 10 with AC-3, Main with Opus, Main 10 without sound) 21 got a picture, all with the number of the clock. The others were too close to a change, or after a seek, where nothing is expected. The picture on the screen was the same in 9 and the next one in 12. 205 to 641 KiB went to the Mac, decoding took 133 ms at most, starting the program included, and there was one origin request with and without. In that Chrome the player itself breaks off after some 14 s and asks again, which without an `ETag` ends what is kept.
+
+**Not known.** Whether the C3 keeps to the 8 ms of a call with HEVC of a high bit rate (`load`), how it reads such a file, how long 8 MiB take over its Wi-Fi, and what its clock does with a delay of the sound. A clip of 114 Mbit/s gave no picture at all, as its groups do not fit into the ring.
 
 ## Check on the C3
 

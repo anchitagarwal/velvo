@@ -22,9 +22,13 @@
 // from the first cluster on, without a gap in the file. A byte that never came
 // by, or too much work, is the end of what can be known. How long a picture is
 // shown is certain only once the next IDR picture has arrived whole.
+//
+// HEVC in Matroska (hevc-track.js), only if the caller asks for it: what is
+// given out then is one body for the viewer's Mac, not samples for the app.
 
 const {readVideoTrack, pictureKind} = require('./avc-track');
 const {readMkvVideo, followVideo} = require('./avc-mkv');
+const {hevcPicture, countOrder, packHevc} = require('./hevc-track');
 const {mediaPlace, need} = require('./aac-track').mp4;
 
 const BLOCK = 1024 * 1024;
@@ -33,6 +37,7 @@ const MAX_RECORDS = 16384;            // samples in the ring
 const MAX_SAMPLE = 4 * BLOCK;
 const MAX_GROUP = 8 * BLOCK;          // one answer
 const MAX_UNITS = 360;
+const MAX_SPAN = 10, MAX_SPAN_US = 10000000; // hard presentation span for HEVC, in s and us
 const MAX_NALS = 4096;                // units walked for one answer
 const SAMPLE_NALS = 128;              // and for one Matroska picture as it arrives
 // One call may cover a prepared range of 4 MiB. It stops at either limit; the
@@ -53,7 +58,7 @@ const GUARD = 0.0005, TINY = 1e-9;
 // native playback has the file without a gap from its first byte on), index() ({state: 'none', 'partial' or
 // 'whole', bytes (all of its length in any state), mediaData}), total, held()
 // (pieces of the file in memory), detach() (called once, first, however this
-// ends), onEnd(reason), late() (the late index, if index() says 'none').
+// ends), onEnd(reason), late() (the late index, if index() says 'none'), hevc (whether a Matroska file may hold that).
 function createFrameCapture(options) {
   const clock = options.now || (() => { const t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; });
   const capacity = options.capacity || MAX_KEPT; // tests only
@@ -65,7 +70,7 @@ function createFrameCapture(options) {
   let ended = false, reading = false, readBy = 0, track = null, late = null, adrift = 0;
   let follow = null, place = null, ready = false; // the way to the media data, where it is, and whether both fit
   let blocks = [], head = 0;          // the ring, and how much was ever reserved in it
-  let records = new Map();            // sample -> {at, next, size}, oldest first. Of Matroska also {ticks, key, simple, units}
+  let records = new Map();            // sample -> {at, next, size}, oldest first. Of Matroska also {ticks, key, simple, units}, of HEVC what hevcPicture() says too
   let film = null;                    // the Matroska file: {track, blocks, groups, open, latest, count, record}
   let steps = 0, began = 0, limited = false;
   let spent = 0, spentSince = 0, restUntil = 0;
@@ -180,15 +185,15 @@ function createFrameCapture(options) {
   // their number, in decoding order, and its times in ticks, until being null
   // while it is open and for good if something in it was not plain.
   function openFilm(header) {
-    const {track:found, reason} = readMkvVideo(header, options.total, exhausted);
+    const {track:found, reason} = readMkvVideo(header, options.total, exhausted, options.hevc === true);
     if (!found) { end(reason); return; }
-    film = {track:found, groups:[], open:null, latest:-1, floor:-1, count:0, record:null, blocks:followVideo(found, {
+    film = {track:found, groups:[], open:null, latest:-1, floor:-1, count:0, record:null, entry:null, before:null, blocks:followVideo(found, {
       exhausted, picture:beginPicture, part:(bytes, from, to) => {
         const {record} = film;
         store(record.at + record.next, bytes, from, to);
         record.next += to - from;
       }, whole:endPicture,
-      unsure:() => { film.open = null; }
+      unsure:() => { film.open = film.before = null; }
     })};
     ready = true;
   }
@@ -216,7 +221,7 @@ function createFrameCapture(options) {
     const {record, latest, track:{config}} = film, {ticks, key, simple} = record, number = film.count - 1;
     // No more units than this call has steps left. If that was too few, or the
     // time is up, it ends here, even if no byte is left to look at.
-    const most = Math.min(SAMPLE_NALS, MAX_STEPS - steps), nals = {units:most}, kind = pictureKind(config, view(record), nals);
+    const most = Math.min(SAMPLE_NALS, MAX_STEPS - steps), nals = {units:most}, kind = (config.hevc ? hevcPicture : pictureKind)(config, view(record), nals);
     film.record = null;
     record.units = most - nals.units;
     walked(record.units);
@@ -227,6 +232,7 @@ function createFrameCapture(options) {
     // One that is not a whole picture could hold anything, such as other
     // parameter sets. It is not searched for them.
     need(kind, 'malformed');
+    if (config.hevc) { endHevc(number, Object.assign(record, kind), latest); return; }
     if (kind === 'idr') {
       need(ticks > latest, 'timing'); // and all before an IDR picture is shown before it
       film.floor = ticks;
@@ -240,6 +246,42 @@ function createFrameCapture(options) {
     // An IDR picture without the mark is neither.
     if (kind !== 'slice' || !simple) film.open = null;
     if (film.open) film.open.count++; else records.delete(number);
+  }
+
+  // A group of HEVC runs from one entry to the next as well, but what comes right
+  // after an entry may be shown before it (leading). That may need the group
+  // before, so it is in none. Its time only says how long the pictures of the
+  // group before are shown: until is the first time of all that follow it, and
+  // whole says that no more of these can come.
+  //   {first, base, until, whole, items}: items are its pictures, by number
+  function endHevc(number, record, latest) {
+    const {ticks, key, simple, entry, alone, leading} = record, {before} = film;
+    need(film.entry !== null || entry, 'start');
+    if (entry) {
+      need(ticks > latest, 'timing'); // all before it in the file is shown before it
+      if (before) before.whole = true;
+      if (film.open) { film.open.until = ticks; film.open.whole = alone; }
+      film.before = alone ? null : film.open;
+      // Until the first picture that is not leading, one may still be shown
+      // before this entry, but never before what preceded it (nor at all after IDR_N_LP).
+      film.floor = film.entry === null || alone ? ticks : latest;
+      film.entry = ticks;
+      film.open = key && simple ? {first:number, base:ticks, until:null, whole:false, items:[number]} : null;
+      if (film.open) film.groups.push(film.open); else records.delete(number);
+      return;
+    }
+    if (leading) {
+      need(ticks < film.entry && film.floor < film.entry, 'timing');
+      if (before) before.until = Math.min(before.until, ticks);
+      records.delete(number);
+      return;
+    }
+    need(ticks > film.entry, 'timing');
+    film.floor = film.entry;
+    if (before) before.whole = true;
+    film.before = null;
+    if (!simple || film.open && film.open.items.length >= MAX_WHOLE) film.open = null;
+    if (film.open) film.open.items.push(number); else records.delete(number);
   }
 
   function followFilm(from, bytes) {
@@ -256,6 +298,41 @@ function createFrameCapture(options) {
     adrift = 0;
     // What it leaves unread would be missing for ever.
     if (!walk.feed(bytes.subarray(walk.next() - from))) end('load');
+  }
+
+  // The same for HEVC. Without a next group the end of a picture is certain if
+  // the one that follows it in the count of its slices has arrived: nothing can
+  // come in between. The sound of the file may say that it is late, and a player
+  // may start its clock with the sound, without that delay, or move the pictures
+  // by it. So the picture has to be the same one all that time before and after.
+  function findHevc(seconds) {
+    const {track} = film, second = 1e9 / track.tick, margin = GUARD + 1 / second + track.delay + TINY;
+    let group = null;
+    for (const one of film.groups) if (one.base / second <= seconds) group = one;
+    if (!group || !film.blocks.settled()) return {reason:'missing'};
+    const list = group.items.map(number => records.get(number));
+    if (list.some(record => !record || record.next !== record.size)) return {reason:'missing'};
+    if (!countOrder(track.config, list)) return {reason:'timing'};
+    let chosen = 0, after = null;
+    list.forEach((record, i) => {
+      if (record.ticks / second <= seconds) { if (record.ticks >= list[chosen].ticks) chosen = i; }
+      else if (!after || record.ticks < after.ticks) after = record;
+    });
+    if (!group.whole && !(after && after.count === list[chosen].count + 1)) return {reason:'missing'};
+    if (group.until !== null && seconds >= group.until / second) return {reason:'leading'};
+    const begins = list[chosen].ticks / second, next = Math.min(after ? after.ticks : Infinity, group.until === null ? Infinity : group.until, track.length) / second;
+    if (seconds >= next) return {reason:'range'};
+    if (seconds - begins <= margin || next - seconds <= margin) return {reason:'boundary'};
+    if (seconds - group.base / second > MAX_SPAN) return {reason:'limit'};
+    // Only what the picture may need: in one layer, none that no other needs.
+    const before = list.slice(0, chosen + 1), flat = before.every(record => !record.layer), wanted = before.filter((record, i) => i === chosen || !flat || !record.spare);
+    const total = wanted.reduce((sum, record) => sum + record.slices, 0), nals = before.reduce((sum, record) => sum + record.units, 0);
+    if (wanted.length > MAX_UNITS || total > MAX_GROUP || nals > MAX_NALS || wanted.some(record => (record.ticks - group.base) / second > MAX_SPAN)) return {reason:'limit'};
+    const pictures = wanted.map(record => ({record, size:record.slices, stamp:Math.round((record.ticks - group.base) / second * 1e6)}));
+    if (pictures.some(one => one.stamp > MAX_SPAN_US)) return {reason:'limit'};
+    if (new Set(pictures.map(one => one.stamp)).size !== pictures.length) return {reason:'timing'};
+    const {width, height} = track.config;
+    return {body:packHevc(track.config, pictures, one => view(one.record)), pictures:pictures.length, width, height, stamp:pictures[pictures.length - 1].stamp, seconds:begins};
   }
 
   function findInFilm(seconds) {
@@ -385,7 +462,9 @@ function createFrameCapture(options) {
   // clock: {config, units:[{size, stamp, key}], data, target, seconds}, in
   // decoding order and in memory of its own. Otherwise {reason}: ended,
   // pending (nothing could be kept yet), undelivered, range, boundary, timing,
-  // missing, limit or malformed.
+  // missing, limit or malformed. For HEVC it is {body, pictures, width, height,
+  // stamp, seconds} instead, see packHevc(), or also leading: the picture
+  // comes right after a place to start and is shown before it.
   //
   // undelivered: the relay read all that a picture rests on besides its own
   // video from one answer, but the player does not have all of it. That is all
@@ -393,7 +472,7 @@ function createFrameCapture(options) {
   // the first cluster of a Matroska file.
   const undelivered = () => alone && !(options.through() >= (film ? film.track.first : place.start));
   function take(seconds) {
-    const answer = ended ? {reason:'ended'} : !ready ? {reason:'pending'} : undelivered() ? {reason:'undelivered'} : film ? findInFilm(seconds) : find(seconds);
+    const answer = ended ? {reason:'ended'} : !ready ? {reason:'pending'} : undelivered() ? {reason:'undelivered'} : film ? film.track.config.hevc ? findHevc(seconds) : findInFilm(seconds) : find(seconds);
     if (answer.reason) stats.misses++; else stats.hits++;
     return answer;
   }
@@ -457,6 +536,8 @@ function createFrameCapture(options) {
       end(reason);
     },
     stop() { end('stopped'); },
+    // Whether pictures have to be decoded elsewhere. Known from the start.
+    remote:() => !!film && film.track.config.hevc === true,
     stats:() => Object.assign({}, stats, {memory:memory(), samples:records.size, ready, active:!ended})
   };
 }

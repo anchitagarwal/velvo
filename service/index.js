@@ -84,7 +84,7 @@ service.register('open', async message => {
     if (session !== current) { relay.close(); return; }
     session.relay = relay;
     // Before the app learns the address, so that not a byte goes by unseen.
-    if (message.payload.frames === true) try { pictures().attach(session); } catch (_) { /* playback goes on without */ }
+    if (message.payload.frames === true) try { pictures().attach(session, message.payload.hevc === true); } catch (_) { /* playback goes on without */ }
     const response = {returnValue: true, url: relay.url, cacheHit: relay.cacheHit, container: relay.container, frontIndexed: relay.frontIndexed};
     mp4Diagnostics(relay, response);
     message.respond(response);
@@ -114,6 +114,11 @@ service.register('frames', message => {
 }, message => {
   if (current && (current.frames || current.lapse)) pictures().disarm(current, message.uniqueToken);
 });
+
+// The same from HEVC, which only the viewer's Mac can decode: one picture, for
+// an arm that the app has named, through the bridge of the scene facts.
+service.register('sceneStill', message => require('./scene-facts').still(message, gone => pictures().still(current, message.payload, gone)),
+  message => require('./scene-facts').cancel(message));
 
 service.register('frame', message => {
   if (message.sender !== APP || !message.payload) {

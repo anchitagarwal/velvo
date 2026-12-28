@@ -13,6 +13,7 @@
   var TIMEOUT = 22000, CHECK = 8000; // standard press budget and status budget
   var QWEN_WAIT = 37000; // from sending a Qwen picture, including the 35 s bridge wait
   var FRAME_WAIT = 3000; // of that for the picture. The search goes on without it
+  var VIDEO_WAIT = 12000; // instead, if the Mac may have to make it from video. The press gets that much longer
   var FRAME_MAX = 96 * 1024, CACHE_MAX = 24, CACHE_FOR = 30 * 60000;
   // An OK this soon after the panel changed was meant for what was there
   // before. It must not give a permission or close an answer.
@@ -20,6 +21,12 @@
 
   var KEEP = 'Görüntü için videoyu bellekte tut';
   var KEEP_NOTE = 'Film ya da bölüm oynarken gelen sıkıştırılmış videonun en çok 24 MiB kadarı bu TV\'nin belleğinde kalır, görüntü ondan hazırlanır. Diske yazılmaz. Sarınca, çıkınca ya da izni kapatınca silinir. Bazı MP4 dosyalarında çalışır. Bazı MKV dosyalarında da çalışır. Sarınca görüntü ancak oynatıcı videoyu baştan okumaya başlarsa geri gelir.';
+
+  // One more permission, for a Mac that decodes what this TV cannot. The number
+  // is that of what is asked here. Another one is another question.
+  var VIDEO_VERSION = 1;
+  var VIDEO = 'HEVC videoyu çözmesi için Mac\'ime gönder';
+  var VIDEO_NOTE = 'Bu TV, HEVC ile sıkıştırılmış filmlerden görüntü hazırlayamaz. İzin verirsen sahne bilgisine her basışta, duraklattığın anı çözmeye yetecek sıkıştırılmış video Mac\'ine gider: en çok 8 MiB, 360 kare ve 10 saniye. Ses, altyazı ve adres gönderilmez. Mac ondan tek bir küçük görüntü hazırlayıp TV\'ye geri verir, videoyu saklamaz. Bazı MKV dosyalarında çalışır.';
 
   var KINDS = {location: 'Mekân', prop: 'Aksesuar', production: 'Yapım'};
   // The one slot, the label, the kind and whether it is about a clue.
@@ -94,6 +101,13 @@
     unseen: 'Mac görüntüye bakamadı, onsuz arandı.', unread: 'Görüntü okunamadı, onsuz arandı.'
   };
   var WIKIDATA_ITEM = /^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d{0,11}$/, WIKIDATA_CLAIM = /^https:\/\/www\.wikidata\.org\/wiki\/Q[1-9]\d{0,11}#P915$/;
+  // What is not about this very moment has a view of its own: its name, which
+  // takes the place of "Sahne bilgisi", and what it is about.
+  var POSSIBLE = ['Olası eşleşmeler', 'Bu ana ait olduğu doğrulanmadı.'];
+  var VIEWS = {
+    possible: {movie: POSSIBLE, episode: POSSIBLE},
+    title: {movie: ['Film bilgileri', 'Filmin geneli içindir, bu an için değil.'], episode: ['Dizi ve bölüm bilgileri', 'Dizinin ya da bölümün geneli içindir, bu an için değil.']}
+  };
   // What the Mac saw is shown by itself, also if nothing else was found.
   var SEEN = {head: 'Olası görsel ipucu', guess: 'Mac\'in görüntüden tahmini, bilgi değil:', doubt: 'Yanlış olabilir. Hangi sahne ya da yer olduğunu göstermez.'};
   function frameNote(disclosure) { return A.t(LOCAL.frameNote) + ' ' + disclosure.analysis + '. ' + A.t(disclosure.preview ? LOCAL.staysUnless : LOCAL.stays); }
@@ -140,17 +154,19 @@
   function bound(value) { return typeof value === 'string' && /^[\w.:-]{8,80}$/.test(value); }
   // Three shapes: providers on the web, recognition on the Mac alone, which may
   // offer its owner a look at the picture, or Wikidata, the only name known in
-  // its place. None is ever read as another.
+  // its place. None is ever read as another. video: the Mac can decode what this
+  // TV keeps, for the last two. Of another version it is as if it could not.
+  function withVideo(value, out) { if (value.video === VIDEO_VERSION && out.analysis) out.video = VIDEO_VERSION; return out; }
   function disclosureOf(value) {
     if (value && value.web !== undefined) {
       if (value.web !== 'Wikidata' || value.search !== null || value.local !== undefined || value.preview !== undefined || !text(value.id, 80) || value.analysis !== null && !text(value.analysis, 40)) return null;
-      return {id: value.id, search: null, analysis: value.analysis, web: value.web};
+      return withVideo(value, {id: value.id, search: null, analysis: value.analysis, web: value.web});
     }
     if (value && value.local !== undefined) {
       if (value.local !== true || value.search !== null || !text(value.id, 80) || !text(value.analysis, 40) || value.preview !== undefined && value.preview !== true) return null;
       var local = {id: value.id, search: null, analysis: value.analysis, local: true};
       if (value.preview) local.preview = true;
-      return local;
+      return withVideo(value, local);
     }
     if (!value || !text(value.id, 80) || !text(value.search, 40) || value.analysis !== null && !text(value.analysis, 40)) return null;
     return {id: value.id, search: value.search, analysis: value.analysis};
@@ -189,11 +205,16 @@
     if ((saved.local === true) !== (disclosure.local === true) || saved.web !== disclosure.web) return null;
     if (disclosure.local) {
       var sent = saved.frame === true;
-      return {local: true, research: null, frame: sent, dialogue: false, keep: sent && saved.keep === true, preview: sent && !!disclosure.preview && saved.preview === true};
+      return videoOf(saved, disclosure, {local: true, research: null, frame: sent, dialogue: false, keep: sent && saved.keep === true, preview: sent && !!disclosure.preview && saved.preview === true});
     }
     var frame = saved.research && !!disclosure.analysis && saved.frame === true;
     var choice = {research: saved.research, frame: frame, dialogue: saved.research && !disclosure.web && saved.dialogue === true, keep: frame && saved.keep === true};
     if (disclosure.web) choice.web = disclosure.web;
+    return videoOf(saved, disclosure, choice);
+  }
+  // Permission to send video needs that to keep it, and names its version.
+  function videoOf(saved, disclosure, choice) {
+    if (disclosure.video) choice.video = choice.keep && saved.video === disclosure.video;
     return choice;
   }
   // False if the Mac is no longer the one the viewer was asked about.
@@ -206,6 +227,7 @@
       frame: !!(choice.research && choice.frame), keep: !!(choice.research && choice.frame && choice.keep)};
     else A.prefs.sceneFacts = {grant: mac.grant, id: mac.disclosure.id, research: !!choice.research, frame: !!choice.frame, dialogue: !!choice.dialogue,
       keep: !!(choice.research && choice.frame && choice.keep)};
+    if (mac.disclosure.video && A.prefs.sceneFacts.keep && choice.video === true) A.prefs.sceneFacts.video = mac.disclosure.video;
     A.savePrefs();
     told();
     return true;
@@ -219,7 +241,13 @@
   // from one for another pairing or other providers.
   function keeps() {
     var mac = companion(), choice = canKeep(mac) && consent(mac);
-    return choice && choice.keep ? mac.grant + ' ' + mac.disclosure.id : null;
+    return choice && choice.keep ? mac.grant + ' ' + mac.disclosure.id + (choice.video ? ' video' + mac.disclosure.video : '') : null;
+  }
+  // Where video may go to be decoded, as the service needs it, or null if this
+  // profile does not permit that now.
+  function videoTo() {
+    var mac = companion(), choice = canKeep(mac) && consent(mac), address = mac && mac.address.split(':');
+    return choice && choice.video ? {host: address[0], port: +address[1], name: mac.name, ca: mac.ca, token: mac.token, binding: mac.binding, video: mac.disclosure.video} : null;
   }
 
   // ---------------------------------------------------------------- client
@@ -401,8 +429,10 @@
 
   // ---------------------------------------------------------------- answer
 
-  // clues are the accepted ones, and web tells whether the web was searched.
-  // local: the clues are what the Mac itself saw, so they can name a note.
+  // time is the paused moment itself, not its whole second, so that a note
+  // which ends at 610 is not about 610.8. clues are the accepted ones, and web
+  // tells whether the web was searched. local: the clues are what the Mac itself
+  // saw, so they can name a note.
   function readCard(raw, time, clues, web, local) {
     if (!raw || !has(TEMPLATES, raw.template) || !has(KINDS, raw.kind) || !raw.values || !raw.source) return null;
     var spec = TEMPLATES[raw.template], note = raw.template === 'note', mine = raw.origin === 'notes', value = raw.values[spec[0]], about = !!spec[3];
@@ -596,15 +626,16 @@
   // closes the panel.
   function open(host, context, on) {
     var F = A.focus, closed = false, stale = false, cancel = null, settled = 0, work = null;
+    var up = null; // from a view behind the first one: back to that
     var panel = A.h('div', 'facts-panel nt');
     panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-modal', 'true');
     panel.setAttribute('tabindex', '-1');
-    panel.setAttribute('aria-label', A.t('Sahne bilgisi'));
     // A press beside the controls must not take the focus from them.
     panel.addEventListener('mousedown', function (e) { e.preventDefault(); }, false);
     var head = A.h('div', 'fp-head', ICON);
-    head.appendChild(part('span', 'fp-title', A.t('Sahne bilgisi')));
+    var heading = part('span', 'fp-title', '');
+    head.appendChild(heading);
     head.appendChild(part('span', 'fp-time', A.fmtTime(context.time)));
     panel.appendChild(head);
     var status = part('div', 'fp-status', '');
@@ -619,9 +650,13 @@
 
     function stop() { if (cancel) cancel(); cancel = null; }
 
-    // Empties the panel for its next state.
-    function show(name, message) {
+    // Empties the panel for its next state. title: what it holds then, if that
+    // is not about the scene.
+    function show(name, message, title) {
       stop();
+      up = null;
+      heading.textContent = A.t(title || 'Sahne bilgisi');
+      panel.setAttribute('aria-label', heading.textContent);
       if (F.cur && panel.contains(F.cur)) F.cur = null;
       panel.setAttribute('data-state', name);
       status.textContent = message;
@@ -660,7 +695,7 @@
     // Asks before anything leaves the home, or a picture this TV. Lists who
     // gets what.
     function ask(mac) {
-      var now = consent(mac) || {}, picks = {frame: !!now.frame, dialogue: !!now.dialogue, keep: !!now.keep, preview: !!now.preview}, first = null, under = [];
+      var now = consent(mac) || {}, picks = {frame: !!now.frame, dialogue: !!now.dialogue, keep: !!now.keep, preview: !!now.preview, video: !!now.video}, first = null, under = [];
       var local = mac.disclosure.local, web = mac.disclosure.web, own = local || web; // recognized on the Mac itself
       show('consent', A.t(local ? LOCAL.ask : web ? WIKIDATA.ask : 'Web araması için izin gerekiyor'));
       body.appendChild(part('p', 'fp-text', own ? A.t(local ? LOCAL.about : WIKIDATA.about) : A.t('Yapımın adı, yılı, IMDb numarası ve bölümü Mac\'ine gider. Mac adı, yılı, bölümü ve sahneden tanınan bir sözcüğü şu hizmette arar:') + ' ' + mac.disclosure.search + '.'));
@@ -679,20 +714,22 @@
         reachable(A.fc(row, 'facts-' + name, act(function () {
           picks[name] = !picks[name];
           draw();
-          if (name === 'frame') under.forEach(function (one) { one(); });
+          if (name === 'frame' || name === 'keep') under.forEach(function (one) { one(); });
         })));
         draw();
         body.appendChild(row);
         if (!first) first = row;
         return {row: row, draw: draw};
       }
-      // Only with the picture it is for, and chosen again if that was dropped.
-      function dependent(name, label, note) {
+      // Only with what it is for (on, else the picture), and chosen again if that
+      // was dropped.
+      function dependent(name, label, note, on) {
         var one = toggle(name, A.t(label), A.t(note));
         function below() {
-          if (!picks.frame) picks[name] = false;
+          var there = picks[on || 'frame'];
+          if (!there) picks[name] = false;
           one.draw();
-          one.row.classList.toggle('hidden', !picks.frame);
+          one.row.classList.toggle('hidden', !there);
         }
         under.push(below);
         below();
@@ -701,19 +738,23 @@
       else toggle('dialogue', A.t('Son altyazı satırlarını da kullan'), A.t('En çok iki satır Mac\'ine gider ve orada kalır. Yalnızca "köprü" gibi tek bir sözcük aranabilir.'));
       if (!own && mac.disclosure.analysis) toggle('frame', A.t('Bu anın küçük bir görüntüsünü de kullan'), A.t('Mac üzerinden şuna gönderilir:') + ' ' + mac.disclosure.analysis + '. ' + A.t('Bu TV\'de okunamayabilir. Saklanmaz.'));
       if (canKeep(mac)) dependent('keep', KEEP, KEEP_NOTE);
+      if (canKeep(mac) && mac.disclosure.video) dependent('video', VIDEO, VIDEO_NOTE, 'keep');
       if (mac.disclosure.preview) dependent('preview', LOCAL.preview, LOCAL.previewNote);
       // If the Mac is another by now, nothing is stored and start asks anew.
-      button('facts-allow', local ? 'Kaydet ve bak' : 'İzin ver ve ara', act(function () { saveConsent(mac, {research: true, frame: picks.frame, dialogue: picks.dialogue, keep: picks.keep, preview: picks.preview}); start(); }));
+      button('facts-allow', local ? 'Kaydet ve bak' : 'İzin ver ve ara', act(function () { saveConsent(mac, {research: true, frame: picks.frame, dialogue: picks.dialogue, keep: picks.keep, preview: picks.preview, video: picks.video}); start(); }));
       var notes = button('facts-local', 'Yalnızca Mac notları', act(function () { saveConsent(mac, {research: false}); start(); }));
       F.set(first || notes);
     }
 
-    function results(mac, answer, note) {
-      var none = !answer.cards.length, failed = has(FAILURES, answer.research), declined = answer.research === 'declined', local = answer.research === 'local';
-      var web = !!answer.disclosure && answer.disclosure.web, own = local || web, places = answer.cards.some(function (card) { return card.wikidata; }), series = work.kind === 'episode';
-      function match(card) { return A.t(own && card.match === 'related' ? MAYBE : card.wikidata && series ? 'Dizinin geneli' : MATCHES[card.match]); }
-      show(none ? 'none' : 'results', failed ? A.t(FAILURES[answer.research]) : none ? A.t(declined || local || answer.research === 'off' ?
-        'Mac notlarında bu sahne için bir şey yok.' : 'Kaynağı belli ve kesin bir bilgi bulunamadı.') : A.t('Bulunan bilgiler:') + ' ' + answer.cards.length);
+    // The answer in up to three views. The first one, and its count, holds only
+    // facts whose time covers this moment. What may have to do with it, and what
+    // is about the whole title, is a view of its own under its own name, behind
+    // a press. back: the row to return to from there.
+    function results(mac, answer, note, back) {
+      var scene = answer.cards.filter(function (card) { return card.match === 'scene'; }), failed = has(FAILURES, answer.research), local = answer.research === 'local';
+      var web = !!answer.disclosure && answer.disclosure.web, own = local || web;
+      show(scene.length ? 'results' : 'none', (scene.length ? A.t('Bu anın sahne bilgileri:') + ' ' + scene.length : A.t('Bu an için sahne bilgisi yok.')) + (failed ? ' ' + A.t(FAILURES[answer.research]) : ''));
+      scene.forEach(function (card, i) { addCard(answer, card, i); });
       var seen = answer.clues.filter(function (clue) { return clue.from === 'vision'; }), said = answer.clues.filter(function (clue) { return clue.from !== 'vision'; });
       if (seen.length) {
         var sight = A.h('div', 'fp-seen'), what = part('div', 'fp-label', A.t(SEEN.guess) + ' ');
@@ -724,53 +765,92 @@
         body.appendChild(sight);
         sight.setAttribute('id', 'facts-seen');
       }
-      answer.cards.forEach(function (card, i) {
-        var node = A.h('div', 'fp-card ' + card.match), top = A.h('div', 'fp-top');
-        top.appendChild(part('span', 'fp-kind', A.t(KINDS[card.kind])));
-        top.appendChild(part('span', 'fp-match', match(card)));
-        node.appendChild(top);
-        node.appendChild(part('div', 'fp-label', A.t(TEMPLATES[card.template][1]) + (card.clue ? ' · ' + A.t(CLUES[card.clue]) : '')));
-        node.appendChild(part('div', 'fp-value', card.value));
-        if (card.match === 'related') node.appendChild(part('div', 'fp-doubt', A.t(card.wikidata ? series ? WIKIDATA.seriesDoubt : WIKIDATA.doubt : own ? 'Not hangi sahne olduğunu belirtmiyor. Yalnızca Mac\'in görüntü tahminiyle eşleşiyor, tahmin yanlış olabilir.' :
-          card.template === 'made_by' ? 'Kaynak, yapımda kullanılan bir eşyadan söz ediyor. Ekrandaki olduğu bilinmiyor.' :
-          'Kaynak hangi sahne olduğunu belirtmiyor. Duraklattığın sahneyle ilgisi bilinmiyor.')));
-        node.appendChild(part('div', 'fp-source', A.t('Kaynak:') + ' ' + (card.wikidata ? card.source.host + ' · ' + card.source.place.slice(card.source.place.lastIndexOf('/') + 1) : card.source.title + ' · ' + card.source.host)));
-        // For the address in full, which is too long to read on a TV.
-        node.setAttribute('title', card.source.url);
-        node.setAttribute('role', 'group');
-        node.setAttribute('aria-label', Array.prototype.map.call(node.children, function (one) {
-          return one === top ? A.t(KINDS[card.kind]) + ', ' + match(card) : one.textContent;
-        }).join('. '));
-        body.appendChild(reachable(A.fc(node, 'facts-card-' + i)));
+      ['possible', 'title'].forEach(function (name) {
+        var cards = others(answer, name), words = VIEWS[name][work.kind];
+        if (!cards.length) return;
+        var row = A.h('div', 'fp-row');
+        row.appendChild(part('b', '', A.t(words[0]) + ' · ' + cards.length));
+        row.appendChild(part('small', '', A.t(words[1])));
+        row.setAttribute('role', 'button');
+        row.setAttribute('aria-label', A.t(words[0]) + ', ' + cards.length + '. ' + A.t(words[1]));
+        body.appendChild(reachable(A.fc(row, 'facts-' + name, act(function () { aside(mac, answer, note, name); }))));
       });
       // The focus can go to this as well, so that it scrolls into view.
-      var more = A.h('div', 'fp-more');
+      var more = [];
       if (said.length) {
         var guess = A.h('div', 'fp-guess');
         said.forEach(function (clue) {
           guess.appendChild(part('div', '', A.t(clue.from === 'analysis' ? 'Yapay zekânın görüntü tahmini, bilgi değil:' : 'Altyazıda geçen sözcük:') + ' ' + A.t(CLUES[clue.id])));
         });
-        more.appendChild(guess);
+        more.push(guess);
       }
-      if (places) more.appendChild(part('p', 'fp-small', A.t(series ? WIKIDATA.series : WIKIDATA.film)));
-      if (!web && answer.disclosure && answer.cards.some(function (card) { return card.web; })) more.appendChild(part('p', 'fp-small', A.t('Web araması:') + ' ' + answer.disclosure.search));
-      if (local && VISION[answer.vision]) more.appendChild(part('p', 'fp-small', A.t(VISION[answer.vision])));
-      if (web && answer.vision === 'none') more.appendChild(part('p', 'fp-small', A.t(VISION.none)));
-      if (web && answer.vision !== 'off' && answer.vision !== 'declined' && !settledFor(answer)) more.appendChild(part('p', 'fp-small', A.t(answer.vision === 'missing' ? WIKIDATA.unread : WIKIDATA.unseen)));
-      if (own && note) more.appendChild(part('p', 'fp-small', A.t('Görüntü tanıma, yalnızca Mac\'inde:') + ' ' + answer.disclosure.analysis));
-      if (!own && note) more.appendChild(part('p', 'fp-small', A.t('Görüntü okunamadı, onsuz arandı.')));
-      if (more.firstChild) {
-        more.setAttribute('role', 'group');
-        more.setAttribute('aria-label', Array.prototype.map.call(more.children, function (one) { return one.textContent; }).join('. '));
-        body.appendChild(reachable(A.fc(more, 'facts-more')));
-      }
+      function small(value) { more.push(part('p', 'fp-small', value)); }
+      if (local && VISION[answer.vision]) small(A.t(VISION[answer.vision]));
+      if (web && answer.vision === 'none') small(A.t(VISION.none));
+      if (web && answer.vision !== 'off' && answer.vision !== 'declined' && !settledFor(answer)) small(A.t(answer.vision === 'missing' ? WIKIDATA.unread : WIKIDATA.unseen));
+      if (own && note) small(A.t('Görüntü tanıma, yalnızca Mac\'inde:') + ' ' + answer.disclosure.analysis);
+      if (!own && note) small(A.t('Görüntü okunamadı, onsuz arandı.'));
+      addMore(more);
       if (failed || own && !settledFor(answer) && answer.vision !== 'declined' && answer.vision !== 'off') button('facts-retry', 'Yeniden dene', act(start));
       if (mac.disclosure) button('facts-consent', 'İzinler', act(function () { ask(mac); }));
       var last = closeButton();
-      var target = F.byKey('facts-card-0') || last;
+      var target = back && F.byKey('facts-' + back) || F.byKey('facts-card-0') || F.byKey('facts-possible') || F.byKey('facts-title') || last;
       // Not a place to go to with the remote, so it is read out along with that.
       if (seen.length) target.setAttribute('aria-describedby', 'facts-seen');
       F.set(target);
+    }
+
+    // The cards that are not about this moment for certain. A fact from a web
+    // page that shares a clue stays one about the title, whatever a guess says.
+    function others(answer, name) {
+      var own = answer.research === 'local' || !!answer.disclosure && !!answer.disclosure.web;
+      return answer.cards.filter(function (card) { return card.match !== 'scene' && (own && card.match === 'related' ? 'possible' : 'title') === name; });
+    }
+
+    // One of the other views. Back leads to the first one.
+    function aside(mac, answer, note, name) {
+      var cards = others(answer, name), words = VIEWS[name][work.kind], web = !!answer.disclosure && answer.disclosure.web, more = [];
+      show(name, cards.length + ' · ' + A.t(words[1]), words[0]);
+      up = function () { results(mac, answer, note, name); };
+      cards.forEach(function (card, i) { addCard(answer, card, i); });
+      if (cards.some(function (card) { return card.wikidata; })) more.push(part('p', 'fp-small', A.t(work.kind === 'episode' ? WIKIDATA.series : WIKIDATA.film)));
+      if (!web && answer.disclosure && cards.some(function (card) { return card.web; })) more.push(part('p', 'fp-small', A.t('Web araması:') + ' ' + answer.disclosure.search));
+      addMore(more);
+      button('facts-back', 'Sahne bilgisine dön', act(up));
+      closeButton();
+      F.set(F.byKey('facts-card-0'));
+    }
+
+    function addCard(answer, card, i) {
+      var web = !!answer.disclosure && answer.disclosure.web, own = answer.research === 'local' || web, series = work.kind === 'episode';
+      var match = A.t(own && card.match === 'related' ? MAYBE : card.wikidata && series ? 'Dizinin geneli' : MATCHES[card.match]);
+      var node = A.h('div', 'fp-card ' + card.match), top = A.h('div', 'fp-top');
+      top.appendChild(part('span', 'fp-kind', A.t(KINDS[card.kind])));
+      top.appendChild(part('span', 'fp-match', match));
+      node.appendChild(top);
+      node.appendChild(part('div', 'fp-label', A.t(TEMPLATES[card.template][1]) + (card.clue ? ' · ' + A.t(CLUES[card.clue]) : '')));
+      node.appendChild(part('div', 'fp-value', card.value));
+      if (card.match === 'related') node.appendChild(part('div', 'fp-doubt', A.t(card.wikidata ? series ? WIKIDATA.seriesDoubt : WIKIDATA.doubt : own ? 'Not hangi sahne olduğunu belirtmiyor. Yalnızca Mac\'in görüntü tahminiyle eşleşiyor, tahmin yanlış olabilir.' :
+        card.template === 'made_by' ? 'Kaynak, yapımda kullanılan bir eşyadan söz ediyor. Ekrandaki olduğu bilinmiyor.' :
+        'Kaynak hangi sahne olduğunu belirtmiyor. Duraklattığın sahneyle ilgisi bilinmiyor.')));
+      node.appendChild(part('div', 'fp-source', A.t('Kaynak:') + ' ' + (card.wikidata ? card.source.host + ' · ' + card.source.place.slice(card.source.place.lastIndexOf('/') + 1) : card.source.title + ' · ' + card.source.host)));
+      // For the address in full, which is too long to read on a TV.
+      node.setAttribute('title', card.source.url);
+      node.setAttribute('role', 'group');
+      node.setAttribute('aria-label', Array.prototype.map.call(node.children, function (one) {
+        return one === top ? A.t(KINDS[card.kind]) + ', ' + match : one.textContent;
+      }).join('. '));
+      body.appendChild(reachable(A.fc(node, 'facts-card-' + i)));
+    }
+
+    // What belongs to a view as a whole, as one place for the remote.
+    function addMore(parts) {
+      if (!parts.length) return;
+      var more = A.h('div', 'fp-more');
+      parts.forEach(function (one) { more.appendChild(one); });
+      more.setAttribute('role', 'group');
+      more.setAttribute('aria-label', parts.map(function (one) { return one.textContent; }).join('. '));
+      body.appendChild(reachable(A.fc(more, 'facts-more')));
     }
 
     // Whether the Mac looked at the picture. If not, the same press may do
@@ -816,28 +896,33 @@
       body.appendChild(A.h('div', 'spinner fp-spin'));
       F.set(closeButton('Vazgeç'));
       send('status', mac, {v: VERSION}, CHECK, function (reply) {
-        if (fits(mac, reply)) { look(mac, until); return; }
+        if (fits(mac, reply)) { look(mac, until, Array.isArray(reply.scene) && reply.scene.indexOf('past') >= 0); return; }
         renew(mac, reply);
         if (mac.disclosure) ask(mac); else problem('changed');
       });
     }
 
-    // The Mac is the one that is paired and uses what was permitted.
-    function look(mac, until) {
+    // The Mac is the one that is paired and uses what was permitted. past: it
+    // takes word that the moment is later than the whole second it is sent as.
+    function look(mac, until, past) {
       var choice = consent(mac);
       if (mac.disclosure && !choice) { ask(mac); return; }
       choice = choice || {research: null, frame: false, dialogue: false, keep: false};
-      var lines = choice.dialogue ? safeLines(context.dialogue()) : [], time = Math.floor(context.time), duration = Math.floor(context.duration);
+      var lines = choice.dialogue ? safeLines(context.dialogue()) : [], duration = Math.floor(context.duration), time = Math.min(Math.floor(context.time), duration);
+      // Without that word a Mac shows a note that ends at this second, and only
+      // the check of each card below leaves it out.
+      past = !!past && context.time > time;
       // The exact time, as a picture can differ within a second.
-      var key = digest(JSON.stringify([context.item.kind, String(context.item.id), String((context.copy || context.item).id), work, context.time, duration, A.lang, mac.address, mac.name, mac.instance, mac.grant, choice, lines]));
+      var key = digest(JSON.stringify([context.item.kind, String(context.item.id), String((context.copy || context.item).id), work, context.time, duration, A.lang, mac.address, mac.name, mac.instance, mac.grant, choice, lines, past]));
       var known = cached(key);
       if (known) { results(mac, known.answer, known.note); return; }
       status.textContent = A.t(choice.web && choice.research ? WIKIDATA.looking : choice.research ? 'Kaynaklar aranıyor…' : choice.local && choice.frame ? 'Mac görüntüye ve notlarına bakıyor…' : 'Mac notlarına bakılıyor…');
       function go(picture) {
         // Taking the picture took time. What was permitted has to be so still.
         if (!current(mac) || mac.disclosure && !same(consent(mac), choice)) { problem('changed'); return; }
-        var wanted = {v: VERSION, language: A.lang === 'tr' ? 'tr' : 'en', work: work, scene: {time: Math.min(time, duration), duration: duration},
+        var wanted = {v: VERSION, language: A.lang === 'tr' ? 'tr' : 'en', work: work, scene: {time: time, duration: duration},
           consent: {disclosure: mac.disclosure ? mac.disclosure.id : null, research: choice.research, frame: choice.frame, dialogue: choice.dialogue}};
+        if (past) wanted.scene.past = true;
         if (choice.local) wanted.consent.local = true;
         if (choice.preview) wanted.consent.preview = true;
         if (choice.web) wanted.consent.wikidata = true;
@@ -845,11 +930,11 @@
         if (lines.length) wanted.dialogue = lines;
         if (had) wanted.frame = picture;
         picture = null; // the request has it, nothing else keeps it
-        var qwen = had && (choice.local || choice.web && choice.research) && /:qwen3vl-2b-4bit\.[a-f0-9]{12}$/.test(wanted.consent.disclosure);
+        var qwen = had && (choice.local || choice.web && choice.research) && /:qwen3vl-2b-4bit\.[a-f0-9]{12}(?::video1)?$/.test(wanted.consent.disclosure);
         var limit = qwen ? QWEN_WAIT : Math.max(1, Math.min(TIMEOUT, until - Date.now()));
         send('facts', mac, wanted, limit, function (reply) {
           if (!fits(mac, reply)) { renew(mac); problem('changed'); return; }
-          var answer = readAnswer(reply, time, {disclosure: mac.disclosure, research: choice.research, frame: choice.frame, picture: had, lines: lines});
+          var answer = readAnswer(reply, context.time, {disclosure: mac.disclosure, research: choice.research, frame: choice.frame, picture: had, lines: lines});
           if (!answer) { problem('failed'); return; }
           // While the owner may look at the picture, each press sends one.
           var own = choice.local || choice.web, looked = !own || !choice.frame || settledFor(answer);
@@ -857,16 +942,17 @@
           results(mac, answer, own ? had : missed);
         });
       }
-      if (choice.frame) take(go); else go(null);
+      if (choice.video) until += VIDEO_WAIT - FRAME_WAIT;
+      if (choice.frame) take(go, choice.video ? VIDEO_WAIT : FRAME_WAIT); else go(null);
     }
 
     // The one picture of a press. fn gets it or null, once, soon, and only
     // while the panel counts. What comes later reaches no one, and neither does
     // a picture that is there before a timer which is late itself.
-    function take(fn) {
+    function take(fn, wait) {
       var clock = window.performance;
       if (!clock || typeof clock.now !== 'function') { fn(null); return; }
-      var over = false, end = null, began = clock.now(), timer = setTimeout(function () { finish(null); }, FRAME_WAIT);
+      var over = false, end = null, began = clock.now(), timer = setTimeout(function () { finish(null); }, wait);
       function halt() {
         over = true;
         clearTimeout(timer);
@@ -878,7 +964,7 @@
         halt();
         picture = usable(picture);
         var passed = clock.now() - began;
-        if (!(passed >= 0 && passed < FRAME_WAIT)) picture = null;
+        if (!(passed >= 0 && passed < wait)) picture = null;
         if (live()) fn(picture);
       }
       cancel = halt;
@@ -892,6 +978,13 @@
     return {
       contains: function (el) { return panel.contains(el); },
       expire: expire,
+      // A press of Back within the panel. False if there is nothing to go back
+      // to, or the panel no longer counts: then it is for the caller to close it.
+      back: function () {
+        if (closed || stale || !up || !on.live()) return false;
+        up();
+        return true;
+      },
       close: function () {
         if (closed) return;
         closed = true;
@@ -904,9 +997,9 @@
   }
 
   A.sceneFacts = {
-    ICON: ICON, KEEP: KEEP, KEEP_NOTE: KEEP_NOTE, LOCAL: LOCAL, WIKIDATA: WIKIDATA, frameNote: frameNote, open: open, frame: frame, frameUrl: frameUrl, reachable: reachable, supported: supported, pair: pair,
+    ICON: ICON, KEEP: KEEP, KEEP_NOTE: KEEP_NOTE, VIDEO: VIDEO, VIDEO_NOTE: VIDEO_NOTE, LOCAL: LOCAL, WIKIDATA: WIKIDATA, frameNote: frameNote, open: open, frame: frame, frameUrl: frameUrl, reachable: reachable, supported: supported, pair: pair,
     parseAddress: parseAddress, parseName: parseName, parseCa: parseCa,
-    companion: companion, consent: consent, saveConsent: saveConsent, canKeep: canKeep, keeps: keeps,
+    companion: companion, consent: consent, saveConsent: saveConsent, canKeep: canKeep, keeps: keeps, videoTo: videoTo,
     // Whether a press could ask about this title at all. Without that no
     // picture is needed.
     certain: function (item, copy) { return !!identify(item, copy); },

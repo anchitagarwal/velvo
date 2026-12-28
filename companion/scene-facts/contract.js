@@ -5,6 +5,10 @@
 'use strict';
 
 const VERSION = 1;
+// The fields of scene beyond time and duration that this service takes. A
+// player sends one only to a service whose status lists it, as an older one
+// refuses the whole request.
+const SCENE = ['past'];
 const LIMITS = {
   body: 160 * 1024, title: 120, altTitles: 2, dialogue: 2, dialogueText: 200, frame: 96 * 1024,
   cards: 6, clues: 3, value: 80, note: 240, sourceTitle: 160, url: 300
@@ -88,7 +92,7 @@ function parseRequest(raw) {
   const body = only(raw, ['v', 'language', 'work', 'scene', 'consent', 'dialogue', 'frame']);
   if (body.v !== VERSION) fail();
   const work = only(body.work, ['kind', 'title', 'altTitles', 'year', 'imdbId', 'cut', 'season', 'episode']);
-  const scene = only(body.scene, ['time', 'duration']);
+  const scene = only(body.scene, ['time', 'duration'].concat(SCENE));
   const consent = only(body.consent, ['disclosure', 'research', 'frame', 'dialogue', 'local', 'preview', 'wikidata']);
   const episode = work.kind === 'episode' || (work.kind === 'movie' ? false : fail());
   const alternatives = work.altTitles === undefined ? [] : work.altTitles;
@@ -105,7 +109,9 @@ function parseRequest(raw) {
       season: episode ? whole(work.season, 0, 999) : orNull(work.season, fail),
       episode: episode ? whole(work.episode, 1, 9999) : orNull(work.episode, fail)
     },
-    scene: {time: whole(scene.time, 0, duration), duration},
+    // time is in whole seconds, rounded down. past: the paused moment is later
+    // than that, so a note that ends at time does not reach it.
+    scene: {time: whole(scene.time, 0, duration), duration, past: scene.past === undefined ? false : scene.past === true || fail()},
     consent: {
       disclosure: orNull(consent.disclosure, value => plain(value, 80)),
       research: orNull(consent.research, flag), frame: flag(consent.frame), dialogue: flag(consent.dialogue),
@@ -143,4 +149,4 @@ function sourceUrl(value, hosts) {
   return {url: value, host};
 }
 
-module.exports = {VERSION, LIMITS, CLUES, TEMPLATES, KINDS, HIDDEN, PRIVATE, ContractError, parseRequest, sourceUrl, plain, title, only, whole};
+module.exports = {VERSION, SCENE, LIMITS, CLUES, TEMPLATES, KINDS, HIDDEN, PRIVATE, ContractError, parseRequest, sourceUrl, plain, title, only, whole};

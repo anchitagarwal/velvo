@@ -2851,7 +2851,7 @@
         // Another refusal would be the same for this relay.
         if (reason !== 'reset' || ++P.framesResets > FRAMES_RESETS) P.framesRelay = false;
         startFrames();
-      }, before);
+      }, before, false, A.sceneFacts.videoTo);
     } catch (e) { /* playback goes on without */ }
     if (!kept.session) stopFrames();
   }
@@ -3312,7 +3312,8 @@
       if (!P.scrub || !P.scrub.pending()) abandonInvalidResume();
     }
     function openRelay(container, onReady, fastStart) {
-      keeping = (container === 'mp4' || container === 'mkv') && !!framesAllowed();
+      // HEVC is of use only to the Mac, and only with a permission of its own.
+      keeping = (container === 'mp4' || container === 'mkv') && !!framesAllowed() && (container === 'mkv' && A.sceneFacts.videoTo() ? 'hevc' : true);
       var close = A.openVodRelay(url, container, onReady, fastStart, resumeAt, invalidResume, keeping);
       if (request === P.loadRequest) P.closeRelay = close;
       else if (close) close();
@@ -3782,6 +3783,8 @@
       if (P.facts) {
         if (k === K.PLAY || k === K.PLAYPAUSE) P.facts.resume = true;
         if (k === K.PAUSE) { P.facts.resume = false; if (!P.v.paused) requestPause(); return true; }
+        // From the facts about the title Back leads to those of the scene first.
+        if ((k === K.BACK || k === K.ESC) && P.facts.panel && P.facts.panel.back()) return true;
         if (k === K.BACK || k === K.ESC || k === K.PLAY || k === K.PLAYPAUSE) { closeFacts(); return true; }
         return k !== K.ENTER && k !== K.UP && k !== K.DOWN && k !== K.LEFT && k !== K.RIGHT;
       }

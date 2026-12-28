@@ -10,9 +10,10 @@ const { createTransport } = require(root + 'transport.js');
 const { SEARCH, ANALYSIS } = require(root + 'providers.js');
 const { createService } = require(root + 'service.js');
 const { parseRequest, CLUES, PRIVATE } = require(root + 'contract.js');
+const { readNote } = require(root + 'notes.js');
 const { NAME, CA } = require('./scene-facts-tls.cjs');
 
-const UP = 38, RIGHT = 39, DOWN = 40, OK = 13, BACK = 461, STOP = 413, FF = 417, PLAY = 415, PAUSE = 19, PLAYPAUSE = 10252;
+const UP = 38, RIGHT = 39, DOWN = 40, OK = 13, BACK = 461, ESC = 27, STOP = 413, FF = 417, PLAY = 415, PAUSE = 19, PLAYPAUSE = 10252;
 const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitles', 'scrub', 'subtitle-sync', 'subtitle-timing', 'subtitle-picker', 'vod-relay', 'scene-facts', 'player', 'discovery'];
 const account = { type: 'xtream', base: 'fixture-provider', user: 'fixture-user', pass: 'fixture-password' };
 const TOKEN = 'T'.repeat(43), ADDRESS = '192.168.1.20:8765', INSTANCE = '0a1b2c3d';
@@ -101,6 +102,9 @@ function setup({ item = {}, mac = paired(), consent, bridge = true, answer, stat
     get panel() { return body.querySelector('.facts-panel'); },
     get state() { return o.panel && o.panel.getAttribute('data-state'); },
     get cards() { return body.querySelectorAll('.fp-card').map(card => [card.querySelector('.fp-value').textContent, card.querySelector('.fp-match').textContent]); },
+    // The way to what is not about this scene: ['title Movie facts · 2'].
+    get rows() { return body.querySelectorAll('.fp-row').map(row => row.getAttribute('data-key').slice(6) + ' ' + row.querySelector('b').textContent); },
+    get heading() { return [body.querySelector('.fp-title').textContent, o.panel.getAttribute('aria-label'), body.querySelector('.fp-status').textContent]; },
     get playing() { return !video.paused; },
     route: () => R.top().name,
     node: name => body.descendants().find(node => node.getAttribute('data-key') === name),
@@ -145,10 +149,14 @@ test('a press pauses, asks the Mac once, shows cited cards, and Back plays on', 
   assert.deepEqual(JSON.parse(JSON.stringify(s.checks[0].parameters)), { action: 'status', host: '192.168.1.20', port: 8765, name: NAME, ca: '', body: { v: 1 }, token: TOKEN });
   await serve(s.requests[0]);
   assert.equal(s.requests[0].canceled, 1, 'the subscription ends with its answer');
-  assert.equal(s.state, 'results');
-  assert.deepEqual(s.cards, [['Aveiro, Portugal', 'The title in general'], ['Lena Ortqvist', 'The title in general']]);
+  assert.deepEqual([s.state, s.cards, s.rows, s.key()], ['none', [], ['title Movie facts · 2'], 'facts-title']);
+  s.wait(800);
+  s.select('facts-title');
+  assert.deepEqual([s.state, s.cards], ['title', [['Aveiro, Portugal', 'The title in general'], ['Lena Ortqvist', 'The title in general']]]);
   assert.match(s.panel.textContent, /Source: Glass Harbor \(film\) - Wikipedia · en\.wikipedia\.org/);
   assert.match(s.panel.textContent, /Web search: Brave Search/);
+  s.tap(BACK);
+  assert.deepEqual([s.state, s.playing, s.key()], ['none', false, 'facts-title'], 'Back leads to the scene first');
   s.tap(BACK);
   assert.deepEqual([s.panel, s.playing, s.route(), s.key()], [null, true, 'player', 'p-facts']);
   assert.deepEqual(s.seeks, []);
@@ -156,13 +164,13 @@ test('a press pauses, asks the Mac once, shows cited cards, and Back plays on', 
   // later one asks again.
   const made = net.calls.length;
   s.facts();
-  assert.deepEqual([s.state, s.requests.length, s.checks.length], ['results', 1, 2]);
+  assert.deepEqual([s.state, s.rows, s.requests.length, s.checks.length], ['none', ['title Movie facts · 2'], 1, 2]);
   s.tap(BACK);
   s.at(640);
   s.facts();
   assert.deepEqual([s.state, s.requests.length], ['loading', 2]);
   await serve(s.requests[1]);
-  assert.deepEqual([s.cards.length, net.calls.length], [2, made]);
+  assert.deepEqual([s.rows, net.calls.length], [['title Movie facts · 2'], made]);
 });
 
 test('nothing goes to the Mac for the cloud before the viewer allows it there', () => {
@@ -224,14 +232,14 @@ test('each state of the Mac has its own message, and a retry where one helps', (
     s.wait(800);
     s.select('facts-retry');
     s.requests[1].reply(reply());
-    assert.equal(s.state, 'results');
+    assert.deepEqual([s.state, s.rows], ['none', ['title Movie facts · 1']]);
   }
   const failed = setup(web({ answer: () => reply({ cards: [], research: 'auth' }) }));
   failed.facts();
-  assert.match(failed.panel.textContent, /did not accept the key/);
+  assert.match(failed.panel.textContent, /No scene facts for this moment\. The search service did not accept the key/);
   const empty = setup(web({ answer: () => reply({ cards: [] }) }));
   empty.facts();
-  assert.deepEqual([empty.state, empty.key()], ['none', 'facts-close']);
+  assert.deepEqual([empty.state, empty.rows, empty.key()], ['none', [], 'facts-close']);
 });
 
 test('an answer shows nothing but known templates with a source, never as markup', () => {
@@ -241,10 +249,11 @@ test('an answer shows nothing but known templates with a source, never as markup
   bad.forEach(one => {
     const s = setup(web({ answer: () => reply({ cards: [one] }) }));
     s.facts();
-    assert.deepEqual(s.cards, [], JSON.stringify(one));
+    assert.deepEqual([s.state, s.cards, s.rows], ['none', [], []], JSON.stringify(one));
   });
   const s = setup(web({ answer: () => reply({ cards: [card({ values: { place: '<img src=x onerror=alert(1)>' } })] }) }));
   s.facts();
+  s.select('facts-title');
   assert.equal(s.cards[0][0], '<img src=x onerror=alert(1)>');
   assert.equal(s.panel.querySelector('img'), null);
   const late = card({ origin: 'notes', match: 'scene', template: 'note', kind: 'prop', values: { text: 'Later on.' }, from: 700, to: 720 });
@@ -260,11 +269,179 @@ test('a web fact about some scene is shown as one about the title, never as this
   [[en, 'The title in general', /does not say which scene it means\. Whether it has to do with the one you paused is not known/, /AI guess from the picture, not a fact: Lighthouse/, /Word in the subtitles: Sword/],
     [tr, 'Yapımın geneli', /hangi sahne olduğunu belirtmiyor/, /görüntü tahmini, bilgi değil: Deniz feneri/, /Altyazıda geçen sözcük: Kılıç/]].forEach(([s, match, ...texts]) => {
     s.facts();
+    const first = s.panel.textContent, plain = () => assert.doesNotMatch(s.panel.textContent, /This scene|May be this|Bu sahne(?! bilgisi)/);
+    assert.deepEqual([s.state, s.cards, s.rows.length], ['none', [], 1]);
+    plain();
+    s.select('facts-title');
     assert.deepEqual(s.cards.map(one => one[1]), [match, match]);
-    texts.forEach(text => assert.match(s.panel.textContent, text));
-    assert.doesNotMatch(s.panel.textContent, /This scene|May be this|Bu sahne(?! bilgisi)/);
+    texts.forEach(text => assert.match(first + s.panel.textContent, text));
+    plain();
   });
   assert.equal(tr.requests[0].body.language, 'tr');
+});
+
+// --- Facts of the scene, and everything else --------------------------------
+const noted = (text, over) => card({ origin: 'notes', template: 'note', kind: 'production', values: { text }, source: { title: 'My notes', url: 'https://example.org/notes' }, ...over });
+const timed = (text, over) => noted(text, { match: 'scene', from: 590, to: 610, ...over });
+const GENERAL = ['The first.', 'The second.', 'The third.', 'The fourth.'].map(text => noted(text));
+const notesOnly = (cards, over) => ({ mac: paired(), answer: () => reply({ disclosure: null, research: 'off', cards }), ...over });
+
+test('four notes about the title are no scene facts: none is counted or shown until the viewer asks for them', () => {
+  for (const [lang, item, none, row, about, to] of [
+    ['en', {}, 'No scene facts for this moment.', 'Movie facts', 'About the whole movie, not this moment.', 'Back to scene facts'],
+    ['tr', {}, 'Bu an için sahne bilgisi yok.', 'Film bilgileri', 'Filmin geneli içindir, bu an için değil.', 'Sahne bilgisine dön'],
+    ['en', { kind: 'series', season: 1, epNum: 2 }, 'No scene facts for this moment.', 'Series and episode facts', 'About the series or episode, not this moment.', 'Back to scene facts'],
+    ['tr', { kind: 'series', season: 1, epNum: 2 }, 'Bu an için sahne bilgisi yok.', 'Dizi ve bölüm bilgileri', 'Dizinin ya da bölümün geneli içindir, bu an için değil.', 'Sahne bilgisine dön']]) {
+    const s = setup(notesOnly(GENERAL, { lang, item })), scene = lang === 'en' ? 'Scene facts' : 'Sahne bilgisi';
+    s.facts();
+    const first = () => {
+      assert.deepEqual([s.state, s.heading, s.cards, s.rows, s.key()], ['none', [scene, scene, none], [], [`title ${row} · 4`], 'facts-title']);
+      assert.doesNotMatch(s.panel.textContent, /The (?:first|second|third|fourth)\./);
+    };
+    first();
+    assert.deepEqual([s.node('facts-title').getAttribute('role'), s.node('facts-title').getAttribute('aria-label')], ['button', `${row}, 4. ${about}`]);
+    s.select('facts-title');
+    assert.deepEqual([s.state, s.heading, s.cards.map(one => one[0]), s.key()], ['title', [row, row, '4 · ' + about], ['The first.', 'The second.', 'The third.', 'The fourth.'], 'facts-card-0']);
+    assert.match(s.panel.textContent, /My notes · example\.org/);
+    assert.equal(s.node('facts-back').textContent, to);
+    s.wait(800);
+    s.select('facts-back');
+    first();
+    // The same from memory.
+    s.tap(BACK);
+    assert.equal(s.panel, null);
+    s.facts();
+    assert.equal(s.requests.length, 1);
+    first();
+  }
+});
+
+test('with nothing at all there is one plain line, and Close', () => {
+  const s = setup(notesOnly([]));
+  s.facts();
+  assert.deepEqual([s.state, s.heading[2], s.cards, s.rows, s.key(), s.panel.querySelector('.vtrack').children.length], ['none', 'No scene facts for this moment.', [], [], 'facts-close', 0]);
+});
+
+test('only facts with a time that covers this moment count as facts of the scene, wherever they come in the answer', () => {
+  const s = setup(notesOnly([GENERAL[0], timed('Now.'), GENERAL[1], timed('Over.', { to: 599 }), timed('Exactly now.', { from: 600, to: 600 + 1 })]));
+  s.facts();
+  assert.deepEqual([s.state, s.heading[2], s.cards, s.rows, s.key()], ['results', 'Scene facts for this moment: 2', [['Now.', 'This scene'], ['Exactly now.', 'This scene']], ['title Movie facts · 2'], 'facts-card-0']);
+  assert.doesNotMatch(s.panel.textContent, /The first|Over/);
+  s.select('facts-title');
+  assert.deepEqual([s.state, s.cards.map(one => one[0]), /Now/.test(s.panel.textContent)], ['title', ['The first.', 'The second.'], false]);
+  s.tap(BACK);
+  assert.deepEqual([s.state, s.cards.length, s.key()], ['results', 2, 'facts-title']);
+  // Without any other fact there is no way to one.
+  const only = setup(notesOnly([timed('Now.')]));
+  only.facts();
+  assert.deepEqual([only.state, only.heading[2], only.rows], ['results', 'Scene facts for this moment: 1', []]);
+});
+
+// A note for 590 to 600 is about 600 itself, and no longer about 600.5.
+const TAKES = { status: () => state(null, { scene: ['past'] }) }, sent = s => ({ ...s.requests[0].body.scene });
+test('a note that ends at the paused second counts at that very moment only, and a Mac that lists it is told that the moment is past it', () => {
+  const cards = [timed('Now.'), timed('Just over.', { to: 600 })], now = [['Now.', 'This scene']];
+  // An older Mac gets what it always got, as it refuses anything else. The TV
+  // leaves the note out itself.
+  const old = setup(notesOnly(cards));
+  old.facts();
+  assert.deepEqual([old.state, old.cards, sent(old)], ['results', now, { time: 600, duration: 7200 }]);
+  for (const status of [() => state(null, { scene: 'past' }), () => state(null, { scene: ['other'] })]) {
+    const other = setup(notesOnly(cards, { status }));
+    other.facts();
+    assert.deepEqual([other.cards, sent(other)], [now, { time: 600, duration: 7200 }]);
+  }
+  const told = setup(notesOnly(cards, TAKES));
+  told.facts();
+  assert.deepEqual([told.cards, sent(told)], [now, { time: 600, duration: 7200, past: true }]);
+  // The same from memory, with no new request.
+  told.tap(BACK);
+  told.facts();
+  assert.deepEqual([told.cards, told.checks.length, told.requests.length], [now, 2, 1]);
+  // At exactly 600 both count, and there is nothing to tell.
+  const exact = setup(notesOnly(cards, TAKES));
+  exact.at(600);
+  exact.facts();
+  assert.deepEqual([exact.cards, sent(exact)], [[...now, ['Just over.', 'This scene']], { time: 600, duration: 7200 }]);
+  // A moment before a note begins never counts, whatever the Mac says.
+  const early = setup(notesOnly([timed('Soon.', { from: 601, to: 640 })], TAKES));
+  early.facts();
+  assert.deepEqual([early.state, early.cards], ['none', []]);
+});
+
+test('close to the end of a length that is no whole second, the time sent stays within it and each card is checked at the moment', () => {
+  const cards = [timed('Over the end.', { from: 7190, to: 7201 }), timed('To the end.', { from: 7190, to: 7200 }), timed('Before.', { from: 7190, to: 7199 })];
+  for (const [over, body] of [[TAKES, { time: 7200, duration: 7200, past: true }], [{}, { time: 7200, duration: 7200 }]]) {
+    const s = setup(notesOnly(cards, { duration: 7200.6, ...over }));
+    s.at(7200.4);
+    s.facts();
+    assert.deepEqual([s.cards, sent(s)], [[['Over the end.', 'This scene']], body]);
+    assert.doesNotThrow(() => parseRequest(s.requests[0].body));
+  }
+});
+
+test('with the real service, a note that is over by a fraction of a second takes none of the six places once the Mac is told', async () => {
+  const source = { title: 'My notes', url: 'https://example.org/notes' }, note = (text, over) => ({ template: 'note', kind: 'production', values: { text }, source, ...over });
+  const notes = [readNote({ work: { kind: 'movie', title: 'Glass Harbor', year: 2031, imdbId: 'tt9900001', duration: 7200 },
+    facts: [note('Just over.', { from: 590, to: 600 }), ...[1, 2, 3, 4, 5, 6].map(n => note(`General ${n}.`))] })];
+  const service = createService({ instance: INSTANCE, notes: () => notes });
+  for (const [over, sent, shown] of [[{}, 6, 5], [TAKES, 6, 6]]) {
+    const s = setup({ mac: paired(), answer: undefined, ...over });
+    s.facts();
+    const answer = await service.facts(parseRequest(JSON.parse(JSON.stringify(s.requests[0].body))), new AbortController().signal);
+    s.requests[0].reply(answer);
+    assert.equal(answer.cards.length, sent);
+    assert.equal(answer.cards.some(card => card.values.text === 'Just over.'), shown === 5, 'an older Mac still sends it');
+    assert.deepEqual([s.state, s.cards, s.rows], ['none', [], [`title Movie facts · ${shown}`]]);
+  }
+});
+
+test('a failed search is told beside the facts there are, and none of them becomes one of the scene', () => {
+  for (const [lang, none, why] of [['en', 'No scene facts for this moment.', 'The search limit was reached.'], ['tr', 'Bu an için sahne bilgisi yok.', 'Arama sınırına ulaşıldı.']]) {
+    const s = setup(web({ lang, answer: () => reply({ research: 'limit', cards: GENERAL }) }));
+    s.facts();
+    assert.deepEqual([s.heading[2], s.rows.length, !!s.node('facts-retry')], [none + ' ' + why, 1, true]);
+  }
+  const both = setup(web({ answer: () => reply({ research: 'limit', cards: [timed('Now.')] }) }));
+  both.facts();
+  assert.equal(both.heading[2], 'Scene facts for this moment: 1 The search limit was reached.');
+});
+
+test('every key and the pointer work in the view behind the first one, and a change of playback ends it', () => {
+  const there = () => { const s = setup(notesOnly(GENERAL)); s.facts(); s.select('facts-title'); assert.equal(s.state, 'title'); s.wait(800); return s; };
+  const esc = there();
+  esc.tap(ESC);
+  assert.deepEqual([esc.state, esc.playing], ['none', false]);
+  const play = there();
+  play.tap(PLAY);
+  assert.deepEqual([play.panel, play.playing], [null, true], 'Play closes all of it');
+  const stop = there();
+  stop.tap(STOP);
+  assert.equal(stop.route(), 'before');
+  const close = there();
+  close.select('facts-close');
+  assert.deepEqual([close.panel, close.playing], [null, true]);
+  const mouse = there();
+  mouse.pointer.hover(mouse.node('facts-back'));
+  mouse.pointer.click(mouse.node('facts-back'));
+  assert.equal(mouse.state, 'none');
+  mouse.wait(800);
+  mouse.pointer.click(mouse.node('facts-title'));
+  assert.equal(mouse.state, 'title');
+  const held = there();
+  for (let i = 0; i < 5; i++) { held.down(BACK); held.wait(100); }
+  assert.equal(held.state, 'none', 'one press, one step');
+  held.up(BACK);
+  const moved = there();
+  moved.at(640);
+  assert.deepEqual([moved.state, moved.cards, moved.heading[0]], ['stale', [], 'Scene facts']);
+  moved.tap(BACK);
+  assert.equal(moved.panel, null);
+  const quick = setup(notesOnly(GENERAL));
+  quick.facts();
+  quick.select('facts-title');
+  quick.tap(OK);
+  assert.equal(quick.state, 'title', 'a second OK at once does nothing');
 });
 
 test('every text of the panel has an English translation', () => {
@@ -356,7 +533,7 @@ test('the pointer reaches the panel only, and a press on the video closes it', (
   const s = setup(web());
   s.tap(UP);
   s.pointer.click(s.node('p-facts'));
-  assert.equal(s.state, 'results');
+  assert.deepEqual([s.state, s.rows.length], ['none', 1]);
   s.pointer.hover(s.node('p-play'));
   assert.notEqual(s.key(), 'p-play');
   s.pointer.hover(s.node('facts-close'));
@@ -505,7 +682,7 @@ test('a picture that is not the scene is never sent, and the search goes on with
     s.facts();
     assert.equal('frame' in s.requests[0].body, false, name);
     assert.deepEqual([s.canvas.draws, s.canvas.encodes], [1, 0], name);
-    assert.equal(s.state, 'results');
+    assert.deepEqual([s.state, s.rows.length], ['none', 1]);
     assert.match(s.panel.textContent, /picture couldn't be read/);
   }
 });
@@ -544,15 +721,15 @@ test('the one try with the canvas is for the moment of the press as well: any st
   before.facts();
   before.at(735.1);
   before.checks[0].reply(state(BOTH));
-  assert.deepEqual([before.canvas.draws, before.requests.length, 'frame' in before.requests[0].body, before.requests[0].body.scene.time, before.state], [undefined, 1, false, 734, 'results']);
+  assert.deepEqual([before.canvas.draws, before.requests.length, 'frame' in before.requests[0].body, before.requests[0].body.scene.time, before.rows.length], [undefined, 1, false, 734, 1]);
   let s;
   s = setup({ ...allowed, draw: pixels => { scene(pixels); s.at(600.51); }, answer: () => reply({ disclosure: BOTH }) });
   s.facts();
-  assert.deepEqual([s.canvas.draws, s.canvas.encodes, 'frame' in s.requests[0].body, s.state], [1, 0, false, 'results']);
+  assert.deepEqual([s.canvas.draws, s.canvas.encodes, 'frame' in s.requests[0].body, s.rows.length], [1, 0, false, 1]);
   s = setup({ ...allowed, answer: () => reply({ disclosure: BOTH }) });
   Object.defineProperty(s.canvas, 'encoded', { get() { s.at(600.51); return JPEG; } });
   s.facts();
-  assert.deepEqual([s.canvas.encodes, 'frame' in s.requests[0].body, s.state], [1, false, 'results']);
+  assert.deepEqual([s.canvas.encodes, 'frame' in s.requests[0].body, s.rows.length], [1, false, 1]);
 });
 
 // --- Pairing and settings ------------------------------------------------
@@ -734,11 +911,11 @@ test('no answer is taken from memory before the Mac has been checked', () => {
     let now = () => state(WEB);
     const s = setup(web({ status: () => now() }));
     s.facts();
-    assert.equal(s.state, 'results');
+    assert.deepEqual([s.state, s.rows.length], ['none', 1]);
     s.tap(BACK);
     now = status;
     s.facts();
-    assert.deepEqual([s.state, s.cards, s.requests.length, s.checks.length], [expected, [], 1, 2], name);
+    assert.deepEqual([s.state, s.cards, s.rows, s.requests.length, s.checks.length], [expected, [], [], 1, 2], name);
     if (['consent', 'changed', 'unauthorized'].includes(expected)) {
       // Also if everything is as before by the next press.
       s.tap(BACK);
@@ -746,7 +923,7 @@ test('no answer is taken from memory before the Mac has been checked', () => {
       s.facts();
       // Without a new permission or pairing nothing goes on.
       if (expected === 'unauthorized') assert.deepEqual([s.state, s.checks.length], ['unconfigured', 2]);
-      assert.deepEqual([s.state === 'results', s.requests.length], [false, 1], name);
+      assert.deepEqual([s.rows, s.requests.length], [[], 1], name);
     }
   }
 });
@@ -936,7 +1113,7 @@ test('a canceled seek preview returns first, and the scene facts keep its place'
   const seeks = s.seeks.length;
   assert.ok(Math.abs(s.video.currentTime - 600) < 2);
   s.facts();
-  assert.equal(s.state, 'results');
+  assert.deepEqual([s.state, s.rows.length], ['none', 1]);
   assert.ok(Math.abs(s.requests[0].body.scene.time - 600) < 2);
   s.tap(BACK);
   assert.deepEqual([s.panel, s.video.calls.join(), s.seeks.length], [null, 'pause,play', seeks]);
@@ -977,19 +1154,19 @@ test('an answer that does not fit what was permitted and sent is refused as a wh
   }
   const fine = setup(web({ consent: { research: false }, answer: () => reply({ research: 'declined', cards: [note] }) }));
   fine.facts();
-  assert.equal(fine.cards.length, 1);
+  assert.deepEqual(fine.rows, ['title Movie facts · 1']);
 });
 
 test('a clue counts only if its word was in the lines or a picture was sent', () => {
   const scenes = [card({ template: 'scene_filmed_at', match: 'related', clue: 'bridge' })], saved = '1\n00:09:59,000 --> 00:10:02,000\nUnder the BRIDGES, then.';
-  const shown = options => { const s = setup(web(options)); s.facts(); return [s.state, s.cards.length, /Bridge/.test(s.panel.textContent)]; };
+  const shown = options => { const s = setup(web(options)); s.facts(); return [s.state, s.rows.length, /Bridge/.test(s.panel.textContent)]; };
   const from = (origin, disclosure = WEB) => () => reply({ disclosure, clues: [{ id: 'bridge', from: origin }], cards: scenes });
-  assert.deepEqual(shown({ saved, consent: { dialogue: true }, answer: from('dialogue') }), ['results', 1, true]);
+  assert.deepEqual(shown({ saved, consent: { dialogue: true }, answer: from('dialogue') }), ['none', 1, true]);
   assert.deepEqual(shown({ saved, answer: from('dialogue') }), ['none', 0, false], 'no line was sent');
   assert.deepEqual(shown({ saved: saved.replace('BRIDGES', 'abridged'), consent: { dialogue: true }, answer: from('dialogue') }), ['none', 0, false]);
   assert.deepEqual(shown({ saved, consent: { dialogue: true }, answer: from('analysis') }), ['none', 0, false], 'no picture is analyzed');
   const seen = { mac: paired(BOTH), answer: from('analysis', BOTH) };
-  assert.deepEqual(shown({ ...seen, consent: { frame: true } }), ['results', 1, true]);
+  assert.deepEqual(shown({ ...seen, consent: { frame: true } }), ['none', 1, true]);
   assert.deepEqual(shown({ ...seen, consent: { frame: true }, draw: () => {} }), ['none', 0, false], 'the picture was not readable');
 });
 
@@ -1159,10 +1336,16 @@ test('the page focus follows the remote and the pointer, and returns to the butt
   s.select('facts-allow');
   assert.deepEqual([s.state, active()], ['loading', 'facts-close']);
   s.requests[0].reply(reply());
-  assert.deepEqual([s.state, active()], ['results', 'facts-card-0']);
+  assert.deepEqual([s.state, active()], ['none', 'facts-title']);
+  assert.equal(s.node('facts-title').getAttribute('aria-label'), 'Movie facts, 1. About the whole movie, not this moment.');
+  s.wait(800);
+  s.tap(OK);
+  assert.deepEqual([s.state, active(), ...s.heading], ['title', 'facts-card-0', 'Movie facts', 'Movie facts', '1 · About the whole movie, not this moment.']);
   assert.match(s.node('facts-card-0').getAttribute('aria-label'), /Location, The title in general\. Filming location\. Aveiro, Portugal\. Source:/);
   s.pointer.hover(s.node('facts-close'));
   assert.equal(active(), 'facts-close');
+  s.tap(BACK);
+  assert.deepEqual([active(), ...s.heading.slice(0, 2)], ['facts-title', 'Scene facts', 'Scene facts']);
   s.tap(BACK);
   assert.deepEqual([s.key(), active()], ['p-facts', 'p-facts']);
   s.F.set(s.node('p-sub'));

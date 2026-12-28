@@ -33,6 +33,8 @@ const KEY = 0x80, SOUND = 0x21, WORDS = 0x77;
 
 // Pictures as in movie(): groups of `gop`, I P B B P B B in decoding order.
 //
+// open: how many of the last pictures of a group come only after the first one
+// of the next (lead), as HEVC may have it.
 // ticks(i): when picture i, as shown, begins. perCluster: pictures in one.
 // block(item, plain): elements in place of the simple block of a picture.
 // inside(c), between(c): further elements at the start of cluster c and after it.
@@ -41,7 +43,7 @@ const KEY = 0x80, SOUND = 0x21, WORDS = 0x77;
 // duration, scan: elements in place of the right duration, or of the flag that
 // says progressive.
 // seeks: [id, offset from the segment or null for the right one].
-function mkv({gops = 6, gop = 25, sizes = [9000, 2500], seed = 1, scale = 1000000, ticks = i => Math.round(i * 1e9 / 24 / scale), perCluster = 40, sound = 400, subtitles = true,
+function mkv({gops = 6, gop = 25, open = 0, sizes = [9000, 2500], seed = 1, scale = 1000000, ticks = i => Math.round(i * 1e9 / 24 / scale), perCluster = 40, sound = 400, subtitles = true,
   soundTime = time => time, sample = null, block = null, inside = () => [], between = () => [], base = null, lead = null,
   doctype = 'matroska', ebml = [], info = [], duration = null, codec = 'V_MPEG4/ISO/AVC', record = RECORDS.avcC, entry = [], shape = [], scan = [num('9a', 2)], width = 1280, height = 720, soundEntry = [], tracks = [], videoTracks = 1, type = 1,
   extras = [], seeks = [['1549a966', null], ['1654ae6b', null]], unknownSegment = false, unknownCluster = -1, segmentLonger = 0, cues = true, tail = 0} = {}) {
@@ -50,7 +52,12 @@ function mkv({gops = 6, gop = 25, sizes = [9000, 2500], seed = 1, scale = 100000
     order.push(g * gop);
     for (let i = 1; i < gop; i += 3) { const last = Math.min(i + 2, gop - 1); order.push(g * gop + last); for (let b = i; b < last; b++) order.push(g * gop + b); }
   }
-  const samples = order.map((number, index) => ({number, index, key:number % gop === 0, group:Math.floor(number / gop), pts:ticks(number), end:ticks(number + 1)}));
+  if (open) for (let g = 1; g < gops; g++) {
+    const leads = number => number < g * gop && number >= g * gop - open, moved = order.filter(leads);
+    for (const number of moved) order.splice(order.indexOf(number), 1);
+    order.splice(order.indexOf(g * gop) + 1, 0, ...moved);
+  }
+  const samples = order.map((number, index) => ({number, index, key:number % gop === 0, lead:open > 0 && number < (gops - 1) * gop && number % gop >= gop - open, group:Math.floor(number / gop), pts:ticks(number), end:ticks(number + 1)}));
   for (const item of samples) {
     item.bytes = picture(item.number, item.key ? 5 : 1, item.key ? sizes[0] : 200 + Math.floor(r() * sizes[1]), r);
     if (sample) item.bytes = sample(item, r) || item.bytes;

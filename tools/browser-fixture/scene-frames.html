@@ -92,7 +92,10 @@ window.__request = window.XMLHttpRequest;
   A.router.root('before');
   // Plays a clip with what the viewer permitted for a paired Mac. at: from this
   // place on, with the app's own reading of the tracks through the relay.
-  window.__start = function (url, mac, keep, at) {
+  // more: {ext, video (permission to send that), ask (nothing permitted yet), lang}, for run-scene-video.cjs.
+  window.__start = function (url, mac, keep, at, more) {
+    more = more || {};
+    if (more.lang) { A.prefs.uiLang = more.lang; A.applyLang(); }
     if (at) {
       A.probe = probe;
       // Real requests, but only to this machine. Any other fails.
@@ -104,9 +107,9 @@ window.__request = window.XMLHttpRequest;
       A.progress.put('m1', {type: 'movie', id: 1, title: 'Glass Harbor', t: at, dur: 60});
     }
     A.store.set('velvo_scene_companion', mac);
-    A.sceneFacts.saveConsent(A.sceneFacts.companion(), {research: true, frame: true, keep: keep});
+    if (!more.ask) A.sceneFacts.saveConsent(A.sceneFacts.companion(), {research: true, frame: true, keep: keep, video: more.video === true});
     A.streamUrl = function () { return url; };
-    A.router.go('player', {item: {kind: 'movie', id: 1, title: 'Glass Harbor', year: '2031', imdbId: 'tt9900001', ext: 'mp4', resume: !!at}});
+    A.router.go('player', {item: {kind: 'movie', id: 1, title: 'Glass Harbor', year: '2031', imdbId: 'tt9900001', ext: more.ext || 'mp4', resume: !!at}});
     window.__v = document.querySelector('#video');
     __v.addEventListener('playing', function () { __v.addEventListener('waiting', function () { if (!__v.ended && !__v.seeking) stalls++; }); }, {once: true});
   };

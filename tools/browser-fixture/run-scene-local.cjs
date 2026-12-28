@@ -175,23 +175,35 @@ const helpers = `window.__fx = {
 
       // One press: the picture goes to the Mac, and a guess and a note come back.
       await point('facts-allow');
-      await state('results');
+      await state('none');
       const sent = facts().at(-1);
       assert.deepEqual([facts().length, sent.body.consent], [before + 1, {disclosure: service.disclosure.id, research: null, frame: true, dialogue: false, local: true}]);
       assert.match(sent.body.frame, /^data:image\/jpeg;base64,/);
       assert.equal(sent.body.dialogue, undefined);
-      const text = await fx('text()');
-      assert.match(text, en ? /Your Mac's guess from the picture, not a fact: Aircraft/ : /Mac'in görüntüden tahmini, bilgi değil: Uçak/);
-      assert.match(text, en ? /Possibly related.*retired mail carrier/ : /Belki ilgili.*emekli bir posta uçağıydı/);
+      let text = await fx('text()');
+      assert.match(text, en ? /No scene facts for this moment\./ : /Bu an için sahne bilgisi yok\./);
+      assert.doesNotMatch(text, /mail carrier|posta uçağı/, 'a guess makes nothing a fact of the scene');
+      assert.deepEqual([await fx('active()'), await fx('overflow()')], ['facts-possible', []]);
       assert.match(text, /Apple Vision/);
+      assert.match(text, en ? /Your Mac's guess from the picture, not a fact: Aircraft/ : /Mac'in görüntüden tahmini, bilgi değil: Uçak/);
+      await shot(lang + '-scene');
+      await c.sleep(750);
+      await c.key(OK);
+      await state('possible');
+      text = await fx('text()');
+      assert.match(text, en ? /^Possible matches10:001 · Not confirmed for this moment\./ : /^Olası eşleşmeler10:001 · Bu ana ait olduğu doğrulanmadı\./);
+      assert.match(text, en ? /Possibly related.*retired mail carrier/ : /Belki ilgili.*emekli bir posta uçağıydı/);
       assert.doesNotMatch(text, /SPOILER/);
       assert.deepEqual([await fx('active()'), await fx('overflow()')], ['facts-card-0', []]);
       await shot(lang + '-results');
       assert.doesNotMatch(screen.join(''), /A picture is waiting/);
       await c.key(BACK);
+      assert.deepEqual([await fx('panel()'), await fx('active()')], ['none', 'facts-possible']);
+      await c.key(BACK);
+      assert.equal(await fx('panel()'), null);
       // The next press does not ask, and this moment comes from memory.
       await select('p-facts');
-      await state('results');
+      await state('none');
       assert.equal(facts().length, before + 1);
       // Now with the picture shown on the Mac.
       await c.sleep(750); // an OK sooner than that does not count
@@ -200,7 +212,7 @@ const helpers = `window.__fx = {
       await c.sleep(750);
       await point('facts-preview');
       await select('facts-allow');
-      await state('results');
+      await state('none');
       assert.equal(facts().at(-1).body.consent.preview, true);
       assert.match(screen.splice(0).join(''), /A picture is waiting for five minutes/);
       if (real) {

@@ -23,9 +23,10 @@ const DAY = 86400000, TOTAL = 16000, SEARCHES = 2, CACHED = 100, EMPTY_FOR = 600
 // a preview and only if current() can tell. Any other is for checks.
 // still: see still.js, or null. wikidata: see wikidata.js, or null. It takes
 // neither of the two either, and vision only if the picture is to be looked at.
+// video: see video.js, or null. Only for a picture that this Mac looks at itself.
 // current(): whether the settings are still those of this service, or null if
 // it cannot tell.
-function createService({instance, revision = 0, search = null, analysis = null, vision = null, still = null, wikidata = null, current = null, notes = () => [], sources = SOURCES, dailyCalls = 200, now = Date.now}) {
+function createService({instance, revision = 0, search = null, analysis = null, vision = null, still = null, video = null, wikidata = null, current = null, notes = () => [], sources = SOURCES, dailyCalls = 200, now = Date.now}) {
   const cache = new Map(); // query -> {at, records}
   let day = 0, calls = 0;
   if ((vision || wikidata) && (search || analysis)) throw new Error('This mode uses no other provider.');
@@ -36,10 +37,13 @@ function createService({instance, revision = 0, search = null, analysis = null, 
   if (other && (still || !offline && !installed)) throw new Error('This picture analyzer has no preview and works offline only.');
   if (installed && typeof current !== 'function') throw new Error('This picture analyzer needs to know whether the settings are still the same.');
   if (offline && wikidata && wikidata.live !== false) throw new Error('This picture analyzer cannot be used with a connection to the web.');
-  const local = vision && !wikidata && {id: instance + (revision ? '.' + revision : '') + ':' + analyzer.id + (still ? ':preview' : ''), search: null, analysis: analyzer.name, local: true, ...(still ? {preview: true} : {})};
+  if (video && !vision) throw new Error('Video is only decoded for a picture that this Mac looks at.');
+  // Video is one more thing to permit, so it is part of what a permission names.
+  const moving = video ? {suffix: ':video' + video.version, field: {video: video.version}} : {suffix: '', field: {}};
+  const local = vision && !wikidata && {id: instance + (revision ? '.' + revision : '') + ':' + analyzer.id + (still ? ':preview' : '') + moving.suffix, search: null, analysis: analyzer.name, local: true, ...(still ? {preview: true} : {}), ...moving.field};
   // Neither a search nor local, so that a player that does not know this shape
   // cannot take it for one of them.
-  const open = wikidata && {id: instance + (revision ? '.' + revision : '') + ':wikidata' + (vision ? ':' + analyzer.id : ''), search: null, analysis: vision ? analyzer.name : null, web: 'Wikidata'};
+  const open = wikidata && {id: instance + (revision ? '.' + revision : '') + ':wikidata' + (vision ? ':' + analyzer.id : '') + moving.suffix, search: null, analysis: vision ? analyzer.name : null, web: 'Wikidata', ...moving.field};
   const disclosure = open ? open : local ? local : search ? {id: [instance + (revision ? '.' + revision : ''), search.id].concat(analysis ? analysis.id : []).join(':'), search: search.name, analysis: analysis ? analysis.name : null} : null;
   // Names this installation with its present providers. A player checks it
   // before each use and has to name it with each request for facts.
@@ -186,7 +190,17 @@ function createService({instance, revision = 0, search = null, analysis = null, 
     return reply(result.state, result.cards, result.clues);
   }
 
-  return {facts, arrive, disclosure, instance, binding, current, offline};
+  // One small picture from the video of a paused moment, for the player to use in
+  // its next request like any other. Nothing of either is kept here, and no
+  // title or time comes with it.
+  async function frame(bytes, signal, check = () => {}) {
+    check();
+    const made = await video.decode({bytes, signal, check});
+    check();
+    return {v: VERSION, instance, binding, still: {width: made.width, height: made.height, stamp: made.stamp, jpeg: made.jpeg.toString('base64')}};
+  }
+
+  return {facts, frame: video ? frame : null, arrive, disclosure, instance, binding, current, offline};
 }
 
 module.exports = {createService, SOURCES};
