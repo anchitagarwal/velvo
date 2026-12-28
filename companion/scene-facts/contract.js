@@ -89,7 +89,7 @@ function parseRequest(raw) {
   if (body.v !== VERSION) fail();
   const work = only(body.work, ['kind', 'title', 'altTitles', 'year', 'imdbId', 'cut', 'season', 'episode']);
   const scene = only(body.scene, ['time', 'duration']);
-  const consent = only(body.consent, ['disclosure', 'research', 'frame', 'dialogue', 'local', 'preview']);
+  const consent = only(body.consent, ['disclosure', 'research', 'frame', 'dialogue', 'local', 'preview', 'wikidata']);
   const episode = work.kind === 'episode' || (work.kind === 'movie' ? false : fail());
   const alternatives = work.altTitles === undefined ? [] : work.altTitles;
   if (!Array.isArray(alternatives) || alternatives.length > LIMITS.altTitles) fail();
@@ -109,13 +109,17 @@ function parseRequest(raw) {
     consent: {
       disclosure: orNull(consent.disclosure, value => plain(value, 80)),
       research: orNull(consent.research, flag), frame: flag(consent.frame), dialogue: flag(consent.dialogue),
-      local: consent.local === undefined ? false : consent.local === true || fail(), preview: consent.preview === undefined ? false : consent.preview === true || fail()
+      local: consent.local === undefined ? false : consent.local === true || fail(), preview: consent.preview === undefined ? false : consent.preview === true || fail(),
+      wikidata: consent.wikidata === undefined ? false : consent.wikidata === true || fail()
     },
     dialogue: [], frame: null
   };
   // Consent for this Mac alone never comes with any for the web, and only it
   // can let the owner of the Mac look at the picture.
   if (out.consent.local && (out.consent.research !== null || out.consent.dialogue) || out.consent.preview && !(out.consent.local && out.consent.frame)) fail();
+  // Consent for Wikidata is a decision about that alone. A picture goes no
+  // further than this Mac then, and no line is asked for.
+  if (out.consent.wikidata && (out.consent.local || out.consent.dialogue || out.consent.research === null || out.consent.frame && !out.consent.research)) fail();
   // What was not permitted is refused, not ignored: the player has a fault.
   if (body.dialogue !== undefined) {
     if (!out.consent.research || !out.consent.dialogue || !Array.isArray(body.dialogue) || body.dialogue.length > LIMITS.dialogue) fail();

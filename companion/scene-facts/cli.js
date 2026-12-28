@@ -15,6 +15,7 @@ const {createTransport} = require('./transport');
 const {loadNotes} = require('./notes');
 const curate = require('./curate');
 const {createVision, build, trusted, programIn} = require('./vision');
+const {createWikidata} = require('./wikidata');
 const {createStill, clean, TASK} = require('./still');
 
 const HELP = `Usage: node cli.js <command>
@@ -25,15 +26,21 @@ const HELP = `Usage: node cli.js <command>
   research on|off                       web research with Brave Search
   analysis on|off                       picture clues with Anthropic, needs research
   model <id>                            model for the analysis
+  wikidata on|off                       filming locations from Wikidata, without a key, instead of web research
   local build                           compile the picture clues of this Mac from their source
   local on|off                          picture clues on this Mac only, instead of any web research
   local preview on|off                  let serve show you a picture, needs local
+  local qwen check                      check the files of Qwen3-VL on this Mac, and change nothing
+  local qwen on|off                     let Qwen3-VL look at the picture instead of Apple Vision, with local or wikidata
   still-task                            print a task for a picture you attach by hand
   brief [--clue <id>]                   print a research task to paste into a scratch thread you start
   add [--leads <file>]                  check a source yourself and save one timed note
   serve [--pair]                        run, and with --pair show a code for one player
   clients | revoke <id>|all             paired players
   status                                what is set up`;
+
+// Settings that players permitted are gone at once, also for a running service.
+const RESTART = 'Restart the service. Until then a running one answers no player. Each profile on the TV is asked anew.';
 
 // Without echo, so the key is not left on the screen or in the shell history.
 function ask(prompt) {
@@ -46,20 +53,59 @@ function ask(prompt) {
   });
 }
 
+const REBUILD = 'The program for local picture clues is missing or was changed. Run: node cli.js local build';
+const BACK = ' To go back to Apple Vision: node cli.js local qwen off';
+
+// Whether the other analyzer is to look at pictures: it was chosen, and there is
+// a mode that it is chosen for. Without one it is not even loaded.
+const another = settings => !!settings.local.analyzer && (settings.local.enabled || settings.wikidata.enabled);
+
+// Checks all of its files, which takes some seconds. If any of them is not the
+// right one this ends here. Nothing is ever used in its place.
+async function openQwen(store, settings) {
+  if (!settings.local.program || !trusted(programIn(store.home), settings.local.program)) throw new Error(REBUILD);
+  process.stderr.write('Checking the files of Qwen3-VL. This takes some seconds.\n');
+  const {openInstalled, folder} = require('./vlm');
+  try { return await openInstalled(settings.local.program); }
+  catch (error) { throw new Error(error.message + ' They belong in "' + folder() + '", which has to be yours alone. See README.md.' + BACK); }
+}
+
 // The service for the settings and keys in store. exchange is only replaced
-// in tests. The local mode returns before any key or provider is looked at.
+// in tests. The local mode returns before any key or provider is looked at,
+// and Wikidata before any key.
 // write: the terminal, only for "serve".
-function assemble(store, exchange = null, write = null, size = () => [0, 0]) {
+// qwen: {vision, settings}, the other analyzer and the settings it was opened
+// for, see ready().
+function assemble(store, exchange = null, write = null, size = () => [0, 0], qwen = null) {
   const settings = store.settings(), {notes, invalid} = loadNotes(store.notes);
   if (!settings) throw new Error('Run init first.');
+  const chosen = another(settings);
+  if (chosen || qwen) {
+    if (!qwen || !chosen || JSON.stringify(qwen.settings) !== JSON.stringify(settings)) throw new Error('The files of Qwen3-VL were not checked for the settings there are now. Run it again.');
+    if (!require('./vlm').isInstalled(qwen.vision)) throw new Error('This is not the installed Qwen3-VL.');
+    if (qwen.vision.analyzer.id !== settings.local.analyzer) throw new Error('This is another version of Qwen3-VL than the one that was chosen. To choose it: node cli.js local qwen on.' + BACK);
+  }
+  // Read anew each time, so that a change counts at once, and not only when the
+  // service is started again. Every one that a permission depends on has its own
+  // revision, a switch to Wikidata, from it or back again among them.
+  // With the other analyzer every setting has to be the same.
+  const current = () => { try { const now = store.settings(); return now.instance === settings.instance && now.revision === settings.revision && (!chosen || JSON.stringify(now) === JSON.stringify(settings)); } catch (_) { return false; } };
   if (settings.local.enabled) {
     const file = programIn(store.home), sha = settings.local.program;
-    if (!sha || !trusted(file, sha)) throw new Error('The program for local picture clues is missing or was changed. Run: node cli.js local build');
+    if (!sha || !trusted(file, sha)) throw new Error(REBUILD);
     // Without a terminal there is nobody to show a picture to.
-    const vision = createVision({file, sha}), still = settings.local.preview ? createStill({vision, write: write || (() => {}), size, home: store.home}) : null;
-    return {settings, invalid, count: notes.length, still, service: createService({instance: settings.instance, revision: settings.revision, vision, still, notes: () => notes})};
+    const vision = chosen ? qwen.vision : createVision({file, sha}), still = settings.local.preview ? createStill({vision, write: write || (() => {}), size, home: store.home}) : null;
+    return {settings, invalid, count: notes.length, still, service: createService({instance: settings.instance, revision: settings.revision, vision, still, current, notes: () => notes})};
   }
   exchange = exchange || createTransport();
+  if (settings.wikidata.enabled) {
+    // The picture is looked at only if its program was built, and never by one
+    // that is not that very one.
+    const file = programIn(store.home), sha = settings.local.program;
+    if (sha && !trusted(file, sha)) throw new Error(REBUILD);
+    return {settings, invalid, count: notes.length, still: null, service: createService({instance: settings.instance, revision: settings.revision, wikidata: createWikidata({exchange}),
+      vision: chosen ? qwen.vision : sha ? createVision({file, sha}) : null, current, notes: () => notes, dailyCalls: settings.dailyCalls})};
+  }
   const adapter = (part, all, name) => {
     if (!settings[part].enabled) return null;
     const kind = Object.hasOwn(all, settings[part].provider) ? all[settings[part].provider] : null, key = store.secret(name);
@@ -68,8 +114,15 @@ function assemble(store, exchange = null, write = null, size = () => [0, 0]) {
     return {id: settings[part].provider, name: kind.name, run: kind.create({...settings[part], exchange, key, model: settings.analysis.model || kind.model})};
   };
   const search = adapter('research', SEARCH, 'search'), analysis = search && adapter('analysis', ANALYSIS, 'analysis');
-  return {settings, invalid, count: notes.length, still: null, service: createService({instance: settings.instance, revision: settings.revision, search, analysis, notes: () => notes,
+  return {settings, invalid, count: notes.length, still: null, service: createService({instance: settings.instance, revision: settings.revision, search, analysis, current, notes: () => notes,
     sources: SOURCES.concat(settings.sources), dailyCalls: settings.dailyCalls})};
+}
+
+// The same, with the other analyzer opened first if it is to be used. What was
+// changed while that took its time is noticed by assemble().
+async function ready(store, ...rest) {
+  const settings = store.settings(), [exchange = null, write = null, size] = rest;
+  return assemble(store, exchange, write, size, settings && another(settings) ? {vision: await openQwen(store, settings), settings} : null);
 }
 
 async function main(args) {
@@ -97,17 +150,22 @@ async function main(args) {
     say(key ? 'Key saved on this Mac.' : 'Key removed.');
   } else if ((command === 'research' || command === 'analysis') && turned !== null) {
     store.change(all => { all[command] = {...all[command], enabled: turned}; });
-    say(command + ' is ' + value + '. ' + (store.settings().local.enabled ? 'It has no effect while local is on.' : 'Restart the service to use it.'));
+    say(command + ' is ' + value + '. ' + (store.settings().local.enabled ? 'It has no effect while local is on. ' : store.settings().wikidata.enabled ? 'It has no effect while wikidata is on. ' : '') + RESTART);
   } else if (command === 'model' && value) {
     store.change(all => { all.analysis = {...all.analysis, model: value}; });
-    say('Model saved. Restart the service to use it.');
+    say('Model saved. ' + RESTART);
+  } else if (command === 'wikidata' && turned !== null && args.length === 2) {
+    const now = store.settings();
+    if (!now) throw new Error('Run init first.');
+    if (turned !== now.wikidata.enabled) store.change(all => { all.wikidata = {enabled: turned}; });
+    say('wikidata is ' + value + '. ' + (now.local.enabled ? 'It has no effect while local is on. ' : turned ? 'Titles that a profile permits are looked up at www.wikidata.org. ' + (now.local.program ? '' : 'Pictures are not looked at until you run: node cli.js local build. ') : '') + RESTART);
   } else if (command === 'local' && value === 'build' && args.length === 2) {
     if (!store.settings()) throw new Error('Run init first.');
     process.stderr.write('Compiling. This can take a minute or two.\n');
     const program = await build(store.home);
     // What players permitted concerns this program only while it is in use.
-    store.change(all => { all.local = {...all.local, program}; }, store.settings().local.enabled);
-    say('Built and checked. ' + (store.settings().local.enabled ? 'Restart the service to use it.' : 'Turn it on with: node cli.js local on'));
+    store.change(all => { all.local = {...all.local, program}; }, store.settings().local.enabled || store.settings().wikidata.enabled);
+    say('Built and checked. ' + (store.settings().local.enabled || store.settings().wikidata.enabled ? 'Restart the service to use it.' : 'Turn it on with: node cli.js local on'));
   } else if (command === 'local' && turned !== null && args.length === 2) {
     const now = store.settings();
     if (!now) throw new Error('Run init first.');
@@ -117,8 +175,19 @@ async function main(args) {
   } else if (command === 'local' && value === 'preview' && ['on', 'off'].includes(args[2]) && args.length === 3) {
     const now = store.settings(), preview = args[2] === 'on';
     if (!now || !now.local.enabled) throw new Error('Run this first: node cli.js local on');
+    if (preview && now.local.analyzer) throw new Error('There is no preview with Qwen3-VL.' + BACK);
     if (preview !== now.local.preview) store.change(all => { all.local = {...all.local, preview}; });
     say('The preview is ' + args[2] + '. Restart the service, then each profile on the TV has to permit it anew.');
+  } else if (command === 'local' && value === 'qwen' && args[2] === 'off' && args.length === 3) {
+    // Needs neither the files nor a choice that can be read.
+    say(store.choose(null) ? 'Qwen3-VL is off. Apple Vision looks at the picture, if local or wikidata is on. ' + RESTART : 'Qwen3-VL was not on. Nothing was changed.');
+  } else if (command === 'local' && value === 'qwen' && ['check', 'on'].includes(args[2]) && args.length === 3) {
+    const now = store.settings();
+    if (!now) throw new Error('Run init first.');
+    if (args[2] === 'on' && now.local.preview) throw new Error('There is no preview with Qwen3-VL. Run this first: node cli.js local preview off');
+    const {id, name} = (await openQwen(store, now)).analyzer;
+    if (args[2] === 'check') say(name + ', ' + id + ': all files are the right ones. ' + (now.local.analyzer === id ? 'It is on.' : now.local.analyzer ? 'Another version was chosen. To choose this one: node cli.js local qwen on' : 'It is off.'));
+    else say(store.choose(id, now) ? name + ' is on. ' + (another(store.settings()) ? '' : 'It has no effect until local or wikidata is on. ') + RESTART : name + ' was on already. Nothing was changed.');
   } else if (command === 'still-task' && args.length === 1) {
     say(TASK);
     process.stderr.write('\nPaste this into a new, empty scratch thread that you start yourself, with the picture attached by hand. See README.md.\n');
@@ -137,13 +206,17 @@ async function main(args) {
   else if (command === 'status' || command === 'serve') {
     const serving = command === 'serve', wanted = store.settings();
     if (serving && wanted && wanted.local.enabled && wanted.local.preview && !(process.stdin.isTTY && process.stdout.isTTY)) throw new Error('The preview needs a terminal window. Run: node cli.js local preview off');
-    const {settings, service, still, count, invalid} = assemble(store, null, serving ? text => process.stdout.write(text) : null, () => [process.stdout.columns, process.stdout.rows]), tls = loadTls(settings), {local} = settings;
+    const {settings, service, still, count, invalid} = await ready(store, null, serving ? text => process.stdout.write(text) : null, () => [process.stdout.columns, process.stdout.rows]), tls = loadTls(settings), {local} = settings, {disclosure} = service;
     say(`Address ${settings.host}:${settings.port}\nCertificate for ${settings.name}, valid until ${tls.until}\nNotes: ${count} titles${invalid ? ', ' + invalid + ' unusable files' : ''}\nWeb research: ` +
-      (local.enabled ? 'off, local is on' : service.disclosure ? service.disclosure.search : 'off') + '\nPicture clues: ' + (service.disclosure && service.disclosure.analysis || 'off') + (local.enabled ? ', on this Mac only\nPreview of a picture: ' + (local.preview ? 'on' : 'off') : '') + '\nPaired players: ' + store.clients().length);
+      (local.enabled ? 'off, local is on' : disclosure ? disclosure.web || disclosure.search : 'off') + '\nPicture clues: ' + (disclosure && disclosure.analysis || 'off') + (disclosure && disclosure.web && disclosure.analysis ? ', on this Mac only' : '') + (local.enabled ? ', on this Mac only\nPreview of a picture: ' + (local.preview ? 'on' : 'off') : '') +
+      (another(settings) ? '\nPicture analyzer: ' + local.analyzer + ', all files checked' : local.analyzer ? '\nPicture analyzer: Qwen3-VL is chosen, without effect until local or wikidata is on' : '') + '\nPaired players: ' + store.clients().length);
     if (command === 'status') return;
     const pairing = createPairing();
     const server = createServer({...settings, tls, store, service, pairing, log: text => (still ? still.say : say)(new Date().toISOString().slice(11, 19) + ' ' + text)});
     await server.listen();
+    // Opening the other analyzer takes a while. What was permitted meanwhile, or
+    // switched off, counts before any player is told anything.
+    if (another(settings) && !service.current()) { await server.close(); throw new Error('The settings were changed meanwhile. Run it again.'); }
     // A still that a crash left behind. Now, as another "serve" with the same
     // settings would have ended above, and may have one in use.
     const left = clean(store.home);
@@ -162,4 +235,4 @@ async function main(args) {
 }
 
 if (require.main === module) main(process.argv.slice(2)).catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });
-module.exports = {assemble};
+module.exports = {assemble, ready};

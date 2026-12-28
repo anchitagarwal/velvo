@@ -391,6 +391,9 @@ svg { width: 1.1em; height: 1.1em; vertical-align: middle; }
 .fp-value { font-size: 32px; font-weight: 700; line-height: 1.25; }
 .fp-doubt { margin-top: 6px; font-size: 21px; color: #ffd88c; }
 .fp-source { margin-top: 8px; font-size: 21px; color: #aeb3bd; }
+.fp-seen { padding: 18px 22px; margin-bottom: 14px; border: 2px dashed rgba(255,193,77,.55); border-radius: 14px; }
+.fp-seen .fp-kind { font-size: 25px; color: #ffd88c; }
+.fp-seen .fp-value { display: block; font-size: 40px; color: #fff; }
 .fp-more { padding: 10px; border: 2px solid transparent; border-radius: 18px; }
 .fp-more.focus { border-color: #fff; }
 .fp-guess { padding: 14px 20px; border: 2px dashed rgba(255,193,77,.55); border-radius: 14px; font-size: 22px; color: #ffd88c; }

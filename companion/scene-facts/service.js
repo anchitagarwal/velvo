@@ -1,29 +1,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Answers one validated request: notes of this Mac first, then, only with
 // the viewer's consent to these very providers, a bounded search. Or, in the
-// local mode, the notes in the order of what this Mac sees in the picture.
+// local mode, the notes in the order of what this Mac sees in the picture. Or,
+// with Wikidata, the notes and filming locations from there in that order.
 'use strict';
 
 const {VERSION, LIMITS, CLUES} = require('./contract');
 const {cardsFrom, fold} = require('./evidence');
 const {cardsAt} = require('./notes');
 const {ProviderError} = require('./transport');
+const {cardsOf} = require('./wikidata');
+const {APPLE} = require('./vision');
 
 const SOURCES = ['wikipedia.org', 'britannica.com', 'imdb.com', 'afi.com', 'bfi.org.uk', 'loc.gov', 'theasc.com', 'movie-locations.com', 'atlasofwonders.com'];
 const DAY = 86400000, TOTAL = 16000, SEARCHES = 2, CACHED = 100, EMPTY_FOR = 600000;
 
 // search and analysis: {id, name, run} or null. notes(): the notes to use.
-// vision: see vision.js, for the local mode, which has neither of the two.
-// still: see still.js, or null.
-function createService({instance, revision = 0, search = null, analysis = null, vision = null, still = null, notes = () => [], sources = SOURCES, dailyCalls = 200, now = Date.now}) {
+// vision: see vision.js, for the local mode, which has neither of the two. Or
+// see vlm.js, another one that looks at the picture on this Mac. Its name and id
+// are part of what a viewer permits, and none ever stands in for the other. The
+// very one that openInstalled() gave can be used like Apple Vision, but without
+// a preview and only if current() can tell. Any other is for checks.
+// still: see still.js, or null. wikidata: see wikidata.js, or null. It takes
+// neither of the two either, and vision only if the picture is to be looked at.
+// current(): whether the settings are still those of this service, or null if
+// it cannot tell.
+function createService({instance, revision = 0, search = null, analysis = null, vision = null, still = null, wikidata = null, current = null, notes = () => [], sources = SOURCES, dailyCalls = 200, now = Date.now}) {
   const cache = new Map(); // query -> {at, records}
   let day = 0, calls = 0;
-  if (vision && (search || analysis)) throw new Error('The local mode uses no other provider.');
-  const local = vision && {id: instance + (revision ? '.' + revision : '') + ':vision' + (still ? ':preview' : ''), search: null, analysis: 'Apple Vision', local: true, ...(still ? {preview: true} : {})};
-  const disclosure = local ? local : search ? {id: [instance + (revision ? '.' + revision : ''), search.id].concat(analysis ? analysis.id : []).join(':'), search: search.name, analysis: analysis ? analysis.name : null} : null;
+  if ((vision || wikidata) && (search || analysis)) throw new Error('This mode uses no other provider.');
+  // offline: this one is for checks on this Mac alone. It gets no way out, and
+  // server.js gives it none in. vlm.js is not even loaded for Apple Vision.
+  const analyzer = vision && (vision.analyzer || APPLE), other = !!analyzer && analyzer.id !== APPLE.id, installed = other && require('./vlm').isInstalled(vision);
+  const offline = !!vision && vision.offline === true && !installed;
+  if (other && (still || !offline && !installed)) throw new Error('This picture analyzer has no preview and works offline only.');
+  if (installed && typeof current !== 'function') throw new Error('This picture analyzer needs to know whether the settings are still the same.');
+  if (offline && wikidata && wikidata.live !== false) throw new Error('This picture analyzer cannot be used with a connection to the web.');
+  const local = vision && !wikidata && {id: instance + (revision ? '.' + revision : '') + ':' + analyzer.id + (still ? ':preview' : ''), search: null, analysis: analyzer.name, local: true, ...(still ? {preview: true} : {})};
+  // Neither a search nor local, so that a player that does not know this shape
+  // cannot take it for one of them.
+  const open = wikidata && {id: instance + (revision ? '.' + revision : '') + ':wikidata' + (vision ? ':' + analyzer.id : ''), search: null, analysis: vision ? analyzer.name : null, web: 'Wikidata'};
+  const disclosure = open ? open : local ? local : search ? {id: [instance + (revision ? '.' + revision : ''), search.id].concat(analysis ? analysis.id : []).join(':'), search: search.name, analysis: analysis ? analysis.name : null} : null;
   // Names this installation with its present providers. A player checks it
   // before each use and has to name it with each request for facts.
   const binding = disclosure ? disclosure.id : instance + (revision ? '.' + revision : '') + ':off';
+  // Whether the viewer agreed to these very providers, or this very Mac, in the
+  // mode it is in. Consent for another mode never counts, even if it names this
+  // one, so nothing is remembered, looked at or asked for it.
+  const granted = consent => !!disclosure && consent.disclosure === disclosure.id && !!consent.wikidata === !!open && !!consent.local === !!local;
 
   function spend() {
     const today = Math.floor(now() / DAY);
@@ -87,25 +111,61 @@ function createService({instance, revision = 0, search = null, analysis = null, 
     return failure && !cards.length ? {cards, clues: [], state: failure} : {cards, clues, state: 'done'};
   }
 
-  // What the picture shows is a guess. It orders the notes that belong here
-  // anyway, and any trouble with it leaves them as they are.
-  async function look(request, signal, check, turn) {
-    const {work, scene, consent, frame} = request;
-    const reply = (state, ids = []) => ({v: VERSION, instance, binding, cards: cardsAt(notes(), work, scene, request.language, ids).slice(0, LIMITS.cards),
-      clues: ids.map(id => ({id, from: 'vision'})), research: 'local', vision: state, disclosure});
-    if (!consent.local || consent.disclosure !== disclosure.id) return reply('consent');
-    if (!consent.frame) return reply('declined');
-    if (!frame) return reply('missing');
+  // Asks this Mac what the picture shows. Returns the ids, or as a word what
+  // went wrong, which never keeps the rest of an answer back.
+  async function see(frame, signal, check) {
     check();
     let ids;
     try { ids = await vision.look({frame, signal, check}); }
     catch (error) {
       check();
       if (signal.aborted || !['late', 'busy', 'failed'].includes(error.code)) throw error;
-      return reply(error.code);
+      return error.code;
     }
     check();
     if (signal.aborted) throw new Error('canceled');
+    return ids;
+  }
+
+  // Wikidata is asked by the title alone, while the picture is looked at here.
+  // Only afterwards the two are put together. Without a picture, or a guess, the
+  // same places are facts about the title in general.
+  async function discover(request, signal, check) {
+    const {work, scene, consent, frame, language} = request;
+    const reply = (state, vision, ids = [], cards = []) => {
+      const own = cardsAt(notes(), work, scene, language, ids), said = new Set(own.map(card => fold(card.values.place || ''))), rank = {scene: 0, related: 1, title: 2};
+      return {v: VERSION, instance, binding, cards: own.concat(cards.filter(card => !said.has(fold(card.values.place)))).sort((a, b) => rank[a.match] - rank[b.match]).slice(0, LIMITS.cards),
+        clues: ids.map(id => ({id, from: 'vision'})), research: state, vision, disclosure};
+    };
+    const without = !vision ? 'off' : !consent.frame ? 'declined' : !frame ? 'missing' : null;
+    if (!granted(consent)) return reply('consent', without || 'declined');
+    if (!consent.research) return reply('declined', without);
+    // Whichever of the two may not go on any more ends the other as well.
+    const halt = new AbortController(), stop = () => halt.abort(), fatal = error => { stop(); throw error; };
+    if (signal.aborted) stop(); else signal.addEventListener('abort', stop);
+    try {
+      const [found, seen] = await Promise.all([
+        wikidata.lookup({work, signal: halt.signal, check, spend}).catch(error => error instanceof ProviderError && error.code !== 'canceled' ? error.code : fatal(error)),
+        without ? without : see(frame, halt.signal, check).catch(fatal)
+      ]);
+      check();
+      if (signal.aborted) throw new Error('canceled');
+      const ids = Array.isArray(seen) ? seen : [], state = Array.isArray(seen) ? ids.length ? 'done' : 'none' : seen;
+      return typeof found === 'string' ? reply(found, state, ids) : reply('done', state, ids, cardsOf(found, ids, language));
+    } finally { signal.removeEventListener('abort', stop); }
+  }
+
+  // What the picture shows is a guess. It orders the notes that belong here
+  // anyway, and any trouble with it leaves them as they are.
+  async function look(request, signal, check, turn) {
+    const {work, scene, consent, frame} = request;
+    const reply = (state, ids = []) => ({v: VERSION, instance, binding, cards: cardsAt(notes(), work, scene, request.language, ids).slice(0, LIMITS.cards),
+      clues: ids.map(id => ({id, from: 'vision'})), research: 'local', vision: state, disclosure});
+    if (!granted(consent)) return reply('consent');
+    if (!consent.frame) return reply('declined');
+    if (!frame) return reply('missing');
+    const ids = await see(frame, signal, check);
+    if (typeof ids === 'string') return reply(ids);
     if (still && consent.preview) still.offer(turn, frame, signal, check);
     return reply(ids.length ? 'done' : 'none', ids);
   }
@@ -114,19 +174,19 @@ function createService({instance, revision = 0, search = null, analysis = null, 
   const arrive = () => still ? still.arrive() : 0;
 
   async function facts(request, signal, check = () => {}, turn = arrive()) {
+    if (wikidata) return discover(request, signal, check);
     if (vision) return look(request, signal, check, turn);
     const own = cardsAt(notes(), request.work, request.scene, request.language), {work, consent} = request;
     const reply = (state, cards = [], clues = []) => ({v: VERSION, instance, binding, cards: own.concat(cards).slice(0, LIMITS.cards), clues, research: state, disclosure});
     if (!search) return reply('off');
     if (!work.year && !work.imdbId) return reply('identity');
-    // Consent given for other providers, or another Mac, does not count.
-    if (consent.research !== null && consent.disclosure !== disclosure.id || consent.research === null) return reply('consent');
+    if (consent.research === null || !granted(consent)) return reply('consent');
     if (!consent.research) return reply('declined');
     const result = await research(request, signal, check);
     return reply(result.state, result.cards, result.clues);
   }
 
-  return {facts, arrive, disclosure, instance, binding};
+  return {facts, arrive, disclosure, instance, binding, current, offline};
 }
 
 module.exports = {createService, SOURCES};

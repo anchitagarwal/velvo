@@ -2166,9 +2166,13 @@
             permission(S.LOCAL.frame, S.frameNote(disclosure), 'frame', 'facts-frame');
             if (now().frame && S.canKeep(mac)) permission(S.KEEP, A.t(S.KEEP_NOTE), 'keep', 'facts-keep');
             if (now().frame && disclosure.preview) permission(S.LOCAL.preview, A.t(S.LOCAL.previewNote), 'preview', 'facts-preview');
-          } else permission('Web araması', A.t('Yapımın adı, yılı, IMDb numarası ve bölümü Mac\'ine gider. Mac adı, yılı, bölümü ve sahneden tanınan bir sözcüğü şu hizmette arar:') + ' ' + disclosure.search,
+          } else if (disclosure.web) permission(S.WIKIDATA.allow, A.t(S.WIKIDATA.about), 'research', 'facts-research');
+          else permission('Web araması', A.t('Yapımın adı, yılı, IMDb numarası ve bölümü Mac\'ine gider. Mac adı, yılı, bölümü ve sahneden tanınan bir sözcüğü şu hizmette arar:') + ' ' + disclosure.search,
             'research', 'facts-research');
-          if (now().research) {
+          if (disclosure.web) {
+            if (now().research && disclosure.analysis) permission(S.LOCAL.frame, S.frameNote(disclosure), 'frame', 'facts-frame');
+            if (now().frame && S.canKeep(mac)) permission(S.KEEP, A.t(S.KEEP_NOTE), 'keep', 'facts-keep');
+          } else if (now().research) {
             permission('Altyazı satırları', A.t('En çok iki satır Mac\'ine gider ve orada kalır. Yalnızca "köprü" gibi tek bir sözcük aranabilir.'), 'dialogue', 'facts-dialogue');
             if (disclosure.analysis) permission('Sahne görüntüsü', A.t('Mac üzerinden şuna gönderilir:') + ' ' + disclosure.analysis + '. ' + A.t('Bu TV\'de okunamayabilir. Saklanmaz.'),
               'frame', 'facts-frame');
