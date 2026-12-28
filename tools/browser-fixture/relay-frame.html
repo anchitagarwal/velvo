@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Offline fixture for relay frames: the real app scripts, the webOS library and a real video element, with the TV's message bus replaced by run-relay-frame.cjs. The player's use of it is in scene-frames.html. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo relay frame fixture</title>
+</head>
+<body>
+<video id="video" muted></video>
+<script>var App = {creds: {}, profileId: 'p1', lang: 'en', log: function () {}};</script>
+<script src="../../app/lib/webOSTV.js"></script>
+<script src="../../app/js/vod-relay.js"></script>
+<script src="../../app/js/relay-frame.js"></script>
+<script>
+(function () {
+  'use strict';
+  var A = App, video = document.getElementById('video'), bridges = {}, count = 0, harness = null, queue = Promise.resolve();
+  // Messages leave in the order they were made, as on the bus.
+  function post(what, body) {
+    queue = queue.then(function () { return fetch(harness + what, {method: 'POST', body: JSON.stringify(body)}); }).catch(function () {});
+  }
+  window.__fault = {};                     // method -> 'lost': its replies never arrive; 'late': 400 ms later
+  window.PalmServiceBridge = function () { this.token = ++count; };
+  window.PalmServiceBridge.prototype = {
+    call: function (uri, text) {
+      this.method = uri.replace(/^.*\/([^\/]+)$/, '$1');
+      bridges[this.token] = this;
+      post('/call', {token: this.token, method: this.method, payload: JSON.parse(text)});
+    },
+    cancel: function () { if (bridges[this.token]) { delete bridges[this.token]; post('/cancel', {token: this.token}); } }
+  };
+  function deliver(event) {
+    var bridge = bridges[event.token], fault = bridge && window.__fault[bridge.method];
+    if (!bridge || fault === 'lost') return;
+    setTimeout(function () { if (bridges[event.token]) bridge.onservicecallback(JSON.stringify(event.reply)); }, fault === 'late' ? 400 : 0);
+  }
+  window.__connect = function (address) {
+    harness = address;
+    return fetch(harness + '/events').then(function (response) {
+      var reader = response.body.getReader(), text = '', decode = new TextDecoder();
+      (function next() {
+        reader.read().then(function (part) {
+          if (part.done) return;
+          text += decode.decode(part.value, {stream: true});
+          var lines = text.split('\n');
+          text = lines.pop();
+          lines.forEach(function (line) { deliver(JSON.parse(line)); });
+          next();
+        }, function () {});
+      }());
+      return true;
+    });
+  };
+
+  // What the player would do around it. load counts loads of the source.
+  var load = 0, session = null, close = null, source = null, stalls = 0, shown = null, callbacks = {extra: 0};
+  function watchFrames() { video.requestVideoFrameCallback(function (now, meta) { shown = meta.mediaTime; watchFrames(); }); }
+  watchFrames();
+  video.addEventListener('playing', function () { video.addEventListener('waiting', function () { if (!video.ended && !video.seeking) stalls++; }); }, {once: true});
+  window.__arm = function () {
+    var mine = load;
+    session = A.relayFrame.arm(source, function () { return mine === load; });
+    return !!session;
+  };
+  // options: keep (from the first byte), arm (at once), resumeAt, warm
+  window.__open = function (url, options) {
+    var mine = ++load;
+    if (options.resumeAt) video.addEventListener('loadedmetadata', function () { video.currentTime = options.resumeAt; }, {once: true});
+    return new Promise(function (resolve) {
+      close = A.openVodRelay(url, options.container || 'mp4', function (address, hit) {
+        if (mine !== load) return;
+        source = address;
+        if (!address) { resolve(null); return; }
+        if (options.arm) window.__arm();   // not waited for
+        video.src = address;
+        video.play().then(function () { resolve({hit: !!hit}); }, function () { resolve({hit: !!hit, refused: true}); });
+      }, true, options.resumeAt, null, options.keep);
+    });
+  };
+  window.__warm = function (url) { return new Promise(function (resolve) { A.readRelayTracks = function (s, kind, cb) { resolve(true); return function () {}; }; A.warmVod(url, 0, function () {}); }); };
+  window.__close = function () {
+    load++;
+    if (session) session.stop();
+    session = null;
+    video.removeAttribute('src');
+    video.load();
+    if (close) close();
+    close = null;
+  };
+  window.__stop = function () { if (session) session.stop(); };
+  window.__pauseAt = function (time) {
+    return new Promise(function (resolve) {
+      (function look() {
+        if (video.currentTime < time && !video.ended) { setTimeout(look, 5); return; }
+        video.pause();
+        setTimeout(function () { resolve({time: video.currentTime, shown: shown, ended: video.ended}); }, 150);
+      }());
+    });
+  };
+  window.__seek = function (time) {
+    return new Promise(function (resolve) { video.addEventListener('seeked', function () { resolve(video.currentTime); }, {once: true}); video.currentTime = time; });
+  };
+  window.__play = function () { return video.play().then(function () { return true; }); };
+  function text(bytes) { var out = ''; for (var i = 0; i < bytes.length; i += 8192) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)); return btoa(out); }
+  // One question about the picture the video is paused at. Never waits longer
+  // than any honest answer could take.
+  window.__capture = function (at) {
+    var time = at === undefined ? video.currentTime : at, began = performance.now(), answers = 0;
+    if (!session) return Promise.resolve({unarmed: true});
+    return new Promise(function (resolve) {
+      var hang = setTimeout(function () { resolve({hung: true}); }, 12000);
+      session.capture(time, function () { return at !== undefined || video.paused && !video.seeking && video.currentTime === time; }, function (result) {
+        if (++answers > 1) { callbacks.extra++; return; }
+        clearTimeout(hang);
+        var out = {time: time, ms: performance.now() - began, hit: !!result};
+        if (result) {
+          out.jpeg = text(result.jpeg); out.width = result.width; out.height = result.height; out.pts = result.ptsSeconds;
+          var kept = result.jpeg;
+          result.dispose();
+          out.disposed = result.jpeg === null && kept.every(function (byte) { return byte === 0; });
+        }
+        resolve(out);
+      });
+    });
+  };
+  // Questions that must stay unanswered, or be answered null, side by side.
+  window.__race = function () {
+    var time = video.currentTime, log = [], still = function () { return video.currentTime === time; };
+    session.capture(time, still, function (result) { log.push(['first', !!result]); });
+    var cancel = session.capture(time, still, function (result) { log.push(['canceled', !!result]); });
+    cancel();
+    session.capture(time, function () { return false; }, function () { log.push(['moved', true]); });
+    session.capture(time, still, function (result) { log.push(['last', !!result]); if (result) result.dispose(); });
+    return new Promise(function (resolve) { setTimeout(function () { resolve(log); }, 1500); });
+  };
+  // An arm that is stopped before its answer, and a fresh one on the same relay.
+  window.__rearm = function () { var old = session; window.__arm(); old.stop(); return !!session; };
+  window.__stall = function (on) {
+    if (on) { window.__decoder = window.VideoDecoder; window.VideoDecoder = function () { this.state = 'unconfigured'; this.decodeQueueSize = 0; };
+      window.VideoDecoder.prototype = {configure: function () { this.state = 'configured'; }, decode: function () {}, flush: function () { return new Promise(function () {}); }, close: function () { this.state = 'closed'; window.__stalledClosed = true; }};
+    } else window.VideoDecoder = window.__decoder;
+  };
+  window.__state = function () {
+    var quality = video.getVideoPlaybackQuality(), ahead = 0;
+    for (var i = 0; i < video.buffered.length; i++) if (video.buffered.start(i) <= video.currentTime) ahead = Math.max(ahead, video.buffered.end(i) - video.currentTime);
+    return {time: video.currentTime, ended: video.ended, stalls: stalls, dropped: quality.droppedVideoFrames, frames: quality.totalVideoFrames, ahead: ahead,
+      extra: callbacks.extra, error: video.error && video.error.code};
+  };
+  window.__ready = true;
+}());
+</script>
+</body>
+</html>

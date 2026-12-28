@@ -24,6 +24,7 @@ Velvo is free. It has no ads, no accounts and no tracking.
   - The app remembers your audio and subtitle choice for each series, so the next episode starts the same way
 - **Playback controls**
   - Hold Left or Right on the play bar for increasingly large skips and a frame preview. Press OK to play from the new time or Back to cancel.
+  - **Scene facts** pauses a movie or episode and shows a few facts with sources, such as a filming location. It needs an [optional service on your own Mac](companion/scene-facts/README.md). See [Scene facts](#scene-facts).
 - **Home**
   - Press Down from Play, Details or the heart to focus the carousel dots. Left and Right change slides. Up returns to the last action and Down enters the first row.
   - Movie categories show the newest release years first. Each year is sorted by cached IMDb score when available, otherwise by playlist rating. Continue Watching and My List keep their own order.
@@ -135,10 +136,13 @@ app/
   js/i18n.js        interface translations
   js/mp4.js         bounded MP4 track metadata reader
   js/subtitle-*.js  subtitle drawing, timing panel, automatic sync and picking
+  js/scene-facts.js scene facts panel, pairing and permissions
+  js/relay-frame.js picture of the paused moment from video kept in memory, only if allowed
   js/player.js      container detection, MKV track detection, language preferences, player screen
   js/screens.js     home, detail, browse, live TV, search, settings, login
   lib/webOSTV.js    LG webOSTV.js library (Apache-2.0)
-service/            local playback relay and MP4 and MKV resume support
+service/            local playback relay and MP4 and MKV resume support, and the connection for scene facts
+companion/          optional scene facts service for a Mac, not part of the package
 tests/              local regression tests
 logo/               logo sources (SVG) and exported PNGs
 docs/               GitHub Pages: privacy policy, demo playlist (demo.m3u) and its images
@@ -172,6 +176,18 @@ Third-party components and demo content credits are listed in [THIRD_PARTY_NOTIC
 
 Your playlist details and preferences stay on your TV. See [the privacy policy for this build](PRIVACY.md) for information about provider requests and optional services.
 
+### Scene facts
+
+Choose **Scene facts** in the player controls during a movie or an episode. Velvo pauses and opens a panel with up to six cards, each with its source. Back closes it and playback goes on if it was playing before. Live TV has no such button, and nothing is looked up until you press it.
+
+The facts come from a service you run on your Mac: from your own notes, and if you turn it on there, from a web search. [Set it up](companion/scene-facts/README.md), then pair the TV under **Settings → Scene facts**. The TV talks to the Mac only over TLS and needs a certificate it can verify, which the setup explains. This has not been tried on a TV yet. At every press Velvo first checks that the Mac and the services it uses are still the ones you agreed to. It asks before anything goes to the cloud, and separately for subtitle lines and for a picture of the scene. Many TVs, the LG C3 among them, do not let an app read the picture from the screen, so expect results without one.
+
+A further permission, **Keep video in memory for the picture**, is off by default. With it Velvo keeps up to 24 MiB of the compressed video that is playing in the TV's memory and makes the picture from that. It works with some MP4 files only and needs a provider that identifies its files clearly. It has been tested offline in a browser, not on a TV. Nothing is written to storage, and no extra data is requested. [What is kept, and when it is dropped](docs/relay-frame.md).
+
+- **This scene** marks a note you wrote for this time.
+- **The title in general** is about the movie or series. Some of these cards are about one scene or prop that shares a clue with the paused one, such as a bridge. The source does not say which scene it means, and the card says so.
+
+Velvo looks up nothing when the title and year are uncertain and shows nothing without a source, so many titles have no facts.
 
 ### Subtitle availability and online subtitles
 

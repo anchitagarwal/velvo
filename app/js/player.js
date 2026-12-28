@@ -536,6 +536,7 @@
     if (!at) return;
     for (var i = 0; i < at.length; i++) at[i].enabled = (i === idx);
     A.log('ses kanalı: ' + idx);
+    checkFrames();
   }
 
   // Gömülü altyazı LG medya servisiyle açılır (HTML5 textTracks bunları göstermiyor)
@@ -2706,9 +2707,262 @@
     parent.appendChild(e);
   }
 
+  // ---- scene facts
+  // P.facts is the open panel (A.sceneFacts) with the playback it belongs to
+  // and whether that goes on afterwards. The press that opens it takes the
+  // time and pauses. It seeks, saves and retries nothing itself.
+
+  function factsReady(v) {
+    return !P.startingMedia && !P.recovery && !P.retryTimer && !P.resumeAttempt && !P.restartAttempt && !(P.scrub && P.scrub.pending()) &&
+      !v.error && !v.seeking && v.readyState >= 2 && v.duration > 0 && isFinite(v.duration) && isFinite(v.currentTime) &&
+      !(P.scrubReturn && Math.abs(v.currentTime - place(v)) > 1);
+  }
+
+  // Whether the panel still belongs to what was paused: the same viewer,
+  // stream and place, still paused. Once it does not, it never does again.
+  function factsLive(f) {
+    var v = f.v;
+    if (!f.stale && !(P.facts === f && owned() && A.creds === f.creds && A.profileId === f.profile && P.v === v && P.loadRequest === f.request && P.url === f.url &&
+        v.mediaId === f.mediaId && !P.leaving && !P.suspended && !P.recovery && A.router.top() === P.entry &&
+        v.paused && !v.seeking && !v.error && Math.abs(v.currentTime - f.time) <= 0.5)) f.stale = true;
+    return !f.stale;
+  }
+
+  // Called on what a video reports while the panel is open.
+  function checkFacts(v, moved) {
+    var f = P.facts;
+    if (!f || f.v !== v) return;
+    if (moved) f.stale = true;
+    if (!factsLive(f) && f.panel) f.panel.expire();
+  }
+
+  function openFacts() {
+    var v = P.v;
+    if (P.facts || P.suspended || P.leaving || !owned()) return;
+    if (!factsReady(v)) { A.toast('Sahne henüz hazır değil. Biraz sonra dene.'); return; }
+    clearNextEpisode();
+    closePop(true);
+    var f = P.facts = {v: v, request: P.loadRequest, url: P.url, mediaId: v.mediaId, creds: A.creds, profile: A.profileId,
+      time: v.currentTime, resume: !v.paused && !v.ended, stale: false, panel: null};
+    P.popOpen = 'facts';
+    P.popAnchor = P.bFacts;
+    clearTimeout(P.osdTimer);
+    // Hides the other controls and makes room for the panel.
+    P.el.classList.add('facts');
+    if (!v.paused) requestPause();
+    // The one moment that is asked about from here on, as it is remembered and
+    // sent. A picture is of exactly this moment or there is none, although the
+    // panel stands for smaller steps of a paused clock.
+    f.time = v.currentTime;
+    f.audio = audioState(v);
+    function exact() {
+      return factsLive(f) && v.readyState >= 2 && v.currentTime === f.time && audioState(v) === f.audio;
+    }
+    f.panel = A.sceneFacts.open(P.el, {
+      item: P.item, copy: P.subtitleSource, time: f.time, duration: v.duration,
+      dialogue: function () { return factsLive(f) ? recentLines(f.time) : []; },
+      frame: function (done) {
+        if (P.frames) return askFrames(f.time, exact, done);
+        // Nothing is kept for this playback: one try to read the video itself.
+        done(A.sceneFacts.frame(v, exact));
+      }
+    }, {live: function () { return factsLive(f); }, close: closeFacts});
+  }
+
+  // ---- kept video for the picture of the scene facts
+  // P.frames is the session (relay-frame.js) in which the service keeps video
+  // that this very playback receives, with all it belongs to. There is one only
+  // with the viewer's permission for that (A.sceneFacts.keeps), from a relay
+  // whose file can give pictures (P.framesRelay), and it starts over with
+  // nothing after each seek. Playback never waits for any of it.
+  var FRAMES_RESETS = 20; // new sessions after broken connections, for one relay
+
+  // The permission in force, or null if there is none or the title is one the
+  // scene facts could not ask about.
+  function framesAllowed() {
+    var S = A.sceneFacts, allowed = P.item && P.item.kind !== 'live' && S && S.keeps ? S.keeps() : null;
+    return allowed && S.certain(P.item, P.subtitleSource) ? allowed : null;
+  }
+
+  // What the TV says about its sound tracks, to be compared. Not activeAudio,
+  // which takes none enabled for the first one. The same for a film without
+  // sound and a TV that lists no tracks.
+  function audioState(v) {
+    var tracks = v.audioTracks, out = [];
+    for (var i = 0; tracks && i < tracks.length; i++) out.push([!!tracks[i].enabled, tracks[i].id]);
+    return JSON.stringify(out);
+  }
+
+  // All but the permission, which is slower to read. Once false it stays so.
+  function framesHeld(kept) {
+    var v = kept.v;
+    if (!kept.over && !(P.frames === kept && owned() && A.creds === kept.creds && A.profileId === kept.profile && P.v === v && P.loadRequest === kept.request &&
+        P.item === kept.item && P.sourceItem === kept.source && P.url === kept.url && P.usingRelay && P.relayUrl === kept.relay &&
+        !P.leaving && !P.suspended && !P.recovery && !v.error)) kept.over = true;
+    return !kept.over;
+  }
+  function sameMedium(kept) {
+    return (kept.mediaId == null || kept.v.mediaId === kept.mediaId) && (kept.audio == null || audioState(kept.v) === kept.audio);
+  }
+  // The number of the medium and the sound tracks are known once it is loaded.
+  // From then on any change counts, whether or not the TV announces it.
+  function knowMedium(kept) {
+    if (P.startingMedia || !(kept.v.readyState >= 1)) return;
+    if (kept.mediaId == null && kept.v.mediaId) kept.mediaId = kept.v.mediaId;
+    if (kept.audio == null) kept.audio = audioState(kept.v);
+  }
+  function framesCurrent(kept) {
+    if (framesHeld(kept) && !(sameMedium(kept) && A.sceneFacts.keeps() === kept.allowed)) kept.over = true;
+    return !kept.over;
+  }
+
+  function stopFrames() {
+    var kept = P.frames;
+    if (!kept) return;
+    P.frames = null;
+    kept.over = true;
+    if (kept.session) kept.session.stop();
+    if (kept.miss) kept.miss();
+  }
+
+  // Ends what there is and starts anew where that is permitted and possible.
+  function startFrames() {
+    stopFrames();
+    if (!P.framesRelay || !P.usingRelay || P.leaving || P.suspended || P.recovery || P.v.error || !owned()) return;
+    var allowed = framesAllowed();
+    if (!allowed) return;
+    var kept = P.frames = {v: P.v, request: P.loadRequest, item: P.item, source: P.sourceItem, url: P.url, relay: P.relayUrl, creds: A.creds, profile: A.profileId,
+      allowed: allowed, mediaId: null, audio: null, seek: null, over: false, session: null, miss: null};
+    knowMedium(kept);
+    try {
+      kept.session = A.relayFrame.arm(P.relayUrl, function () { return framesCurrent(kept); }, function (reason) {
+        if (P.frames !== kept) return;
+        // Another refusal would be the same for this relay.
+        if (reason !== 'reset' || ++P.framesResets > FRAMES_RESETS) P.framesRelay = false;
+        startFrames();
+      });
+    } catch (e) { /* playback goes on without */ }
+    if (!kept.session) stopFrames();
+  }
+
+  // The relay is there and the player does not know its address yet. asked:
+  // the service was told at the opening to keep video. If that is not
+  // permitted any more, it is taken over and ended.
+  function openFrames(kind, frontIndexed, asked) {
+    P.framesRelay = kind === 'mp4' && frontIndexed !== false;
+    P.framesResets = 0;
+    startFrames();
+    if (!asked || P.frames) return;
+    try {
+      var unwanted = A.relayFrame.arm(P.relayUrl, function () { return true; });
+      if (unwanted) unwanted.stop();
+    } catch (e) { /* the service lets go by itself after 15 s */ }
+  }
+
+  // Asked whenever something may have changed without being announced.
+  function checkFrames(thorough) {
+    var kept = P.frames;
+    if (!kept) return;
+    // Ends for good if what it belonged to is gone, else starts over.
+    if (!framesHeld(kept) || !sameMedium(kept) || thorough === true && A.sceneFacts.keeps() !== kept.allowed) {
+      var seek = kept.seek;
+      startFrames();
+      kept = P.frames;
+      if (!kept) return;
+      kept.seek = seek;
+    }
+    knowMedium(kept);
+  }
+
+  // A seek of Velvo's own is about to be made: the new session is there first.
+  function framesTo(time) {
+    if (!P.frames) return;
+    startFrames();
+    if (P.frames) P.frames.seek = time;
+  }
+  function framesSeeking(v) {
+    var kept = P.frames;
+    if (P.v !== v) return;
+    if (kept && kept.seek != null && Math.abs(v.currentTime - kept.seek) < 0.5) { kept.seek = null; return; }
+    startFrames();
+  }
+
+  // The permission may have changed, in the panel or the settings.
+  if (A.sceneFacts) A.sceneFacts.onkeep = function () {
+    if (P.frames) checkFrames(true); else startFrames();
+  };
+
+  // The picture of the moment `at`, for the open panel, while exact() holds.
+  // done(data URL or null) comes once, unless the returned function was called
+  // before. The session says nothing when it or a guard ends, so that is
+  // noticed here, and the search does not have to wait.
+  function askFrames(at, exact, done) {
+    var kept = P.frames, over = false, cancel = null, later = null;
+    function close() {
+      over = true;
+      clearTimeout(later);
+      if (kept.miss === miss) kept.miss = null;
+      if (cancel) cancel();
+    }
+    function miss() { if (!over && !later) later = setTimeout(function () { close(); done(null); }, 0); }
+    function still() {
+      var good = !over && exact() && framesCurrent(kept);
+      if (!good) miss();
+      return good;
+    }
+    kept.miss = miss;
+    knowMedium(kept);
+    if (still()) try {
+      cancel = kept.session.capture(at, still, function (picture) {
+        var good = !!picture && still(), url = null;
+        if (good) url = A.sceneFacts.frameUrl(picture); else if (picture) picture.dispose(); // its bytes are gone either way
+        if (over) return;
+        if (url && !still()) url = null; // turning it into text took time too
+        close();
+        done(url);
+      });
+      if (over && cancel) cancel();
+    } catch (e) { miss(); }
+    return close;
+  }
+
+  // The last two captions up to a time, as Velvo draws them with the timing
+  // in use, from text already in memory. None from a track the TV draws.
+  function recentLines(time) {
+    if (timingState() !== 'ready') return [];
+    var cues = P.externalCues, due = A.shiftedCueTime(time, P.subOffset / 10, P.subRate);
+    if (P.subSel !== EXTERNAL_SUBTITLE) {
+      var track = P.probe && P.probe.subs[P.subSel], reads = P.subtitleReads && P.subtitleReads[P.subSel];
+      var samples = track && (track.mkvIndex ? track.mkvIndex.samples : track.samples);
+      cues = samples && reads && reads.cache ? samples.map(function (sample, i) { return {start: sample.start, end: sample.end, text: reads.cache[i]}; }) : [];
+    }
+    return (cues || []).filter(function (cue) { return cue.start <= due && cue.end > due - 8 && cue.text; })
+      .sort(function (a, b) { return a.start - b.start; })
+      .map(function (cue) {
+        return String(cue.text).replace(/<[^>]*>|\{\\[^}]*\}/g, '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+/g, ' ').trim().slice(0, 200).trim();
+      }).filter(Boolean).slice(-2);
+  }
+
+  // The viewer dismisses the panel. Playback goes on only if it did before
+  // and nothing about it has changed.
+  function closeFacts() {
+    var f = P.facts, v = P.v, live = f && factsLive(f);
+    closePop();
+    if (live && f.resume && !v.ended) requestPlay();
+  }
+
+  function endFacts() {
+    var f = P.facts;
+    if (!f) return;
+    P.facts = null;
+    if (f.panel) f.panel.close();
+    P.el.classList.remove('facts');
+  }
+
   function closePop(silent) {
     if (!P.popOpen) return;
     endTiming();
+    endFacts();
     if (P.popOpen === 'online') A.closeKeyboard();
     cancelOnlineSubtitle();
     P.pop.classList.add('hidden');
@@ -2722,6 +2976,7 @@
   // to the subtitle list first.
   function closeList() {
     if (P.popOpen === 'online') { cancelOnlineSubtitle(); openPop('sub'); }
+    else if (P.facts) closeFacts();
     else closePop();
   }
 
@@ -2753,6 +3008,8 @@
   }
 
   function closeVodRelay() {
+    P.framesRelay = false;
+    stopFrames();
     if (P.closeRelay) P.closeRelay();
     P.closeRelay = null;
     P.relayUrl = null;
@@ -2842,6 +3099,7 @@
   }
 
   function recoverVideo(v) {
+    stopFrames();
     if (P.retryTimer || !owned()) return;
     cancelAutoSubtitle();
     if (P.resumeAttempt && P.resumeAttempt.invalid) { abandonInvalidResume(); return; }
@@ -2933,6 +3191,8 @@
   }
 
   function load(item, activation, alternate) {
+    if (P.facts) closePop(true);
+    stopFrames();
     closeResumeSheet();
     P.suspended = false;
     if (!alternate) P.failedCopies = null;
@@ -3019,12 +3279,14 @@
       }
       return false;
     }
-    function startVideo(relayUrl) {
+    var keeping = false; // whether the relay was asked to keep video from its opening on
+    function startVideo(relayUrl, hit, kind, frontIndexed) {
       if (!current()) return;
       P.usingRelay = !!relayUrl;
       P.relayUrl = relayUrl || null;
       if (P.stopStats && P.stopStats.sourceAttached) P.stopStats.sourceAttached(!!relayUrl);
       if (relayUrl) A.log('VOD relay active');
+      if (relayUrl) openFrames(kind, frontIndexed, keeping);
       P.v.src = relayUrl || url;
       P.startingMedia = false;
       P.v.load();
@@ -3039,7 +3301,8 @@
       if (!P.scrub || !P.scrub.pending()) abandonInvalidResume();
     }
     function openRelay(container, onReady, fastStart) {
-      var close = A.openVodRelay(url, container, onReady, fastStart, resumeAt, invalidResume);
+      keeping = container === 'mp4' && !!framesAllowed();
+      var close = A.openVodRelay(url, container, onReady, fastStart, resumeAt, invalidResume, keeping);
       if (request === P.loadRequest) P.closeRelay = close;
       else if (close) close();
     }
@@ -3062,7 +3325,7 @@
             else if (hit && A.peekProbe(url) && A.peekProbe(url).frontIndex) scan(null, true);
             else scan(P.usingRelay ? localUrl : url, false, kind, frontIndexed);
           };
-          startVideo(localUrl);
+          startVideo(localUrl, hit, kind, frontIndexed);
         }, true);
         return true;
       };
@@ -3105,6 +3368,17 @@
   function bindVideo(v) {
     function active() { return owned() && P.v === v && !P.leaving && !P.suspended && !P.startingMedia; }
 
+    // Apart from the handlers below, which it does not affect. A seek counts
+    // even if it ends where it began.
+    v.addEventListener('seeking', function () { checkFacts(v, true); }, false);
+    ['seeked', 'play', 'playing', 'timeupdate', 'emptied', 'loadstart', 'loadedmetadata', 'durationchange'].forEach(function (name) {
+      v.addEventListener(name, function () { checkFacts(v); }, false);
+    });
+    v.addEventListener('seeking', function () { framesSeeking(v); }, false);
+    ['loadedmetadata', 'timeupdate', 'error'].forEach(function (name) {
+      v.addEventListener(name, function () { if (P.v === v) checkFrames(); }, false);
+    });
+
     v.addEventListener('loadedmetadata', function () {
       if (!active()) return;
       var attempt = P.resumeAttempt;
@@ -3129,7 +3403,10 @@
       }
       if ((!recovery || !recovery.position) && !P.resumeDone && it.resume && it.kind !== 'live') {
         P.resumeDone = true;
-        if (P.resumeAttempt) v.currentTime = P.resumeAttempt.target;
+        if (P.resumeAttempt) {
+          framesTo(P.resumeAttempt.target);
+          v.currentTime = P.resumeAttempt.target;
+        }
       }
       if (P.resumeAttempt) {
         P.resumeAttempt.observed = null;
@@ -3289,6 +3566,7 @@
     v.addEventListener('error', function () {
       if (!active()) return;
       cancelAutoSubtitle();
+      if (P.facts) closePop(); // reconnecting plays on, with controls
       P.spin.classList.add('hidden');
       var code = v.error ? v.error.code : '?';
       A.log('video hatası: ' + code);
@@ -3329,6 +3607,8 @@
       }
       cancelAutoSubtitle();
       saveProgress(true);
+      // A late end behind the open scene facts neither moves on nor leaves.
+      if (P.facts) { P.facts.resume = false; return; }
       var next = P.queue && P.queue[P.qi + 1];
       if (next) {
         A.toast('Sıradaki bölüm başlıyor: ' + next.season + '. Sezon ' + next.num + '. Bölüm');
@@ -3418,6 +3698,13 @@
       rgt.appendChild(P.bAudio);
       P.bSub = null;
       P.bNext = null;
+      P.bFacts = null;
+      P.facts = null;
+      if (!live && A.sceneFacts && A.sceneFacts.supported()) {
+        P.bFacts = A.sceneFacts.reachable(pbtn('p-facts', '', A.sceneFacts.ICON + '<span>Sahne bilgisi</span>', openFacts));
+        P.bFacts.setAttribute('role', 'button');
+        rgt.appendChild(P.bFacts);
+      }
       if (!live) {
         P.bSub = pbtn('p-sub', '', IC.cc + '<span>Altyazı</span>', function () { openPop('sub'); });
         rgt.appendChild(P.bSub);
@@ -3430,13 +3717,13 @@
       P.v.addEventListener('click', videoClick, false); // Magic Remote imleciyle tıklama
       bindVideo(P.v);
       clearInterval(P.saveTimer);
-      P.saveTimer = setInterval(function () { saveProgress(false); }, 10000);
+      P.saveTimer = setInterval(function () { saveProgress(false); checkFrames(true); }, 10000);
       entry.waitFocus = true;
       load(params.item, params.activation);
     },
 
     // Every press of Back dismisses one layer: text entry, the timing panel,
-    // a list, then the controls. Only a new press with none open leaves.
+    // scene facts, a list, then the controls. Only a new press with none open leaves.
     backOnce: true,
 
     // Keys that count while the TV keyboard is open: all in the timing panel,
@@ -3457,6 +3744,7 @@
     onPointer: function (el, type) {
       if (P.suspended) return !P.resumeSheet || P.resumeSheet.contains(el);
       if (P.timing) return P.timing.allows(el, type);
+      if (P.facts) return !!P.facts.panel && P.facts.panel.contains(el);
       if (!P.top.contains(el) && !P.bottom.contains(el)) return true;
       if (!osdVisible()) return false;
       if (!P.popOpen) return true;
@@ -3478,6 +3766,12 @@
       }
       if (P.suspended) {
         if (k === K.BACK || k === K.ESC) { A.router.back(); return true; }
+        return k !== K.ENTER && k !== K.UP && k !== K.DOWN && k !== K.LEFT && k !== K.RIGHT;
+      }
+      if (P.facts) {
+        if (k === K.PLAY || k === K.PLAYPAUSE) P.facts.resume = true;
+        if (k === K.PAUSE) { P.facts.resume = false; if (!P.v.paused) requestPause(); return true; }
+        if (k === K.BACK || k === K.ESC || k === K.PLAY || k === K.PLAYPAUSE) { closeFacts(); return true; }
         return k !== K.ENTER && k !== K.UP && k !== K.DOWN && k !== K.LEFT && k !== K.RIGHT;
       }
       if (P.popOpen) {

@@ -80,8 +80,10 @@
   };
 
   // Media elements never load anything. A source is kept on the element
-  // and counted, so the player still runs, but no media request is made.
-  var media = window.HTMLMediaElement && HTMLMediaElement.prototype;
+  // and counted, so the player still runs, but no media request is made. A
+  // fixture with media: true keeps them, for the loopback ports its runner
+  // confines Chrome to.
+  var media = !fixture.media && window.HTMLMediaElement && HTMLMediaElement.prototype;
   if (media) {
     var sources = new WeakMap();
     counts.media = 0;

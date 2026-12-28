@@ -26,6 +26,7 @@ Velvo ücretsizdir. Reklam, üyelik ya da takip yoktur.
   - Detay sayfasında dil rozetleri (MKV dosyalarında oynatmadan önce tespit edilir)
   - Altyazı görünümü: boyut, renk, konum
   - Dizi başına ses/altyazı hafızası: seçimin sonraki bölümlerde otomatik uygulanır
+- **Sahne bilgisi**: filmi ya da bölümü duraklatıp çekim yeri gibi kaynaklı birkaç bilgi gösterir. [Kendi Mac'inde çalışan isteğe bağlı bir hizmet](companion/scene-facts/README.md) gerekir. Bkz. [Sahne bilgisi](#sahne-bilgisi).
 - **TV'ye göre tasarım**:
   - Sinema tarzı, dinamik satırlı ana sayfa
   - Filmler, sezon ve bölümleriyle diziler, canlı TV, arama, Listem ve "izlemeye devam et"
@@ -135,6 +136,19 @@ Velvo, [GNU Genel Kamu Lisansı v3.0](LICENSE) ile lisanslanmıştır. Kullanabi
 ## Gizlilik
 
 Velvo hiçbir veri toplamaz. Liste bilgilerin ve tercihlerin TV'nde kalır. [Gizlilik politikasını](PRIVACY.md) oku (çevrim içi: [ftanborn.github.io/velvo/privacy.html](https://ftanborn.github.io/velvo/privacy.html)).
+
+### Sahne bilgisi
+
+Film ya da bölüm oynarken kontrollerden **Sahne bilgisi**'ni seç. Velvo duraklatır ve her biri kaynağıyla en fazla altı kart gösterir. Geri tuşu paneli kapatır, önceden oynuyorsa video devam eder. Canlı TV'de bu düğme yoktur ve sen basmadan hiçbir şey aranmaz.
+
+Bilgiler Mac'inde çalıştırdığın bir hizmetten gelir: kendi notlarından ve orada açarsan web aramasından. [Hizmeti kur](companion/scene-facts/README.md) (İngilizce), sonra TV'yi **Ayarlar → Sahne bilgisi** bölümünden eşleştir. TV, Mac'le yalnızca TLS üzerinden konuşur ve doğrulayabildiği bir sertifika ister; kurulum bunu anlatır. Bu henüz bir TV'de denenmedi. Velvo her basışta önce Mac'in ve kullandığı hizmetlerin onayladıklarınla aynı olduğunu denetler. Buluta bir şey gitmeden önce izin ister; altyazı satırları ve sahne görüntüsü için ayrıca sorar. LG C3 dahil birçok TV uygulamanın görüntüyü ekrandan okumasına izin vermez, bu yüzden sonuçlar genellikle görüntüsüz bulunur.
+
+Ayrı bir izin olan **Görüntü için videoyu bellekte tut** varsayılan olarak kapalıdır. Açarsan Velvo oynayan sıkıştırılmış videonun en çok 24 MiB kadarını TV'nin belleğinde tutar ve görüntüyü ondan hazırlar. Yalnızca bazı MP4 dosyalarında ve dosyalarını açıkça tanımlayan sağlayıcılarda çalışır. Bir tarayıcıda çevrimdışı denendi, TV'de denenmedi. Diske bir şey yazılmaz ve fazladan veri istenmez. [Neyin tutulduğu ve ne zaman silindiği](docs/relay-frame.md) (İngilizce).
+
+- **Bu sahne**: bu an için yazdığın bir not.
+- **Yapımın geneli**: film ya da diziyle ilgili. Bu kartların bazıları, köprü gibi bir ipucu duraklattığın sahneyle ortak olan bir sahne ya da eşya hakkındadır. Kaynak hangi sahne olduğunu belirtmez ve kart bunu yazar.
+
+Ad ve yıl kesin değilse arama yapılmaz, kaynağı olmayan hiçbir şey gösterilmez. Bu yüzden birçok yapımda bilgi çıkmaz.
 
 ### Altyazı zamanlaması
 
