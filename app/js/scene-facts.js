@@ -18,7 +18,7 @@
   var SETTLE = 700;
 
   var KEEP = 'Görüntü için videoyu bellekte tut';
-  var KEEP_NOTE = 'Film ya da bölüm oynarken gelen sıkıştırılmış videonun en çok 24 MiB kadarı bu TV\'nin belleğinde kalır, görüntü ondan hazırlanır. Diske yazılmaz. Sarınca, çıkınca ya da izni kapatınca silinir. Bazı MP4 dosyalarında çalışır. Bazı MKV dosyalarında ise yalnızca baştan ve sarmadan izlerken çalışır.';
+  var KEEP_NOTE = 'Film ya da bölüm oynarken gelen sıkıştırılmış videonun en çok 24 MiB kadarı bu TV\'nin belleğinde kalır, görüntü ondan hazırlanır. Diske yazılmaz. Sarınca, çıkınca ya da izni kapatınca silinir. Bazı MP4 dosyalarında çalışır. Bazı MKV dosyalarında da çalışır. Sarınca görüntü ancak oynatıcı videoyu baştan okumaya başlarsa geri gelir.';
 
   var KINDS = {location: 'Mekân', prop: 'Aksesuar', production: 'Yapım'};
   // The one slot, the label, the kind and whether it is about a clue.

@@ -12,7 +12,7 @@
  * separate question, which this file knows nothing about. See
  * docs/relay-frame.md.
  *
- *   session = A.relayFrame.arm(source, isCurrent, onEnd)     or null
+ *   session = A.relayFrame.arm(source, isCurrent, onEnd, before)     or null
  *   cancel = session.capture(seconds, stillPausedAtTarget, done)
  *   session.stop()
  *
@@ -23,6 +23,12 @@
  * onEnd, if given, is told once if the service keeps nothing (any more):
  * 'reset' after the origin broke off, when arming again makes sense, or null.
  * It is not told of stop() or of a guard that no longer holds.
+ *
+ * before, if given, is the session this one follows, under one permission that
+ * went on without a gap. It is stopped here at once. The service hears of that
+ * only after it answered the new one, whatever order messages arrive in. Until
+ * a subscription is canceled with no other after it, the service may keep the
+ * index it put together, and nothing else (service/frame-session.js).
  *
  * A finished picture is handed over only after the service said that its arm
  * and question still count. What the service has to tell may arrive late, so
@@ -230,8 +236,14 @@
   // Asks the service to keep the video that playback receives from here on.
   // Returns at once: playback never waits for the answer. Null when this can
   // not work here or is out of date already.
-  function arm(source, isCurrent, onEnd) {
-    if (!SOURCE.test(source || '') || typeof isCurrent !== 'function' || !able()) return null;
+  function arm(source, isCurrent, onEnd, before) {
+    var cancelBefore = before ? before.pass() : null;
+    function letGo() {
+      var cancel = cancelBefore;
+      cancelBefore = null;
+      if (cancel) cancel();
+    }
+    if (!SOURCE.test(source || '') || typeof isCurrent !== 'function' || !able()) { letGo(); return null; }
     var account = A.creds, profile = A.profileId;
     var stopped = false;                    // by the caller, or out of date
     var closed = false;                     // the service keeps nothing for it (any more)
@@ -246,12 +258,24 @@
       if (stopped) return;
       stopped = closed = true;
       if (active) active.end();
+      letGo();
       if (cancelArm) cancelArm();
       token = null;
+    }
+    // Stops, but leaves it to the one who follows when the service hears of it.
+    function pass() {
+      var own = cancelArm, earlier = cancelBefore;
+      cancelArm = cancelBefore = null;
+      stop();
+      return function () {
+        if (earlier) earlier();
+        if (own) own();
+      };
     }
 
     if (!current()) return null;
     cancelArm = ask('frames', {relay: source}, ARM_MS, true, function (result) {
+      letGo();
       if (closed) return;
       if (result && result.event === 'armed' && !token && /^[a-f0-9]{32}$/.test(result.arm || '')) {
         token = result.arm;
@@ -260,11 +284,13 @@
       }
       closed = true;
       token = null;
-      if (cancelArm) cancelArm();
       if (active) active.fail();
-      if (typeof onEnd === 'function' && current()) onEnd(result && result.event === 'end' && result.reason === 'reset' ? 'reset' : null);
+      // Canceled last: with no other session after it, that ends it all.
+      try {
+        if (typeof onEnd === 'function' && current()) onEnd(result && result.event === 'end' && result.reason === 'reset' ? 'reset' : null);
+      } finally { if (cancelArm) cancelArm(); }
     });
-    if (closed) cancelArm();
+    if (closed && cancelArm) cancelArm();
 
     // A question works until it has a picture the service confirmed, which is
     // handed over at once, or until it fails, which queues a null. It stays the
@@ -383,7 +409,7 @@
       return end;
     }
 
-    return {capture: capture, stop: stop};
+    return {capture: capture, stop: stop, pass: pass};
   }
 
   A.relayFrame = {arm: arm, supported: able};

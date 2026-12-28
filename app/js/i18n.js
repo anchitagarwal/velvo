@@ -136,7 +136,7 @@
       'Altyazı satırları': 'Subtitle lines',
       'Sahne görüntüsü': 'Picture of the scene',
       'Görüntü için videoyu bellekte tut': 'Keep video in memory for the picture',
-      'Film ya da bölüm oynarken gelen sıkıştırılmış videonun en çok 24 MiB kadarı bu TV\'nin belleğinde kalır, görüntü ondan hazırlanır. Diske yazılmaz. Sarınca, çıkınca ya da izni kapatınca silinir. Bazı MP4 dosyalarında çalışır. Bazı MKV dosyalarında ise yalnızca baştan ve sarmadan izlerken çalışır.': 'While a movie or episode plays, up to 24 MiB of the compressed video it receives stays in this TV\'s memory, and the picture is made from it. Nothing is written to storage. It is cleared when you seek, leave or turn this off. Works with some MP4 files. With some MKV files it works only while you watch from the beginning without seeking.',
+      'Film ya da bölüm oynarken gelen sıkıştırılmış videonun en çok 24 MiB kadarı bu TV\'nin belleğinde kalır, görüntü ondan hazırlanır. Diske yazılmaz. Sarınca, çıkınca ya da izni kapatınca silinir. Bazı MP4 dosyalarında çalışır. Bazı MKV dosyalarında da çalışır. Sarınca görüntü ancak oynatıcı videoyu baştan okumaya başlarsa geri gelir.': 'While a movie or episode plays, up to 24 MiB of the compressed video it receives stays in this TV\'s memory, and the picture is made from it. Nothing is written to storage. It is cleared when you seek, leave or turn this off. Works with some MP4 files. It also works with some MKV files. After a seek, MKV pictures can return only if the player reads the video again from the start.',
       // sol menü
       'Profil': 'Profile',
       'Ara': 'Search',

@@ -14,6 +14,9 @@
 // MP4: no byte is kept before the index is read and the place of the media
 // data is known: until then nobody can tell video from sound. What goes by
 // meanwhile is missing, and the next whole group is the first that can be used.
+// The index is the one the relay holds for playback. Of an MP4 that was opened
+// without it, it is the one mp4-late-index.js puts together (late), which may
+// have been read for an earlier capture of the same relay already.
 //
 // Matroska (avc-mkv.js): it has no list of samples, so its blocks are followed
 // from the first cluster on, without a gap in the file. A byte that never came
@@ -48,7 +51,7 @@ const GUARD = 0.0005, TINY = 1e-9;
 // comes from the same address with the same strong ETag), index() ({state: 'none', 'partial' or
 // 'whole', bytes (all of its length in any state), mediaData}), total, held()
 // (pieces of the file in memory), detach() (called once, first, however this
-// ends), onEnd(reason).
+// ends), onEnd(reason), late() (the late index, if index() says 'none').
 function createFrameCapture(options) {
   const clock = options.now || (() => { const t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; });
   const capacity = options.capacity || MAX_KEPT; // tests only
@@ -56,7 +59,7 @@ function createFrameCapture(options) {
   // Numbers only: no address, position or content.
   const stats = {calls:0, bytes:0, kept:0, keptBytes:0, evicted:0, oversized:0, unsynced:0, resets:0,
     limited:0, rests:0, cpuMs:0, maxMs:0, maxMemory:0, hits:0, misses:0};
-  let ended = false, reading = false, readBy = 0, track = null, adrift = 0;
+  let ended = false, reading = false, readBy = 0, track = null, late = null, adrift = 0;
   let follow = null, place = null, ready = false; // the way to the media data, where it is, and whether both fit
   let blocks = [], head = 0;          // the ring, and how much was ever reserved in it
   let records = new Map();            // sample -> {at, next, size}, oldest first. Of Matroska also {ticks, key, simple, units}
@@ -68,13 +71,13 @@ function createFrameCapture(options) {
     if (ended) return;
     ended = true;
     ready = false;
-    track = follow = place = film = null;
+    track = follow = place = late = film = null;
     blocks = []; records = new Map();
     try { if (options.detach) options.detach(); } catch (_) { /* it is over either way */ }
     try { if (options.onEnd) options.onEnd(reason); } catch (_) { /* no one is left to tell */ }
   }
 
-  const memory = () => blocks.reduce((sum, block) => sum + (block ? block.length : 0), 0) + (track ? track.memory : 0);
+  const memory = () => blocks.reduce((sum, block) => sum + (block ? block.length : 0), 0) + (track ? track.memory : 0) + (late ? late.memory() : 0);
   function measure() { stats.maxMemory = Math.max(stats.maxMemory, memory()); }
 
   // ---- the ring. Positions only grow; the last `capacity` of them exist.
@@ -338,7 +341,7 @@ function createFrameCapture(options) {
   function begin() {
     if (reading || ended) return;
     const index = options.index();
-    if (index.state === 'none') { end('no-index'); return; }
+    if (index.state === 'none') { beginLate(); return; }
     if (index.state !== 'whole') return;
     reading = true;
     readBy = clock() + MAX_READ_MS;
@@ -349,6 +352,22 @@ function createFrameCapture(options) {
       locate();
       measure();
     }).catch(error => end(error.reason || 'error'));
+  }
+
+  // Of a file that was opened without its index. The answer comes at once if
+  // it is known already. Its media lies where it is said to (provedBy).
+  function beginLate() {
+    late = options.late ? options.late() : null;
+    if (!late) { end('no-index'); return; }
+    reading = true;
+    late.wait(found => {
+      if (ended) return;
+      if (!found.track) { end(found.reason); return; }
+      track = found.track;
+      place = found.place;
+      ready = true;
+      measure();
+    });
   }
 
   // ---- one picture

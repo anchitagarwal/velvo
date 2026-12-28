@@ -1550,6 +1550,49 @@ test('stopping before the arm is answered, and an old stop next to a fresh arm',
   assert.equal(replies[0].event, 'armed', 'the place is free');
 });
 
+test('a session that follows another is announced first, and the one before is let go once that is answered', async t => {
+  const film = movie({gops:3, gop:24}), service = loadService(), source = await origin(t, film), held = [];
+  const page = client(service, {fault:(request, deliver) => { if (request.method !== 'frames') return false; held.push({request, deliver}); return true; }});
+  const address = await new Promise(resolve => { page.close = page.App.openVodRelay(source.url, 'mp4', resolve, true, undefined, null, true); });
+  t.after(() => page.close());
+  const arm = (before, current = () => true, end) => page.App.relayFrame.arm(address, current, end, before), armed = i => held[i].deliver({returnValue:true, event:'armed', arm:String(i).repeat(32)}), canceled = () => held.map(item => item.request.canceled);
+  const one = arm(null);
+  armed(0);
+  // Two seeks before anything is answered.
+  const two = arm(one), three = arm(two);
+  assert.equal(await page.ask(one, 1), 'silence', 'stopped at once');
+  assert.deepEqual(canceled(), [false, false, false]);
+  armed(2);
+  assert.deepEqual(canceled(), [true, true, false]);
+  // Stopped before an answer: with it all before.
+  const four = arm(three), five = arm(four);
+  five.stop();
+  assert.deepEqual(canceled(), [true, true, true, true, true]);
+  // A break: the caller arms again from the notice, and that comes first too.
+  let next = null;
+  const six = arm(null, () => true, reason => { assert.equal(reason, 'reset'); next = arm(six); });
+  armed(5);
+  held[5].deliver({returnValue:true, event:'end', reason:'reset'});
+  assert.deepEqual(canceled().slice(5), [false, false]);
+  armed(6);
+  assert.deepEqual(canceled().slice(5), [true, false]);
+  // If the caller does not go on, or may not, the end is told at once.
+  let seen = null;
+  const seven = arm(next, () => true, reason => { seen = canceled().slice(5); throw new Error(String(reason)); });
+  armed(7);
+  assert.throws(() => held[7].deliver({returnValue:true, event:'end', reason:'reset'}));
+  assert.deepEqual([seen, canceled().slice(5)], [[true, true, false], [true, true, true]]);
+  const eight = arm(seven);
+  assert.equal(arm(eight, () => false), null);
+  assert.ok(canceled().every(Boolean));
+  // No answer at all.
+  const nine = arm(null), ten = arm(nine);
+  page.elapse(4000);
+  assert.ok(canceled().every(Boolean));
+  ten.stop();
+  assert.equal(page.waiting(), 0);
+});
+
 test('one question at a time: the newest counts, a canceled or outdated one stays silent', async t => {
   const film = movie({gops:3, gop:24}), {page, address, arm} = await opened(t, film), session = arm();
   await read(address, '0-');
@@ -1787,6 +1830,6 @@ test('only the player asks for it, never browsing, and none of it stores, sends 
   assert.equal(read('js/player.js').match(/relayFrame\.arm\(/g).length, 2);
   const client = fs.readFileSync('app/js/relay-frame.js', 'utf8');
   assert.doesNotMatch(client, /localStorage|sessionStorage|indexedDB|XMLHttpRequest|fetch\(|sendBeacon|console|A\.log|querySelector|<video|captureStream/);
-  for (const name of ['avc-track', 'avc-mkv', 'frame-capture', 'frame-session']) assert.doesNotMatch(fs.readFileSync(`service/${name}.js`, 'utf8'), /console|require\('(?:node:)?(?:https?|fs|net|child_process)'\)|speech-capture/);
+  for (const name of ['avc-track', 'avc-mkv', 'frame-capture', 'frame-session', 'mp4-late-index']) assert.doesNotMatch(fs.readFileSync(`service/${name}.js`, 'utf8'), /console|require\('(?:node:)?(?:https?|fs|net|child_process)'\)|speech-capture/);
   assert.doesNotMatch(fs.readFileSync('service/index.js', 'utf8'), /speech/i);
 });

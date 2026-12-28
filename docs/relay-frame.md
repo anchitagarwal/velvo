@@ -2,7 +2,7 @@
 
 Status: experimental, tested offline and in Chrome, **not on the C3**. Scene facts uses it, and only with a permission of its own that is **off by default**: **Keep video in memory for the picture**. Without it the app asks for nothing here, and the service does not even load the code.
 
-It answers one question: which picture does the file show at the time the player is paused at? The answer is one small JPEG or nothing. It comes only from bytes that Velvo's own relay already handed to native playback. The screen and the video element are never read, and the provider is never asked.
+It answers one question: which picture does the file show at the time the player is paused at? The answer is one small JPEG or nothing. It comes only from video that Velvo's own relay already handed to native playback. The screen and the video element are never read, and the provider is never asked.
 
 ## Parts
 
@@ -10,10 +10,12 @@ It answers one question: which picture does the file show at the time the player
 |---|---|
 | `service/avc-track.js` | Reads the one video track from index bytes the relay holds, or names the reason it will not. Finds the sample shown at a time |
 | `service/avc-mkv.js` | The same for a Matroska file, from the header the relay holds, and follows its blocks from the first cluster on |
+| `service/mp4-late-index.js` | Puts the index of an MP4 together that the relay did not have at the opening, mostly since it is at the end of the file. From ranges that are read anyway |
+| `service/mp4-startup.js` | For that, `boxWalk` and `walkOn`: follow the boxes of a file by their sizes, from its first byte |
 | `service/frame-capture.js` | Keeps whole compressed video samples in a ring of 24 MiB and gathers what one picture needs |
 | `service/frame-session.js` | Who may keep video and collect an answer: arms, parts, expiry |
 | `service/index.js` | Two private Luna methods, `frames` (a subscription) and `frame`, and the wish `frames: true` on `open` |
-| `service/vod-relay.js` | `relay.watch(create)`: hands over bytes once playback's socket accepted them, and now says when the origin broke off (`reset`), how much of the index is there (`index`) and whether all its bytes are one named copy from one address (`single`) |
+| `service/vod-relay.js` | `relay.watch(create)`: hands over bytes once playback's socket accepted them, and now says when the origin broke off (`reset`), how much of the index is there (`index`, `late`) and whether all its bytes are one named copy from one address (`single`) |
 | `app/js/relay-frame.js` | `A.relayFrame.arm`: transport, WebCodecs, JPEG, guards. ES5 |
 | `app/js/vod-relay.js` | Optional last argument `keepFrames` of `A.openVodRelay` |
 | `app/js/player.js` | The only caller. Decides when video is kept, for what, and until when, and asks for the one picture |
@@ -25,13 +27,13 @@ The relay has a single place for a watcher. Speech sync uses the same one, so th
 
 **Permission.** It is stored for the profile next to those of Scene facts, as `keep`. It counts only while the Mac is paired, its providers are the ones agreed to, one of them analyzes pictures, and web research and the picture are permitted. Dropping any of these drops it, and it has to be allowed again. It is offered in the panel and in the settings below a permitted picture, and only where WebCodecs exists. It never goes to the Mac.
 
-**What is kept.** Only for a movie or episode that Scene facts can identify, that plays through the relay as an MP4 with its index in front, or as an MKV. An MKV gives pictures only while it is watched from its beginning without a seek ([why](#matroska)). Browsing, previews of details, live TV and direct playback keep nothing. With the permission the wish goes along when the player opens its relay, and the player arms just before it sets the address. It waits for neither.
+**What is kept.** Only for a movie or episode that Scene facts can identify, that plays through the relay as an MP4, wherever its index is, or as an MKV. MKV capture requires continuous data from the first cluster. After a seek it can recover if the player reads again from that cluster ([why](#matroska)). Browsing, previews of details, live TV and direct playback keep nothing. With the permission the wish goes along when the player opens its relay, and the player arms just before it sets the address. It waits for neither.
 
 **When it ends.** The session is bound to the video element, load, address, relay, title and copy, sound track, media number, account, profile and the very permission.
 
 | What happens | What follows |
 |---|---|
-| Any seek, another sound track or media number | A new, empty session on the same relay. Before the seek to a saved place it starts first |
+| Any seek, another sound track or media number | A new session on the same relay, without any video. Before the seek to a saved place it starts first. Only a late index goes over to it, see below |
 | Another title or episode, reconnecting, any playback error, leaving, another account or profile, permission or pairing withdrawn | The end. After reconnecting playback is direct, without a relay |
 | The origin broke off (`reset`) | A new, empty session, at most 20 times for one relay |
 | Any other refusal | The end for this relay |
@@ -45,7 +47,7 @@ The three-second picture budget includes encoding. The app checks elapsed time w
 
 Without a session, so also without the permission, there is the one try with the canvas as before, for the same one moment.
 
-**Known gaps.** A TV whose clock still moves after the pause gives no picture for that press. Whether the C3 does is unknown and would decide a lot. A permission given while paused gives no picture for that press, since nothing was kept before. The app does not end a session when it goes into the background. The service then holds it as long as the relay itself.
+**Known gaps.** With an index that is not at the front, a permission given while a film plays counts from the next time it is played: the player has read the index by then, and nobody saw which one (`unseen`). The same goes for one that is withdrawn before the index was read and proven, and given again. A TV whose clock still moves after the pause gives no picture for that press. Whether the C3 does is unknown and would decide a lot. A permission given while paused gives no picture for that press, since nothing was kept before. The app does not end a session when it goes into the background. The service then holds it as long as the relay itself.
 
 ## Using it
 
@@ -53,7 +55,7 @@ Without a session, so also without the permission, there is the one try with the
 // Only after the viewer agreed to video being kept in memory on the TV.
 closeRelay = A.openVodRelay(url, 'mp4', function (source) {
   if (!source) return;                                   // direct playback: no pictures
-  session = A.relayFrame.arm(source, isCurrent, onEnd);  // returns at once, may be null
+  session = A.relayFrame.arm(source, isCurrent, onEnd);  // returns at once, may be null. A fourth argument: see Session
   video.src = source;                                    // never waits for the arm
 }, true, resumeAt, onInvalidResume, true);               // keep from the first byte
 
@@ -70,7 +72,7 @@ cancel = session.capture(video.currentTime, stillPausedAtTarget, function (pictu
 
 **`stillPausedAtTarget`** has to be true only while the player is paused, not seeking, and at the very time that was passed. It is asked before the question, at each reply, before the picture is made and right before `done`.
 
-**Session.** From `arm` until `stop`, until the relay closes, or until the origin breaks off under playback. Call `stop` on a seek, reconnect, change of owner, withdrawn consent and exit. It cancels the subscription, and the service then drops everything it kept. After a seek, arm again on the same relay, before the seek is sent. The new session starts with nothing.
+**Session.** From `arm` until `stop`, until the relay closes, or until the origin breaks off under playback. Call `stop` on a seek, reconnect, change of owner, withdrawn consent and exit. It cancels the subscription, and the service then drops everything it kept. After a seek, arm again on the same relay, before the seek is sent. The new session starts without video. While the very same permission goes on for the same playback, pass the session before as the fourth argument, `before`, instead of stopping it first: it takes no more questions, and its subscription is canceled once the new one is answered. That is what lets a late index go over. In every other case stop it and pass nothing.
 
 **Capture.** One question. `done` comes once, never before `capture` returned, with a picture or null. It does not come after `cancel` or `stop`, or if a guard no longer holds. A newer question makes the one before it null, even when its picture was finished and only waiting to be handed over. Nothing hangs: an arm not answered in 4 s, a reply not in 3 s and a whole question not done in 8 s are null.
 
@@ -101,7 +103,7 @@ The relay notices a break only when it wants to read on. While the player is ful
 ### When to begin
 
 - **At opening, with `keepFrames`.** The service begins before it tells the app the relay's address, and nobody waits. The first arm for that relay takes this over. If none comes within 15 s it is dropped.
-- **With `arm` alone.** The message races the player's first read. If it loses, the first group of pictures of an MP4 lacks its start and gives nothing. The next group is complete. An MKV then gives nothing at all, since it needs every byte from its first cluster on, unless the player reads that again. A relay prepared while browsing can only be joined like this.
+- **With `arm` alone.** The message races the player's first read. What it costs to lose depends on the file. An MP4 with its index at the front lacks the start of its first group of pictures, which gives nothing. The next group is complete. With an index that is not at the front, there are no pictures at all if the player read any of it before the arm (`unseen`, below). An MKV gives nothing at all either, since it needs every byte from its first cluster on, unless the player reads that again. A relay prepared while browsing can only be joined like this.
 - **When the viewer asks and is already paused.** Too late. Nothing was kept, so the answer is null unless playback goes on.
 
 **No sound is kept, and nothing at all before it is certain what is video.** For an MKV the header the relay holds tells, and the blocks do from the first cluster on ([Matroska](#matroska)). The rest of this section is about MP4. There it takes the whole index, read and checked, and the place of the media data. Until then bytes go by uncopied. While waiting, only the header of the one box being passed is held, 16 bytes at most, and of the media data two numbers. Afterwards only samples of the video track are copied.
@@ -111,6 +113,53 @@ The relay notices a break only when it wants to read on. While the player is ful
 | Within the first 64 KiB, also when remembered from an earlier opening | Kept |
 | Longer, fetched by playback itself | Missing, since its start arrives with the last piece of the index. The next group is kept, or a later one if the index takes long to read |
 | Longer, remembered whole or in part from an earlier opening | No pictures for that relay (`no-validator`), see below |
+| At the end of the file (late) | Whatever the player reads before the index is missing. In Chrome that is the first two to four seconds of a 4 Mbit/s clip, which it does not read again |
+
+## An index that is not at the front
+
+The relay finds the index of an MP4 at its opening only in front of the media and within limits. For any other it says `frontIndexed: false`, holds nothing, and hands every range through. Until December 2026 such a file gave no pictures.
+
+**Where it comes from.** A player has to read the index to play the file at all, and the app reads it once more through the relay for the names of the sound and subtitle tracks (`A.probeMP4`). `mp4-late-index.js` looks at both. It asks for nothing, waits for nothing and holds nothing back. That does not make the traffic the same to the last byte, see the measurements below.
+
+**How it is found.** Never by looking for its name, which may occur anywhere in the media. The first box starts at the first byte of the file, and each says how long it is. The opening's first 64 KiB usually hold the header of the media data box, and so tell where the next one starts. Of those 64 KiB the relay keeps the headers of the boxes, 8 or 16 bytes each, and a SHA-256 of the beginning of the index if that starts there, as it does in a very short file. No media, and nothing else of the index. This is done for every such MP4, with or without the permission, and stays until the relay closes. All else is loaded and runs only with it.
+
+**When it counts.** All of this, or there is no picture:
+
+- `ftyp` first, one `mdat` and one `moov`, in either order. Besides them only `free`, `skip`, `wide` and `uuid`. Any second one, a fragment (`fragmented`) or a box of another kind is refused, and so are more than 64.
+- The boxes add up to the exact end of the file. If a box follows the index, its header has to have been read as well. If nobody reads it, there is no picture.
+- The index is there from its first to its last byte, 16 MiB at most (`oversize`). Its parts may come in any order, up to 64 apart from each other at a time (`pieces`). What is read twice has to be the same (`conflict`), see below.
+- Every byte comes from one copy at one address, as below. The app's own reads count for this too.
+- Then `avc-track.js` reads it by the very rules below. The media of every track has to lie within the one media data box. How long the index is has no say in that.
+
+**Read again, it has to be the same.** One address, length and strong `ETag` do not prove that an origin always sends the same bytes. If two versions differ only in when pictures are shown, each is sound by itself, and the wrong one gives a wrong picture. So everything that is read again, by the player or the app, whole or in part, is compared with what is held: the headers of the boxes and the index, which itself has to match what the opening saw of it. That goes on while the index comes in, while it is read, after it was handed out, from one session to the next and between them after a break. One byte that differs is a `conflict`:
+
+- The session and its answer end in the same call, before the watcher sees those bytes. A picture that is being made fails when the app asks whether it still counts.
+- It holds for the relay. No later session gets a picture, whichever version comes then. The same goes for any other reason to refuse the file.
+- Playback gets every byte as before. Nothing is asked for to find out.
+
+**Only what the player read counts, so none of it may go by unseen.** Which index is right is not a question of which one is sound or came last, but of which one the player has. So the file is refused for good (`unseen`), whatever is read later and even if it is the same, once one of these happens:
+
+- The player reads any byte of the index, or beyond the next header that is not known yet, while no index is put together: before the permission or the arm, after it was withdrawn, or after the 15 s. What is known to be media, and headers that are known and the same, do no harm. Only this check runs without the permission, for an MP4 without its index at hand. It keeps headers, a reason and no other byte.
+- While the index is put together, the player or the app reads beyond the next missing header. Such bytes cannot be told from the index, and holding them could mean holding media. A player that goes from one box to the next never does that. One that starts with the end of the file, or skips a filler in front of the index, gets no pictures.
+- What was put together is dropped before its SHA-256 is made, complete or not. The bytes have to go with the permission, and without them nothing could be compared. That the same index might come again is not worth a guess.
+
+When the permission is withdrawn after that, the index goes, and the headers, the reason and the SHA-256 stay with the relay. An index put together after a new permission has to match it. What the app alone reads while nothing is put together, as when browsing, does not count: the player never saw it.
+
+**What this does not notice:** the content of `ftyp` and the fillers, which is not used. The media itself, which is compared nowhere. And a picture that was confirmed before the contradiction came is not called back.
+
+**The app's reads give the index only.** Media in them is not kept: only what the player received is.
+
+**How long it is kept.** Longer than the video, since the player reads the index once and a seek would be the end of it otherwise. After a seek the next session has it at once, read and checked, so that even the first group is caught. It goes over only while one permission goes on without a gap:
+
+| What happens | The late index |
+|---|---|
+| A seek or another sound track | The app starts the next session first, and cancels the one before when that is answered. The service hands the index over |
+| The origin broke off | Waits up to 15 s for the next session. What was missing is added from the new connection |
+| Permission or pairing withdrawn, another account or profile, reconnecting, leaving | The subscription is canceled with no other after it: dropped at once, but for the headers and the SHA-256 above. If there is none yet, no index counts again |
+| Another address (`resource`), a contradiction (`conflict`), any refusal, too much work, the relay closes | Dropped |
+| Nobody claimed what was kept from the opening on, or came back after a break | Dropped after 15 s, in the same way |
+
+It is never written anywhere, never leaves the service and is not used by another relay. The cache for indexes at the front (`mp4-startup.js`) does not take it.
 
 ## When there is a picture
 
@@ -119,8 +168,8 @@ All of this has to hold, or the answer is null. A nearby picture is never given 
 - **One copy:** the origin's first answer names the file with a strong `ETag`: quoted, not empty, not weak. The relay already refuses any later answer whose tag differs. Without such a tag nothing is kept (`no-validator`), even if length and date match.
 - **One address:** a tag says something only about the address that gave it. Every answer the relay uses has to come from the very address its first one came from after all redirects, down to the query. That covers playback's ranges, retries, prepared ranges and reads by the app. If one differs, the arm ends (`resource`) before a byte of it is used, and this relay takes no other. Playback uses the answer as before. The addresses are only compared in the relay's memory, never kept longer, sent or logged.
 - **One index:** each opening reads the first 64 KiB again and compares them, so an index within them is proven, and with it the place of the media data. Of a longer one remembered from an earlier opening, the rest may have come from another address. It is good enough for playback, as before, and not for pictures.
-- **File:** MP4 with the whole index at its front, up to 16 MiB, not fragmented. Exactly one video track, enabled, not rotated.
-- **Whose bytes:** before anything is copied, every track, not only the video, has to say in full where its media lies: one data reference within the file, sizes, runs and places of its chunks, all inside the one `mdat` after the index. No chunk may share a byte with one of the video (`overlap`). A track whose tables are missing or incomplete, or whose media is in another file, means no pictures. Only the tables are read for this. No sound is.
+- **File:** MP4 with one whole index of up to 16 MiB, not fragmented. At the front, or anywhere under the rules above. Exactly one video track, enabled, not rotated.
+- **Whose bytes:** before anything is copied, every track, not only the video, has to say in full where its media lies: one data reference within the file, sizes, runs and places of its chunks, all inside the one `mdat`. No chunk may share a byte with one of the video (`overlap`). A track whose tables are missing or incomplete, or whose media is in another file, means no pictures. Only the tables are read for this. No sound is.
 - **Said once:** what the tables say has to be said in one way, in every track, also in one without media. No table may be there twice, even if both agree. Sizes have to be in `stsz`: any `stz2` is refused, next to it or alone. Places are in `stco` or `co64`, not both. A table has exactly the rows it counts, and one size for all samples comes without a list. No such table may lie next to `stbl` or directly in the media, the track, the movie or the file. Readers differ in which of two they believe, so the player could take for sound what is taken for video here.
 - **Video:** clear H.264 (`avc1`), Constrained Baseline, Main or High, 4:2:0, 8 bits, progressive, square pixels, at most 4096 × 2304. One sequence and up to eight picture parameter sets that belong together. Those inside the media must equal the declared ones.
 - **Timeline:** the first picture at zero (within 1 ms), at most one plain edit that hides up to 0.25 s of reordering and ends within 0.25 s of the track. Uneven durations and any timescale of the media are fine. At most 500,000 samples.
@@ -151,6 +200,8 @@ A read elsewhere in the file changes nothing: samples are kept by their place in
 | Compressed video kept (the ring) | 24 MiB, in blocks of 1 MiB, oldest out first. An experimental limit |
 | Before the index is read | No media |
 | Index tables | 12 bytes a sample, 6 MB at most, and up to 2 MB for chunk runs |
+| A late index | 16 MiB, one for a relay, in at most 64 separate parts. 64 boxes at the top of the file |
+| Comparing what is read again | Each byte of the index once each time it passes, and up to 65 headers for each piece. Nothing is copied |
 | One answer, a copy of its own | 8 MiB in the service, the same in the app |
 | One call during playback | 8,192 samples, stops when it finds 8 ms have passed. For an MKV a call that took longer ends the capture, also when all its work was done |
 | Work in a second | 40 ms, then it rests for 2 s. The third time ends it. For an MKV the first time does, and so does a call that is stopped |
@@ -167,15 +218,15 @@ Bytes are copied once from a network buffer, which is then free. Playback has it
 
 **24 MiB is the ring, not the total.** On top of it come:
 
-- In the service: the index itself (up to 16 MiB, which the relay holds for playback anyway), its tables (up to 8 MB, 4 more while they are read), one answer (8 MiB), and one message as text (350 KB) with the bus's own copies.
+- In the service: the index itself (up to 16 MiB. The relay holds one at the front for playback anyway. A late one is there only for the pictures), its tables (up to 8 MB, 4 more while they are read), one answer (8 MiB), and one message as text (350 KB) with the bus's own copies.
 - In the app: the answer again (8 MiB), each part as text and as bytes, the chunks given to the decoder, one canvas and one JPEG.
 - In the decoder: decoded pictures and whatever the TV keeps for it. Unknown.
 
-`stats().memory` counts the ring and the tables only.
+`stats().memory` counts the ring, the tables and a late index. `stats().cpuMs` and `maxMs` count only the capture's own work on passing bytes. Putting a late index together, comparing it and reading it are not in them, and neither is reading an index at the front. They are measured separately below.
 
 ## Measured offline
 
-27 December 2026, on a Mac, with the service as it is now. The figures are from before the client got `onEnd` and the app its use of it. `run-relay-frame.cjs` passed again after that, with 28 of 28 pictures right. Synthetic, silent clips. None of this says what the C3 does.
+27 December 2026, on a Mac. The support for an index at the end and the one for MKV were made and measured apart, each without the other. **The figures below have not been taken again since the two were joined.** The first ones are from before the client got `onEnd` and the app its use of it. `run-relay-frame.cjs` passed again after that, with 28 of 28 pictures right. Synthetic, silent clips. None of this says what the C3 does.
 
 Four numbers that are easily mixed up:
 
@@ -186,9 +237,45 @@ Four numbers that are easily mixed up:
 | Chrome network bytes | What Chrome's network stack reported. Less than the socket took while Chrome holds back |
 | Presented | The last picture Chrome says it put on screen. Not the same as the clock, and nothing the C3 is known to report |
 
+### With the index at the end
+
+27 December 2026, after the support for it was added. Chrome on a Mac, synthetic numbered clips with B pictures. `node tools/browser-fixture/run-relay-frame.cjs regular` (about 3 minutes) runs this part alone. The complete run of that time, about 5 minutes and without MKV, passed as well: 43 pictures, all with the right number.
+
+| Case | Pictures |
+|---|---|
+| 720p, 4 Mbit/s, 2 s groups, eight pauses in 40 s | 7 of 8. The miss at 0.4 s was read before the index |
+| 1920 × 800, 23.976, 10 s groups, started at 16 s, paused at 16.5 and 22 s | 2 of 2, up to 0.3 s |
+| Started at 14 s; seeks to 31.3 and 6.1 s, never read before | 3 of 3 |
+| Seek to 33.2 s, which Chrome held | 0 of 1, with 0 bytes of the group given to the session |
+| Seek to 38 s, which Chrome may hold or not | 0 of 1, with 0 and 201,452 of 371,125 bytes given in two runs. A picture in earlier ones |
+| Origin broke off, armed again | 1 of 1 |
+| The index sent once more with one bit changed | 1 of 1 before, 0 of 2 after (`conflict`), and it plays on |
+| Weak `ETag`; fragmented | 0 of 2 (`no-validator`, `fragmented`), both play |
+
+- **Each pause is judged by itself.** `ffprobe` says where the group of the picture lies in the file, and the fixture notes which bytes each session was given. There has to be a picture exactly if all of the group was given, unless the pause is within 0.6 ms of a change of picture.
+- **The same with and without:** 4 origin and 3 player requests, no stall, no dropped picture of 960, no request because of a question. Not the same: how much is read twice, see next.
+- **Bytes are not quite the same, and arming has a small part in it.** Chrome drops its first response once it knows where the index is, and later goes on after the last of it that came. Where that is varies from opening to opening between 32 and 256 KiB. A variant of the fixture, not kept, took 120 openings each way in random order, before reads were compared. The means differ from those without the wish:
+
+  | What was done | Goes on earlier by |
+  |---|---|
+  | The arming message alone, refused by the service, nothing kept | 35 KiB (p < 0.001) |
+  | Armed, without the late index | 17 KiB (p 0.003) |
+  | Armed, with it | 21 KiB (p < 0.001) |
+  | The last against the one before | 4 KiB, not distinguishable from chance (p 0.5) |
+
+  So it is the message sent just before the address is set, not the search for the index. Here that message is itself a request of Chrome's. On the TV it goes over the bus, and whether it shifts anything there is unknown. The number of requests was the same throughout. The complete run compares one viewing each way and allows 256 KiB, as two openings may be 224 KiB apart by the range above. In the last one the last range started 32 KiB earlier with the permission, the player got 32,595 bytes more, and the origin read 196,608 bytes more for the answer that Chrome dropped. In the run before, the start was 32 KiB later.
+- **Every millisecond of the last two seconds before each pause:** 12,791 of 14,404 had a picture, 345 were too close to a change of picture, and 1,268 lay before the first group that was kept.
+- **Answer by answer:** the origin's files are read for each answer up to its last byte, except those that were cut short: the first one, dropped by the relay after the start of the file, and with the index at the end the second one, dropped by Chrome. With and without, the answer with the index was the same to the byte. With the index at the front that goes for every answer after the first. How far the origin had read for the first one differs in steps of 64 KiB, by one step here, and did so in the same way with the relay from before this change.
+- **Work:** the capture took 2.9 to 5.2 ms in 40 s, at most 0.4 ms at once. The late index took another 1.0 to 1.1 ms for 302 to 306 pieces, at most 0.3 ms, comparing included. In a later run, with the check for unseen bytes, 2.4 and 0.7 ms. Reading it comes on top of both. Ring, tables and index: 18.9 MB.
+- **In the whole app** (`run-scene-frames.cjs`), resumed at 12 s with the app's own read of the tracks and a seek: the right picture at 4 of 4 pauses (one that fell on a change of picture was asked again 0.4 s later), none after the permission was withdrawn. 10 origin and 9 player requests with and without. No stall. Chrome now and then drops a picture or two around the start, without as well as with.
+- **An index as for 145 minutes** (208,800 pictures and the sound between, 2.3 MiB): read in 14 to 19 ms with its SHA-256, at most 0.9 ms at once. While the Mac was busy it had taken 48 to 65 ms and 4.4 ms at once, still without the SHA-256. Comparing all of it with a second copy took 0.1 ms. The TV will be slower by a factor nobody has measured. While it is read, video goes by unkept, as with an index at the front.
+- **The service alone:** 57 MiB at 4 Mbit/s peaked at 140 MiB with and 116 and 136 without. 286 MiB at 40 Mbit/s: 185 and 194 with, 158 and 159 without. The same films with the index at the front are alike (`node tools/perf/relay-frame.cjs`).
+
+What this does not tell: **on the C3 one 145-minute film of 1920 × 800 had no picture, with `frontIndexed` 0, no index held, and WebCodecs there.** That fits this gap, and was the reason to close it. But neither where the index of that file lies was seen, nor its codec, whether its origin names it with a strong `ETag`, or whether its address stays the same. Any of these can still be the reason, for that film and for others.
+
 ### In Chrome
 
-`node tools/browser-fixture/run-relay-frame.cjs` (about 3 minutes). ffmpeg draws each picture's number into it. A loopback origin with a redirect to one address for each clip and a strong `ETag` serves them, and the real service, relay, webOS library, client and WebCodecs do the rest. Only the message bus is a stand-in. Each JPEG is decoded by ffmpeg at its final 320 × 180 and its number compared with the clip's timeline. The figures are from the last of two complete runs, both with the fixes after the third review.
+These are older figures, from before an index at the end was supported. The fixture has had more cases since. `node tools/browser-fixture/run-relay-frame.cjs`. ffmpeg draws each picture's number into it. A loopback origin with a redirect to one address for each clip and a strong `ETag` serves them, and the real service, relay, webOS library, client and WebCodecs do the rest. Only the message bus is a stand-in. Each JPEG is decoded by ffmpeg at its final 320 × 180 and its number compared with the clip's timeline. The figures are from the last of two complete runs, both with the fixes after the third review.
 
 | Case | Pictures | Median, longest |
 |---|---|---|
@@ -204,7 +291,7 @@ Four numbers that are easily mixed up:
 | Origin broke off; armed again after it | 0 of 1; 1 of 1 | 0.2 ms; 27 ms |
 | Arm ended, newer arm or relay closed once the JPEG was made, notice 400 ms late | 0 of 3 | null in 92 to 94 ms |
 | Every redirect signed anew: first address; next one; armed again | 1 of 1; 0 of 2 | 55 ms; under 1 ms |
-| MP4 with its index at the end | refused | 0 ms |
+| At that time also MKV and an MP4 with its index at the end, both supported by now | refused | 0 ms |
 | Decoder, reply, arm silent | null | 8.0, 3.0, 4.0 s |
 
 - All 55 pictures of the two runs (28 and 27) had the right number and time. In each run three were compared with the clip's own picture at the same size: 1.2 to 1.5 of 255 apart on average. The JPEGs were about 2.6 KB. These clips are mostly flat, so real ones are larger.
@@ -218,7 +305,7 @@ Four numbers that are easily mixed up:
 
 #### MKV
 
-Added later the same day, from one complete run of the same command with everything as it is now (44 pictures right in all, 16 of them from MKV. `run-relay-frame.cjs mkv` runs this part alone). Its clips are ffmpeg remuxes of those above.
+Added later the same day, from one complete run of the same command, without the support for an index at the end (44 pictures right in all, 16 of them from MKV. `run-relay-frame.cjs mkv` runs this part alone). Its clips are ffmpeg remuxes of those above.
 
 | Case | Pictures | Median, longest |
 |---|---|---|
@@ -322,7 +409,7 @@ Not measured with this code. In a separate check on the C3, WebCodecs decoded 12
 
 - **After a seek within what the player has already read, there is no picture** until playback reaches video fetched after the new arm. In Chrome that was up to 17 s. Keeping video across seeks would avoid it, since samples are kept by their place in the file, but it changes what `stop` promises. That needs a decision.
 - A film with a high bit rate or a player that reads far ahead gives nothing. So do groups over 8 MiB, such as 10 s at 8 Mbit/s.
-- **An origin without a strong `ETag` gives no pictures at all.** How many providers send one is unknown, and may be few. It decides how useful this is as much as the read-ahead does. An origin that gives one tag to two different files under one address cannot be caught.
+- **An origin without a strong `ETag` gives no pictures at all.** How many providers send one is unknown, and may be few. It decides how useful this is as much as the read-ahead does. An origin that gives one tag to two different files under one address is caught only by an index that was not at the front, when a part of it that differs is read twice. Different media under the same index is never caught. A file with its index at the front is not compared in this way.
 - **An origin that signs every redirect anew loses the pictures at the first request after the opening that is redirected again.** The relay uses the first address again for 12 s. Later, a seek, a retry or a player that opens a new range asks the origin, gets another address, and it is over for this relay. Until then, as for a film read in one go, it works. Many providers sign their addresses, so this may cost as much as a missing tag. How often is unknown. Accepting an address that differs only in its signature would need to know which part that is, and is not attempted.
 - **A film opened again within 5 minutes gives no pictures if its index is longer than 64 KiB,** as for most films, since the remembered index cannot be proven. The service would have to read it again, which costs requests and time that playback does not need.
 - Bytes that no track claims cannot be told from video if the video's own table points at them and nothing contradicts it.
@@ -330,7 +417,7 @@ Not measured with this code. In a separate check on the C3, WebCodecs decoded 12
 - **Some undamaged files are refused for the length they declare** (`timing`). ffmpeg 8.1.2 gave a file made with x264's usual settings (B pictures that others refer to) one picture more of media than its samples add up to. That was so for each of its `testsrc2` clips tried with those settings at 360p and 720p, for none of a fractal or of noise, and for none of the clips above. How many real films it concerns is unknown. The answer is null, never a wrong picture. The rule is older than the last fixes and was left as it is.
 - Files that break the rules for tables or samples above without harm are refused as well: spare rows, a repeated table, a message or parameter set after a slice. The samples are not decoded to find out.
 - After a long pause or a break the player arms again, and pictures return only with video that arrives after that.
-- Not covered in either container: HEVC, AV1, 10 bits, interlaced, `avc3`, non-square pixels, rotated, encrypted, delayed or cut tracks, lengths that are missing or contradict the samples, chunks of the video out of order, another track with incomplete tables, sizes in `stz2` in any track, two video tracks, an index at the end or over 16 MiB, direct playback without the relay. How many listings that leaves is unknown.
+- Not covered in either container: HEVC, AV1, 10 bits, interlaced, `avc3`, non-square pixels, rotated, encrypted, delayed or cut tracks, lengths that are missing or contradict the samples, chunks of the video out of order, another track with incomplete tables, sizes in `stz2` in any track, two video tracks, an index over 16 MiB, direct playback without the relay. How many listings that leaves is unknown.
 - What is kept from the opening on and never armed stays for up to 15 s. If the permission is withdrawn in between, the player arms and stops at once. If even that message is lost, the 15 s apply.
 
 ### Matroska
@@ -396,7 +483,7 @@ Later, and only with separate permission for that run. One synthetic, silent, nu
 
 Before it: this draft reviewed again, the run authorized, playback on the TV cleared, and speech capture off, since both use the same place.
 
-1. **Which origins qualify.** Without playing anything new, count at the relay's openings how many first answers carry a strong `ETag`, and in how many relays every later answer came from the same address, as a yes or no each. No address, title or tag is recorded. If hardly any do both, stop here.
+1. **Which origins qualify.** For a film without a picture, first look at the reason the service gave: `no-validator`, `resource`, `conflict`, `unseen`, `fragmented`, `codec` and the like. It holds no address or title. Without playing anything new, count at the relay's openings how many first answers carry a strong `ETag`, and in how many relays every later answer came from the same address, as a yes or no each. No address, title or tag is recorded. If hardly any do both, stop here.
 2. **Traffic, nothing decoded.** Play 60 s at 4 Mbit/s with `keepFrames`. Record `stats()`, how many bytes and seconds the socket has accepted beyond the clock at each pause, the number of ranges it asks for, the memory of the service and of the app, and stalls, against the same run without. Repeat at 10 and 16 Mbit/s. Pass: the same requests and bytes, no added stall, `limited` and `rests` 0, `maxMs` under 8. Stop here if the player reads further ahead than 24 MiB hold.
 3. **Pictures.** First whether the clock read right after `pause()` is still the same a second later, since otherwise there is never a picture. Then ten pauses: early, late, just after a seek, at a whole second, and after a pause of over 30 s. Compare the numbers in the JPEGs with the clock, and with a photo of the screen for the one-picture question above. Record time to answer, messages, their size and that of the JPEGs, which have to stay within 320 × 180 and 70 KiB. Then 1080p with 10 s groups.
    The same with an MKV played from its beginning: silent or with PCM, never sought. Compare the clock with the numbers near a change of picture as well, since a player may place the start of an MKV differently.

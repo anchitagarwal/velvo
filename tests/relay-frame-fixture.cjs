@@ -51,10 +51,15 @@ const numberOf = sample => { for (let at = 0; ;) {
 // boxes by name. audioTrack: null for none, or a whole box. audioTicks: the
 // length of the sound. audioEdit: its edit list. moreTracks(places, sounds):
 // further tracks. movieUnit: the timescale of the movie.
+//
+// tail: the index comes after the media, as in a file that was not prepared for
+// streaming. behind and after: the boxes right before and after it then.
+// brand: the first box. offset is added to every place the tables state.
 function movie({gops = 6, gop = 25, sizes = [9000, 2500], durations = () => STEP, seed = 1, scale = SCALE, delay = STEP, perChunk = 12, sound = 400,
   record = RECORDS.avcC, sampleType = 'avc1', entryBoxes = [], tables = [], trackBoxes = [], movieBoxes = [], matrix = IDENTITY, movieMatrix = IDENTITY, flags = 3,
   edit, sync, stts, ctts, stsz, stsc, stco, videoTracks = 1, reference = full('dref', u32(1), box('url ', u32(1))), sample = null, pad = 0,
-  ticks = null, lengths = {}, version = 0, audio = null, audioTrack, audioTicks = null, audioEdit = null, moreTracks = () => [], movieUnit = MOVIE, mdatSize = null, between = [box('free', Buffer.alloc(8))]} = {}) {
+  ticks = null, lengths = {}, version = 0, audio = null, audioTrack, audioTicks = null, audioEdit = null, moreTracks = () => [], movieUnit = MOVIE, mdatSize = null, between = [box('free', Buffer.alloc(8))],
+  tail = false, behind = [], after = [], brand = box('ftyp', Buffer.from('isom'), u32(512)), offset = 0} = {}) {
   const r = random(seed), count = gops * gop, shown = [];
   let time = 0;
   for (let i = 0; i < count; i++) { shown.push(time); time += durations(i); }
@@ -70,11 +75,11 @@ function movie({gops = 6, gop = 25, sizes = [9000, 2500], durations = () => STEP
   });
   const deltas = samples.map((item, i) => (i + 1 < count ? shown[i + 1] : time) - shown[i]);
   const runs = values => values.reduce((list, value) => { const last = list[list.length - 1]; if (last && last[1] === value) last[0]++; else list.push([1, value]); return list; }, []);
-  const rows = (type, list, version = 0) => box(type, u32(version * 16777216), u32(list.length), ...list.map(row => Buffer.concat(row.map(u32))));
+  const rows = (type, list, version = 0) => box(type, u32(version * 16777216), u32(list.length), Buffer.concat(list.map(row => Buffer.concat(row.map(u32)))));
   const chunks = [];
   for (let i = 0; i < count; i += perChunk) chunks.push(samples.slice(i, i + perChunk));
-  const tail = count % perChunk, map = [[1, perChunk, 1]];
-  if (tail && chunks.length > 1) map.push([chunks.length, tail, 1]); else if (tail) map[0][1] = tail;
+  const rest = count % perChunk, map = [[1, perChunk, 1]];
+  if (rest && chunks.length > 1) map.push([chunks.length, rest, 1]); else if (rest) map[0][1] = rest;
   const seconds = time / scale, mediaTicks = ticks === null ? time : ticks, long = Math.round(mediaTicks / scale * movieUnit);
   const shownFor = edit && edit.length >= 28 ? edit[8] ? edit.readUInt32BE(20) : edit.readUInt32BE(16) : long;
   const soundTicks = audioTicks === null ? mediaTicks : audioTicks, wide = n => version ? Buffer.concat([u32(Math.floor(n / 4294967296)), u32(n % 4294967296)]) : u32(n);
@@ -89,7 +94,7 @@ function movie({gops = 6, gop = 25, sizes = [9000, 2500], durations = () => STEP
     if (!sound) return [];
     const n = places.length * 4, each = Math.max(1, Math.floor(soundTicks / n)), parts = {
       stsd:full('stsd', u32(1), box('mp4a', Buffer.alloc(6), u16(1), Buffer.alloc(20))), stts:rows('stts', n > 1 ? [[n - 1, each], [1, soundTicks - each * (n - 1)]] : [[1, soundTicks]]),
-      stsz:full('stsz', u32(0), u32(n), ...Array(n).fill(u32(sound / 4))), stsc:rows('stsc', [[1, 4, 1]]), stco:rows('stco', places.map(at => [at]))};
+      stsz:full('stsz', u32(0), u32(n), Buffer.concat(Array(n).fill(u32(sound / 4)))), stsc:rows('stsc', [[1, 4, 1]]), stco:rows('stco', places.map(at => [at]))};
     return [box('trak', place(2, Math.round(soundTicks / scale * movieUnit), IDENTITY, 0, 0, 256), ...(audioEdit ? [box('edts', audioEdit)] : []),
       box('mdia', head('mdhd', scale, soundTicks, u32(0)), full('hdlr', u32(0), Buffer.from('soun'), Buffer.alloc(12)), minf(audio ? audio(places, parts) : Object.values(parts))))];
   }
@@ -102,13 +107,13 @@ function movie({gops = 6, gop = 25, sizes = [9000, 2500], durations = () => STEP
         ...(ctts === null ? [] : [ctts || rows('ctts', runs(samples.map((item, i) => item.pts - shown[i] + delay)))]),
         ...(sync === null ? [] : [rows('stss', (sync ? sync(samples) : samples.filter(item => item.key).map(item => item.index + 1)).map(n => [n]))]),
         stsc || rows('stsc', map), stco ? stco(places) : rows('stco', places.map(n => [n])),
-        stsz || full('stsz', u32(0), u32(count), ...samples.map(item => u32(item.bytes.length))), ...tables])));
+        stsz || full('stsz', u32(0), u32(count), Buffer.concat(samples.map(item => u32(item.bytes.length)))), ...tables])));
     video[video.indexOf('tkhd') + 7] = flags;
     const movieLength = Math.max(shownFor, sound || audioTrack ? Math.round(soundTicks / scale * movieUnit) : 0);
-    return Buffer.concat([box('ftyp', Buffer.from('isom'), u32(512)), box('moov', head('mvhd', movieUnit, given('movie', movieLength), u32(65536), Buffer.alloc(12), ...movieMatrix.map(u32), Buffer.alloc(28)),
+    return Buffer.concat([...(tail ? [] : [brand]), box('moov', head('mvhd', movieUnit, given('movie', movieLength), u32(65536), Buffer.alloc(12), ...movieMatrix.map(u32), Buffer.alloc(28)),
       ...Array(videoTracks).fill(video), ...soundTrack(sounds), ...moreTracks(places, sounds), ...movieBoxes, ...(pad ? [box('udta', Buffer.alloc(pad))] : []))]);
   }
-  const header = build(chunks.map(() => 0), chunks.map(() => 0)).length, gap = Buffer.concat(between), places = [], sounds = [], media = [];
+  const header = tail ? brand.length : build(chunks.map(() => 0), chunks.map(() => 0)).length, gap = Buffer.concat(between), places = [], sounds = [], media = [];
   let at = header + gap.length + 8;
   for (const chunk of chunks) {
     const noise = Buffer.alloc(sound, 0x21);          // sound between the pictures
@@ -117,8 +122,10 @@ function movie({gops = 6, gop = 25, sizes = [9000, 2500], durations = () => STEP
     places.push(at);
     for (const item of chunk) { item.offset = at; media.push(item.bytes); at += item.bytes.length; }
   }
-  const body = Buffer.concat(media), index = build(places, sounds);
-  return {file:Buffer.concat([index, gap, u32(mdatSize === null ? body.length + 8 : mdatSize), Buffer.from('mdat'), body, box('free', Buffer.alloc(64))]), header:index.length, places, sounds, samples, scale, delay, seconds,
+  const moved = list => list.map(at => at + offset), body = Buffer.concat(media), index = build(moved(places), moved(sounds));
+  const data = Buffer.concat([gap, u32(mdatSize === null ? body.length + 8 : mdatSize), Buffer.from('mdat'), body]), start = tail ? header + data.length + Buffer.concat(behind).length : brand.length;
+  const file = tail ? [brand, data, ...behind, index, ...after] : [index, data, box('free', Buffer.alloc(64))];
+  return {file:Buffer.concat(file), header, moov:{start, end:start + index.length - (tail ? 0 : brand.length)}, media:{start:header + gap.length + 8, end:header + data.length}, places, sounds, samples, scale, delay, seconds,
     // The number on screen at a time, by definition.
     at:t => { const item = samples.find(one => t * scale >= one.pts - 1e-6 && t * scale < one.end - 1e-6); return item ? item.number : null; }};
 }

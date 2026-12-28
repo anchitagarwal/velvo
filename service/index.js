@@ -112,7 +112,7 @@ service.register('frames', message => {
   }
   pictures().arm(current, message);
 }, message => {
-  if (current && current.frames) pictures().disarm(current, message.uniqueToken);
+  if (current && (current.frames || current.lapse)) pictures().disarm(current, message.uniqueToken);
 });
 
 service.register('frame', message => {

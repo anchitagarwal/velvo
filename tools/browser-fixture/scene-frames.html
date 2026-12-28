@@ -23,6 +23,7 @@ window.FIXTURE = {
   api: function () { return []; }
 };
 window.__fetch = window.fetch.bind(window);
+window.__request = window.XMLHttpRequest;
 </script>
 <script src="offline-env.js"></script>
 <script>
@@ -81,7 +82,7 @@ window.__fetch = window.fetch.bind(window);
 <script>
 (function () {
   'use strict';
-  var A = App, stalls = 0;
+  var A = App, stalls = 0, probe = A.probe;
   A.luna = function (uri, params, cb) { if (cb) cb(null, {}); };
   A.probe = function (url, ext, cb, prepare) {
     if (!prepare(ext, function () {})) setTimeout(function () { cb({status: 'yok', audio: [], subs: []}); }, 0);
@@ -89,12 +90,23 @@ window.__fetch = window.fetch.bind(window);
   };
   A.screens.before = {render: function (el) { el.appendChild(A.fc(A.h('div', 'btn', 'Before'), 'before-1', function () {})); }};
   A.router.root('before');
-  // Plays a clip with what the viewer permitted for a paired Mac.
-  window.__start = function (url, mac, keep) {
+  // Plays a clip with what the viewer permitted for a paired Mac. at: from this
+  // place on, with the app's own reading of the tracks through the relay.
+  window.__start = function (url, mac, keep, at) {
+    if (at) {
+      A.probe = probe;
+      // Real requests, but only to this machine. Any other fails.
+      window.XMLHttpRequest = function () {
+        var request = new window.__request(), open = request.open;
+        request.open = function (method, address, wait) { open.call(request, method, /^http:\/\/127\.0\.0\.1:/.test(address) ? address : 'blob:null/none', wait); };
+        return request;
+      };
+      A.progress.put('m1', {type: 'movie', id: 1, title: 'Glass Harbor', t: at, dur: 60});
+    }
     A.store.set('velvo_scene_companion', mac);
     A.sceneFacts.saveConsent(A.sceneFacts.companion(), {research: true, frame: true, keep: keep});
     A.streamUrl = function () { return url; };
-    A.router.go('player', {item: {kind: 'movie', id: 1, title: 'Glass Harbor', year: '2031', imdbId: 'tt9900001', ext: 'mp4'}});
+    A.router.go('player', {item: {kind: 'movie', id: 1, title: 'Glass Harbor', year: '2031', imdbId: 'tt9900001', ext: 'mp4', resume: !!at}});
     window.__v = document.querySelector('#video');
     __v.addEventListener('playing', function () { __v.addEventListener('waiting', function () { if (!__v.ended && !__v.seeking) stalls++; }); }, {once: true});
   };

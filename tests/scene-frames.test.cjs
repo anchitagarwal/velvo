@@ -147,14 +147,17 @@ test('it takes the pairing, the search, the analysis, the picture and a TV that 
   assert.deepEqual([s.opens[0].keep, s.arms.length, typeof s.A.sceneFacts.keeps()], [true, 1, 'string']);
 });
 
-test('nothing is kept for what no picture can come from: live TV, another container, a late index, direct playback, an uncertain title', () => {
+test('nothing is kept for what no picture can come from: live TV, another container, direct playback, an uncertain title', () => {
   const live = play({ item: { kind: 'live', ext: undefined } });
   assert.deepEqual([live.opens.length, live.arms.length], [0, 0]);
   const avi = play({ item: { ext: 'avi' }, kind: undefined, local: null });
   assert.deepEqual([avi.opens[0].keep, avi.arms.length], [false, 0]);
   const unnamed = play({ item: { year: '', imdbId: '' } });
   assert.deepEqual([unnamed.opens[0].keep, unnamed.arms.length], [false, 0]);
-  for (const options of [{ kind: 'avi' }, { front: false }, { local: null }, { kind: 'mkv', local: null }, { item: { ext: 'mkv' }, kind: 'mkv', consent: { frame: true } }]) assert.equal(play(options).live, 0, JSON.stringify(options));
+  for (const options of [{ kind: 'avi' }, { front: false, kind: 'avi' }, { local: null }, { kind: 'mkv', local: null }, { item: { ext: 'mkv' }, kind: 'mkv', consent: { frame: true } }]) assert.equal(play(options).live, 0, JSON.stringify(options));
+  // Whether the relay has the index of an MP4 at hand is for the service to
+  // work out. The permission is needed just the same.
+  assert.deepEqual([play({ front: false }).live, play({ front: undefined }).live, play({ front: false, consent: { frame: true } }).live], [1, 1, 0]);
   // Where there is none, the picture is tried as without the permission.
   const s = play({ local: null });
   s.facts();
@@ -163,7 +166,7 @@ test('nothing is kept for what no picture can come from: live TV, another contai
 
 test('an MKV is kept like an MP4, whichever of the two the listing says it is', () => {
   // The relay says of an MKV that it has no index in front, and that is no reason.
-  for (const [ext, kind, front] of [['mkv', 'mkv', false], ['mp4', 'mkv', false], ['mkv', 'mp4', true]]) {
+  for (const [ext, kind, front] of [['mkv', 'mkv', false], ['mp4', 'mkv', false], ['mkv', 'mp4', true], ['mkv', 'mp4', false]]) {
     const s = play({ item: { ext }, kind, front });
     assert.deepEqual([s.opens[0].container, s.opens[0].keep, s.arms.length, s.live, s.arm.src], [ext, true, 1, 1, undefined]);
     s.facts();
@@ -297,6 +300,27 @@ test('the next episode and a reconnect have sessions of their own or none', () =
   const series = play({ item: { kind: 'series', season: 1, epNum: 1, subtitleDetailsImdb: 'tt9900001' }, queue }), first = series.arm;
   series.press('p-next');
   assert.deepEqual([series.opens.length, first.stopped > 0, first.isCurrent(), series.live], [2, true, false, 1]);
+});
+
+test('a session is handed over only while the same permission goes on for the same playback', () => {
+  const given = [], before = o => { const { arm } = o.A.relayFrame; o.A.relayFrame.arm = (source, current, end, last) => { given.push(last || null); return arm(source, current, end); }; };
+  const s = play({ before }), first = s.arm;
+  s.video.currentTime = 900;
+  assert.deepEqual([given.length, given[0], given[1] === first.session, first.stopped], [2, null, true, 1]);
+  const { arm } = s;
+  arm.end('reset');
+  assert.deepEqual([given.length, given[2] === arm.session, s.live], [3, true, 1], 'also after a break');
+  // Another permission, even one that allows as much, starts from nothing.
+  s.A.prefs.sceneFacts.grant = 'g2';
+  const mac = s.A.sceneFacts.companion(); mac.grant = 'g2'; s.A.store.set('velvo_scene_companion', mac);
+  s.video.currentTime = 950;
+  assert.deepEqual([given.length, given[3], s.live], [4, null, 1]);
+  // Withdrawn and given again: stopped in between, with nothing handed over.
+  const other = play({ before }), S = other.A.sceneFacts, count = given.length;
+  S.saveConsent(S.companion(), { research: true, frame: true, keep: false });
+  assert.equal(other.live, 0);
+  S.saveConsent(S.companion(), { research: true, frame: true, keep: true });
+  assert.deepEqual([other.live, given.length, given[count]], [1, count + 1, null]);
 });
 
 test('after the origin broke off it goes on with a new session, after a refusal never', () => {
@@ -802,4 +826,35 @@ test('browsing keeps nothing: a prepared relay learns of the wish only when it p
   assert.deepEqual([s.of('open').length, s.of('open')[0].payload.frames, s.of('frames').length], [1, undefined, 1]);
   assert.equal(s.of('frames')[0].src, undefined);
   assert.doesNotMatch(fs.readFileSync('app/js/screens.js', 'utf8') + fs.readFileSync('app/js/discovery.js', 'utf8'), /relayFrame|keepFrames/);
+});
+
+test('an MP4 with its index at the end: the right pictures after the start and after a seek, and nothing once it is withdrawn', async t => {
+  const film = movie({ gops: 8, gop: 24, tail: true }), s = await whole(t, film), S = s.A.sceneFacts;
+  const app = (from, to) => fetch(s.video.src, { headers: { Range: `bytes=${from}-${to}`, Origin: 'null' } }).then(response => response.arrayBuffer());
+  assert.equal(s.of('frames')[0].src, undefined, 'armed before the player had the address');
+  await s.read(0, film.media.start + 500);
+  await s.read(film.moov.start);
+  s.begin();
+  await app(0, 15); await app(film.moov.start, film.moov.end - 1);
+  await s.read(film.media.start, film.samples[72].offset);
+  const asked = s.ranges.length;
+  assert.equal(numberIn((await s.askAt(30.4 / FPS)).frame), 30);
+  await s.close();
+  // The index is not read again after a seek, and does not have to be: the
+  // first picture that comes is there already.
+  s.video.currentTime = 120.4 / FPS;
+  await until(() => s.of('frames').length === 2 && s.of('frames')[0].canceled, 'the new session');
+  await s.read(film.samples[120].offset, film.samples[170].offset);
+  assert.equal(numberIn((await s.askAt(121.4 / FPS)).frame), 121);
+  await s.close();
+  assert.equal(s.ranges.length, asked + 1);
+  assert.ok(s.of('frames')[0].canceled && !s.of('frames')[1].canceled);
+  // Given again, the permission starts from nothing, without the index too.
+  S.saveConsent(S.companion(), { research: true, frame: true, keep: false });
+  assert.equal(s.of('frames')[1].canceled, true);
+  S.saveConsent(S.companion(), { research: true, frame: true, keep: true });
+  await until(() => s.of('frames').length === 3 && s.of('frames')[2].call, 'the third');
+  await s.read(film.samples[24].offset, film.samples[60].offset);
+  assert.equal('frame' in await s.askAt(31.4 / FPS), false);
+  assert.equal(s.ranges.length, asked + 2);
 });
