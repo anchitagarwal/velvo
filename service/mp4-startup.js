@@ -92,6 +92,97 @@ function mediaPlace(bytes, from, total) {
   return null;
 }
 
+// Follows the boxes at the top of an MP4 from its first byte, each by the size
+// of the one before, for a file whose index was not at hand at the opening
+// (mp4-late-index.js). walk is what is known so far: where the next box starts
+// (at), and once passed, where the content of the one mdat lies (media) and
+// the one moov itself (index, with its header). The headers passed are held to
+// compare them with whatever is read again (boxes), and up to 15 bytes of the
+// one being read, nothing else. Bytes may come in any order and pieces; those
+// that do not hold the next header change nothing. It ends with done at the
+// exact end of the file, or for good with a reason.
+const MAX_ROOTS = 64;
+const FRAGMENTS = ['moof', 'mfra', 'sidx', 'ssix', 'styp'];
+const NOTHING = Buffer.alloc(0);
+
+function boxWalk(total) {
+  return {total, at:0, count:0, header:NOTHING, boxes:[], media:null, index:null, done:false, reason:null};
+}
+
+// Bytes in memory of their own, so that no shared block stays with them.
+function own(bytes) {
+  const copy = Buffer.alloc(bytes.length);
+  bytes.copy(copy);
+  return copy;
+}
+
+function walkOn(walk, from, bytes) {
+  while (!walk.done && !walk.reason) {
+    const {header, at} = walk, left = walk.total - at;
+    if (left < 8) { walk.reason = 'layout'; return walk; }
+    const wanted = header.length >= 8 && header.readUInt32BE(0) === 1 ? 16 : 8, next = at + header.length;
+    if (header.length < wanted) {
+      if (next < from || next >= from + bytes.length) return walk;
+      walk.header = Buffer.concat([header, bytes.subarray(next - from, next - from + wanted - header.length)]);
+      continue;
+    }
+    const kept = own(header), type = header.toString('latin1', 4, 8), short = header.readUInt32BE(0);
+    walk.boxes.push({at, header:kept});
+    const size = short === 1 ? header.readUInt32BE(8) * 4294967296 + header.readUInt32BE(12) : short || (type === 'mdat' ? left : 0);
+    if (FRAGMENTS.includes(type)) walk.reason = 'fragmented';
+    else if (++walk.count > MAX_ROOTS || !(size >= leastSize(type, wanted) && size <= left) || (type === 'ftyp') !== (at === 0)) walk.reason = 'layout';
+    else if (type === 'mdat' && !walk.media) walk.media = {start:at + wanted, end:at + size};
+    else if (type === 'moov' && !walk.index) {
+      walk.index = {start:at, end:at + size, header:kept};
+      if (size > MAX_INDEX_SIZE) walk.reason = 'oversize';
+    } else if (type !== 'ftyp' && !FILLER.includes(type)) walk.reason = 'layout';
+    walk.at += size;
+    walk.header = NOTHING;
+    walk.done = !walk.reason && walk.at === walk.total;
+    if (walk.done && !(walk.index && walk.media)) walk.reason = 'no-index';
+  }
+  return walk;
+}
+
+// What an opening shows of a file whose index it did not find in front: the
+// boxes, and if the index starts within the prefix, how much of it was there
+// and its digest, to check what is read later (begin). No media.
+function openingWalk(total, prefix) {
+  const walk = walkOn(boxWalk(total), 0, prefix);
+  if (walk.index && !walk.reason) {
+    const part = prefix.subarray(walk.index.start, walk.index.end);
+    walk.begin = {length:part.length, digest:digest(part)};
+  }
+  return walk;
+}
+
+// Whether two pieces of the file agree where they overlap.
+function agree(from, bytes, at, known) {
+  const first = Math.max(from, at), last = Math.min(from + bytes.length, at + known.length);
+  return first >= last || bytes.subarray(first - from, last - from).equals(known.subarray(first - at, last - at));
+}
+// Whether bytes agree with every header that is known, whole or in part.
+function sameHeaders(walk, from, bytes) {
+  return walk.boxes.every(box => agree(from, bytes, box.at, box.header)) && agree(from, bytes, walk.at, walk.header);
+}
+// Whether bytes reach beyond the next header that is still missing. Nobody can
+// tell yet what they are. Where they end before it, they are of known boxes.
+function beyond(walk, from, bytes) {
+  return !walk.done && from + bytes.length > walk.at + walk.header.length;
+}
+
+// Native playback got these bytes while no one put the index together
+// (mp4-late-index.js). The player goes by what it read, so if any of them is of
+// the index, or may be, no index put together later can be known to be the
+// player's: the file is refused for good (unseen). Media and headers that are
+// known already do no harm.
+function passedUnseen(walk, from, bytes) {
+  const {media, index} = walk, to = from + bytes.length;
+  if (walk.reason || !bytes.length || media && from >= media.start && to <= media.end) return;
+  if (!sameHeaders(walk, from, bytes)) walk.reason = 'conflict';
+  else if (beyond(walk, from, bytes) || index && from < index.end && to > index.start) walk.reason = 'unseen';
+}
+
 function newIndex(end, identity, owner, retained) {
   const expires = retained ? retained.expires : Date.now() + CACHE_TTL;
   const complete = !!(retained && retained.next === end);
@@ -156,4 +247,4 @@ function startupIndex(originURL, media, prefix) {
   return index;
 }
 
-module.exports = {startupIndex, FILLER, leastSize};
+module.exports = {startupIndex, boxWalk, walkOn, openingWalk, passedUnseen, agree, sameHeaders, beyond, FILLER, leastSize};

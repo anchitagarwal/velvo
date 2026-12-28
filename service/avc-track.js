@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 'use strict';
 
-// Reads the sole video track of a front-indexed MP4 from index bytes the relay
-// already holds, for frame-capture.js. It accepts one narrow, checkable case
-// (clear, progressive, 8-bit 4:2:0 H.264 with square pixels, unrotated, on a
-// timeline that starts at zero) and names the first reason to refuse anything
-// else. It never requests or guesses.
+// Reads the sole video track of an MP4 from index bytes the relay already
+// holds, for frame-capture.js: a file's beginning up to the end of its index,
+// or the index alone from anywhere in the file. It accepts one narrow,
+// checkable case (clear, progressive, 8-bit 4:2:0 H.264 with square pixels,
+// unrotated, on a timeline that starts at zero) and names the first reason to
+// refuse anything else. It never requests or guesses.
 //
 // The index has to agree with itself: the bytes of the video may belong to no
 // other track, and every length it declares has to fit its samples.
@@ -418,7 +419,7 @@ function lastWhere(count, before) {
 // reach on the player's clock, in seconds. Throws unless its tables say all of
 // that plainly: which bytes are whose has to be proven, not assumed. Sizes and
 // places are all that is read of it.
-async function otherTrack(bytes, {track, media}, total, movieScale, claim, stopped) {
+async function otherTrack(bytes, {track, media}, bounds, movieScale, claim, stopped) {
   const tables = ownTables(bytes, media), descriptions = only(tables, 'stsd', 'layout');
   need(descriptions.end - descriptions.start >= 8, 'layout');
   const entries = boxes(bytes, descriptions.start + 8, descriptions.end, 'layout');
@@ -441,13 +442,13 @@ async function otherTrack(bytes, {track, media}, total, movieScale, claim, stopp
     for (let chunk = firstOf(run); chunk < next; chunk++) {
       const from = placeOf(chunk);
       let to = from;
-      need(from >= bytes.length && inChunk <= samples - sample, 'layout');
+      need(from >= bounds.start && inChunk <= samples - sample, 'layout');
       if (fixed) { to += fixed * inChunk; sample += inChunk; }
       else for (const last = sample + inChunk; sample < last;) {
         to += sizeOf(sample++);
         if (++work >= SLICE) { work = 0; await breathe(stopped); }
       }
-      need(to <= total, 'layout');
+      need(to <= bounds.end, 'layout');
       if (to > from) claim(from, to);
       work += 16;                       // the search in claim()
       if (work >= SLICE) { work = 0; await breathe(stopped); }
@@ -458,9 +459,12 @@ async function otherTrack(bytes, {track, media}, total, movieScale, claim, stopp
   return waits / movieScale + Math.min(seconds, length);
 }
 
-async function readTrack(bytes, total, stopped) {
+async function readTrack(bytes, total, stopped, place) {
   const roots = boxes(bytes, 0, bytes.length, 'layout');
-  need(roots.length >= 2 && roots[0].type === 'ftyp' && !roots.some(box => box.type === 'moof' || box.type === 'mdat'), 'layout');
+  need(place ? roots.length === 1 : roots.length >= 2 && roots[0].type === 'ftyp' && !roots.some(box => box.type === 'moof' || box.type === 'mdat'), 'layout');
+  // Where media may lie in the file. This has nothing to do with the length of
+  // the index, unless that is known to come first.
+  const bounds = place || {start:bytes.length, end:total};
   const movie = without(inside(bytes, only(without(roots), 'moov', 'layout'), 'layout'));
   need(!movie.some(box => box.type === 'mvex'), 'fragmented');
   need(!movie.some(box => box.type === 'pssh'), 'encrypted');
@@ -475,9 +479,9 @@ async function readTrack(bytes, total, stopped) {
     (bytes.toString('latin1', handler.start + 8, handler.start + 12) === 'vide' ? found : others).push({track, media});
   }
   need(found.length === 1, 'video-tracks');
-  const {track, media} = found[0], place = only(inside(bytes, track, 'layout'), 'tkhd', 'layout');
-  need(place.end - place.start >= 4 && bytes[place.start + 3] & 1, 'video-tracks');
-  upright(bytes, place, bytes[place.start] ? 52 : 40);
+  const {track, media} = found[0], shape = only(inside(bytes, track, 'layout'), 'tkhd', 'layout');
+  need(shape.end - shape.start >= 4 && bytes[shape.start + 3] & 1, 'video-tracks');
+  upright(bytes, shape, bytes[shape.start] ? 52 : 40);
 
   const clock = only(media, 'mdhd', 'timing'), scale = timescale(bytes, clock), tables = ownTables(bytes, media);
   need(!tables.some(box => ['senc', 'saiz', 'saio'].includes(box.type) ||
@@ -548,7 +552,7 @@ async function readTrack(bytes, total, stopped) {
   // than a picture, the earliest end counts. How long the movie may be at most
   // depends on the other tracks (below).
   need(movieScale >= LEAST_MOVIE_SCALE, 'timing');
-  const mediaLength = declared(bytes, clock, 16, 24), trackLength = declared(bytes, place, 20, 28), movieLength = declared(bytes, header, 16, 24);
+  const mediaLength = declared(bytes, clock, 16, 24), trackLength = declared(bytes, shape, 20, 28), movieLength = declared(bytes, header, 16, 24);
   const rows = editRows(bytes, track), stated = rows ? rows[0].length : mediaLength / scale * movieScale;
   need(mediaLength > last - first && mediaLength <= Math.max(ticks, end - first), 'timing');
   need(Math.abs(trackLength - stated) <= 1 && movieLength >= trackLength - 1, 'timing');
@@ -568,7 +572,7 @@ async function readTrack(bytes, total, stopped) {
   // Every chunk once: in file order, inside the file, not overlapping, and
   // together holding every sample.
   const runSample = new Uint32Array(runs);
-  let chunkEnds = new Float64Array(chunks), to = bytes.length, work = 0;
+  let chunkEnds = new Float64Array(chunks), to = bounds.start, work = 0;
   sample = 0;
   for (let run = 0; run < runs; run++) {
     const next = firstOf(run + 1), inChunk = perChunk(run);
@@ -579,7 +583,7 @@ async function readTrack(bytes, total, stopped) {
       need(start >= to && inChunk <= samples - sample, 'layout');
       to = start;
       for (let i = 0; i < inChunk; i++) to += sizeOf(sample++);
-      need(to <= total, 'layout');
+      need(to <= bounds.end, 'layout');
       chunkEnds[chunk] = to;
       work += inChunk + 4;
       if (work >= SLICE) { work = 0; await breathe(stopped); }
@@ -595,7 +599,7 @@ async function readTrack(bytes, total, stopped) {
   let mediaFrom = placeOf(0), mediaTo = to, reach = Math.max(until, ticks / scale);
   for (let i = 0; i < others.length; i++) {
     if (i % 8 === 7) await breathe(stopped);
-    const seconds = await otherTrack(bytes, others[i], total, movieScale, (from, end) => {
+    const seconds = await otherTrack(bytes, others[i], bounds, movieScale, (from, end) => {
       const chunk = lastWhere(chunks, i => placeOf(i) < end);
       need(chunk < 0 || chunkEnds[chunk] <= from, 'overlap');
       mediaFrom = Math.min(mediaFrom, from);
@@ -678,13 +682,17 @@ async function readTrack(bytes, total, stopped) {
 // track claim the same bytes), fragmented, encrypted, video-tracks, codec,
 // config, dimensions, interlaced, anamorphic, rotation, timing, edits or
 // stopped.
-async function readVideoTrack(header, total, stopped = () => false) {
+//
+// place: {start, end} of the content of the file's one media data box, when
+// header is the moov box alone, wherever it lies. Without it, header has to be
+// the file's beginning, and the media comes after it.
+async function readVideoTrack(header, total, stopped = () => false, place = null) {
   try {
     need(Buffer.isBuffer(header) && header.length > 16 && Number.isSafeInteger(total) && total > header.length, 'no-index');
-    return {track:await readTrack(header, total, stopped)};
+    return {track:await readTrack(header, total, stopped, place)};
   } catch (error) {
     return {reason:error.reason || 'layout'};
   }
 }
 
-module.exports = {readVideoTrack, pictureKind};
+module.exports = {readVideoTrack, pictureKind, readConfig}; // readConfig for avc-mkv.js

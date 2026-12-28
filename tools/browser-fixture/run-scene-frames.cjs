@@ -6,7 +6,9 @@
 // with the remote, and the picture in the request is decoded by ffmpeg and
 // its number compared with the paused clock. The Mac is invented: it answers
 // at once and nothing goes on from there. Then the same viewing without the
-// permission to keep video. Chrome is not the TV: this says nothing about the
+// permission to keep video, and both again for a clip with its index at the
+// end, resumed at a saved place, whose tracks the app reads as it always does.
+// Chrome is not the TV: this says nothing about the
 // C3. Prints counts, bytes and milliseconds. Needs ffmpeg and Chrome.
 // Usage: node tools/browser-fixture/run-scene-frames.cjs
 'use strict';
@@ -40,8 +42,8 @@ async function serve(file) {
 }
 
 // Plays the clip, asks at each time, then after a seek with the remote's own
-// path, and once more after the permission is gone.
-async function viewing(file, keep) {
+// path, and once more after the permission is gone. from: the saved place.
+async function viewing(file, keep, from = 0) {
   const origin = await serve(file), service = loadService(), calls = new Map(), seen = {open:[], frames:0, frame:0, facts:[]};
   let output = null;
   const bus = http.createServer((req, res) => {
@@ -62,13 +64,13 @@ async function viewing(file, keep) {
       calls.set(token, service.call(method, payload, reply));
     });
   });
-  const port = await listen(bus), own = await relayPorts(1), page = await launch({loopback:[port, ...own]});
+  const port = await listen(bus), own = await relayPorts(1), page = await launch({loopback:[port, ...own], opaque:true});
   try {
     await page.open(path.join(__dirname, 'scene-frames.html'));
     await page.waitFor('window.__ready');
     await page.evaluate(`__connect('http://127.0.0.1:${port}')`);
     poolOf.push(own[0]);
-    await page.evaluate(`__start(${JSON.stringify(origin.url)}, ${JSON.stringify(mac)}, ${keep})`);
+    await page.evaluate(`__start(${JSON.stringify(origin.url)}, ${JSON.stringify(mac)}, ${keep}, ${from})`);
     const answers = [], state = () => page.evaluate('__state()');
     async function ask(time) {
       await page.waitFor(`__reached(${time})`, 45000);
@@ -98,18 +100,32 @@ async function viewing(file, keep) {
       answers.push(answer);
       return answer;
     }
-    for (const time of [2.3, 5.1, 8.7]) await ask(time);
+    // A pause may fall too close to a change of picture, where nothing is the
+    // right answer. Then the question is put again a little later, so that a
+    // picture can be required each time.
+    const clear = [];
+    async function askClear(time) {
+      for (let again = 0; ; again++) {
+        const answer = await ask(time + again * 0.37), shown = answer.time * FPS;
+        if (keep && again < 3 && answer.number === null && Math.abs(shown - Math.round(shown)) / FPS < 0.0007) continue;
+        clear.push(answer.number);
+        return;
+      }
+    }
+    for (const time of [2.3, 5.1, 8.7]) await askClear(from + time);
     const straight = {ranges:origin.log.ranges.length, answers:answers.slice()};
-    await page.evaluate('__v.currentTime = 30');
-    await ask(35);
+    // Beyond what Chrome has read ahead by now.
+    const [seek, after] = from ? [50, 52.3] : [30, 35];
+    await page.evaluate(`__v.currentTime = ${seek}`);
+    await askClear(after);
     // Withdrawn while it plays.
     await page.evaluate('App.sceneFacts.saveConsent(App.sceneFacts.companion(), {research:true, frame:true, keep:false})');
     const asked = seen.frame;
-    const last = await ask(37);
+    const last = await ask(after + 2);
     assert.deepEqual([last.number, seen.frame], [null, asked]);
     const end = await state();
     assert.deepEqual([end.error, page.externalCount()], [null, 0]);
-    return {straight, answers, end, seen, ranges:origin.log.ranges.length, player:page.loopbackTraffic(own[0]).requests, loaded:service.loaded.some(name => /frame/.test(name))};
+    return {straight, answers, clear, end, seen, ranges:origin.log.ranges.length, bytes:origin.log.sent, app:origin.log.ranges.filter(([a, b]) => b - a === 15).length, player:page.loopbackTraffic(own[0]).requests, loaded:service.loaded.some(name => /frame/.test(name))};
   } finally {
     await page.close();
     calls.forEach(call => call.cancel());
@@ -125,12 +141,24 @@ async function viewing(file, keep) {
     console.log('kept ' + JSON.stringify({answers:on.answers, originRequests:on.ranges, playerRequests:on.player, stalls:on.end.stalls, dropped:on.end.dropped}));
     console.log('not kept ' + JSON.stringify({answers:off.answers, originRequests:off.ranges, playerRequests:off.player, stalls:off.end.stalls, dropped:off.end.dropped}));
     assert.deepEqual(on.seen.open, [true]);
-    // Without a picture only this close to a change of picture.
-    on.answers.slice(0, 4).forEach(answer => { const shown = answer.time * FPS; assert.ok(answer.number !== null || Math.abs(shown - Math.round(shown)) / FPS < 0.0007, `a picture at ${answer.time} s`); });
-    assert.ok(on.answers.filter(answer => answer.number !== null).length >= 3);
+    // Each of the four, the one after the seek as well.
+    const all = one => assert.ok(one.clear.length === 4 && one.clear.every(number => number !== null), 'a picture each time: ' + one.clear);
+    all(on);
     // Not permitted: no wish, no message, and the service has not even loaded it.
     assert.deepEqual([off.seen.open, off.seen.frames, off.seen.frame, off.loaded], [[undefined], 0, 0, false]);
     assert.equal(on.straight.ranges, off.straight.ranges, 'the same origin requests with and without');
+
+    const late = clip(folder, 'late', {seconds:60, output:['-movflags', '0']}), kept = await viewing(late, true, 12), without = await viewing(late, false, 12);
+    for (const [name, one] of [['index at the end, kept', kept], ['index at the end, not kept', without]]) {
+      console.log(name + ' ' + JSON.stringify({answers:one.answers, originRequests:one.ranges, originBytes:one.bytes, playerRequests:one.player, stalls:one.end.stalls, dropped:one.end.dropped}));
+      assert.ok(one.app > 0, 'the app read the tracks through the relay');
+    }
+    all(kept);
+    assert.deepEqual([without.seen.frames, without.seen.frame, without.loaded], [0, 0, false]);
+    assert.deepEqual([kept.straight.ranges, kept.app], [without.straight.ranges, without.app], 'the same origin requests with and without');
+    // Around the start at a saved place Chrome drops a picture now and then,
+    // with and without.
+    assert.ok(kept.end.stalls <= without.end.stalls && kept.end.dropped <= without.end.dropped + 1);
     console.log('Scene picture fixture passed.');
   } finally { fs.rmSync(folder, {recursive:true, force:true}); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

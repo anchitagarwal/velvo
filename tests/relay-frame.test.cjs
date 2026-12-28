@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const vm = require('node:vm');
 const {movie, picture, sliceHead, numberOf, unit, random, box, full, u16, u32, FPS, STEP, SCALE} = require('./relay-frame-fixture.cjs');
+const {mkv, el} = require('./mkv-video-fixture.cjs');
 const {avcSps, avcRecord, ue, ENCODED, pasp} = require('./media-header-fixture.cjs');
 const {loadService, APP} = require('./luna-fixture.cjs');
 const {readVideoTrack, pictureKind} = require('../service/avc-track');
@@ -664,8 +665,10 @@ test('nothing at all is kept before the index is read and the media data found, 
   // From then on only whole or begun samples of the video track are copied.
   const stats = capture.stats();
   assert.equal(stats.keptBytes, film.samples.filter(item => item.offset >= film.header + 40000).reduce((sum, item) => sum + item.bytes.length, 0));
-  const none = kept(film, {index:() => ({state:'none', bytes:null, mediaData:null})}), other = kept(film, {container:'mkv'});
+  const none = kept(film, {index:() => ({state:'none', bytes:null, mediaData:null})}), other = kept(film, {container:'avi'});
   assert.deepEqual([none.end, none.detached, other.end, other.detached], ['no-index', 1, 'container', 1]);
+  // What an MP4 says is not taken for a Matroska file's header, nor is there one to be had later.
+  for (const header of [undefined, film.file.subarray(0, 65536)]) assert.ok(['no-index', 'layout'].includes(kept(film, {container:'mkv', header}).end));
 });
 
 test('a long index is read while playback goes on: late media is given up, stopping ends the reading', async () => {
@@ -825,7 +828,7 @@ function client(service, {fault = null, decoder = {}} = {}) {
           if (!result) { resolve('null'); return; }
           const jpeg = result.jpeg, number = jpeg[2] * 256 + jpeg[3];
           assert.ok(jpeg[0] === 255 && result.width === 320 && result.height === 180 && jpeg[4] * 256 + jpeg[5] === 320);
-          assert.ok(Math.abs(result.ptsSeconds - number / FPS) < 1e-6);
+          assert.ok(Math.abs(result.ptsSeconds - number / FPS) < (page.slack || 1e-6));
           result.dispose(); result.dispose();
           assert.ok(result.jpeg === null && jpeg.every(byte => byte === 0));
           resolve(number);
@@ -1547,6 +1550,49 @@ test('stopping before the arm is answered, and an old stop next to a fresh arm',
   assert.equal(replies[0].event, 'armed', 'the place is free');
 });
 
+test('a session that follows another is announced first, and the one before is let go once that is answered', async t => {
+  const film = movie({gops:3, gop:24}), service = loadService(), source = await origin(t, film), held = [];
+  const page = client(service, {fault:(request, deliver) => { if (request.method !== 'frames') return false; held.push({request, deliver}); return true; }});
+  const address = await new Promise(resolve => { page.close = page.App.openVodRelay(source.url, 'mp4', resolve, true, undefined, null, true); });
+  t.after(() => page.close());
+  const arm = (before, current = () => true, end) => page.App.relayFrame.arm(address, current, end, before), armed = i => held[i].deliver({returnValue:true, event:'armed', arm:String(i).repeat(32)}), canceled = () => held.map(item => item.request.canceled);
+  const one = arm(null);
+  armed(0);
+  // Two seeks before anything is answered.
+  const two = arm(one), three = arm(two);
+  assert.equal(await page.ask(one, 1), 'silence', 'stopped at once');
+  assert.deepEqual(canceled(), [false, false, false]);
+  armed(2);
+  assert.deepEqual(canceled(), [true, true, false]);
+  // Stopped before an answer: with it all before.
+  const four = arm(three), five = arm(four);
+  five.stop();
+  assert.deepEqual(canceled(), [true, true, true, true, true]);
+  // A break: the caller arms again from the notice, and that comes first too.
+  let next = null;
+  const six = arm(null, () => true, reason => { assert.equal(reason, 'reset'); next = arm(six); });
+  armed(5);
+  held[5].deliver({returnValue:true, event:'end', reason:'reset'});
+  assert.deepEqual(canceled().slice(5), [false, false]);
+  armed(6);
+  assert.deepEqual(canceled().slice(5), [true, false]);
+  // If the caller does not go on, or may not, the end is told at once.
+  let seen = null;
+  const seven = arm(next, () => true, reason => { seen = canceled().slice(5); throw new Error(String(reason)); });
+  armed(7);
+  assert.throws(() => held[7].deliver({returnValue:true, event:'end', reason:'reset'}));
+  assert.deepEqual([seen, canceled().slice(5)], [[true, true, false], [true, true, true]]);
+  const eight = arm(seven);
+  assert.equal(arm(eight, () => false), null);
+  assert.ok(canceled().every(Boolean));
+  // No answer at all.
+  const nine = arm(null), ten = arm(nine);
+  page.elapse(4000);
+  assert.ok(canceled().every(Boolean));
+  ten.stop();
+  assert.equal(page.waiting(), 0);
+});
+
 test('one question at a time: the newest counts, a canceled or outdated one stays silent', async t => {
   const film = movie({gops:3, gop:24}), {page, address, arm} = await opened(t, film), session = arm();
   await read(address, '0-');
@@ -1653,6 +1699,110 @@ test('pictures are given only when the decoder returned all of them, in order an
   assert.ok(page.frames.made > 0 && page.frames.open === 0);
 });
 
+// ---- Matroska, the same way. What counts as a picture there is tested in
+// relay-frame-mkv.test.cjs.
+
+// The service's clock stands still, so that a busy computer does not end it.
+const still = t => t.mock.method(process, 'hrtime', () => [0, 0]);
+const matroska = (t, film, options) => still(t) && opened(t, film, options).then(all => { all.page.slack = 0.00051; return all; }); // whole milliseconds
+
+test('Matroska: a paused picture comes from ordinary traffic, without a request or byte more', async t => {
+  // The listing calls it an MP4. The service knows better.
+  const film = mkv({gops:8, gop:24}), plain = await matroska(t, film, {keep:false}), {source, page, address, arm, service} = await matroska(t, film);
+  assert.ok(film.header < 65536 && film.file.length > 65536 * 3);
+  const session = arm(), half = film.samples[90].offset + 5;
+  // Its first bytes, its cues as a player looks for them, and the rest.
+  const reads = async url => { const parts = [await read(url, `0-${half}`), await read(url, `${film.end}-`), await read(url, `${half + 1}-`)]; return Buffer.concat([parts[0], parts[2]]); };
+  assert.ok((await reads(address)).equals(film.file) && (await reads(plain.address)).equals(film.file));
+  assert.deepEqual(source.ranges, plain.source.ranges);
+  const asked = source.ranges.length;
+  for (const number of [0, 1, 2, 3, 23, 24, 25, 70, 100, 167]) assert.equal(await page.ask(session, frameTime(number)), number);
+  for (const time of [24 / FPS, 24 / FPS - 0.001, 24 / FPS + 0.001, frameTime(168), frameTime(191), film.seconds + 1]) assert.equal(await page.ask(session, time), 'null', String(time));
+  assert.equal(source.ranges.length, asked, 'asking fetched nothing');
+  assert.equal(page.frames.open, 0);
+  assert.deepEqual([page.decoders[0].config.codec, page.decoders[0].got[0].type], ['avc1.64001f', 'key']);
+  assert.ok(service.log.every(entry => entry.bytes < 400000));
+  assert.ok(plain.service.loaded.every(name => !/frame|avc/.test(name)), 'without the wish none of it is even loaded');
+  // Armed again, as after a seek: it needs the file from its first cluster on.
+  session.stop();
+  await settle();
+  const fresh = arm();
+  await settle();
+  await read(address, `${film.samples[60].offset}-`);
+  assert.equal(await page.ask(fresh, frameTime(80)), 'null');
+  await read(address, '0-', {Origin:'null'});
+  assert.equal(await page.ask(fresh, frameTime(80)), 'null', 'reads by the app are not playback');
+  await read(address, '0-');
+  assert.equal(await page.ask(fresh, frameTime(80)), 80);
+  assert.equal(page.waiting(), 0, 'no timer is left');
+});
+
+test('Matroska: a film no longer than what the relay reads first gives pictures once it was delivered', async t => {
+  const film = mkv({gops:3, gop:12, sizes:[2000, 300], sound:40}), {page, address, arm} = await matroska(t, film), session = arm();
+  assert.ok(film.file.length < 65536);
+  await settle();
+  assert.equal(await page.ask(session, frameTime(5)), 'null', 'what the relay holds was not delivered');
+  assert.ok((await read(address, '0-')).equals(film.file));
+  assert.equal(await page.ask(session, frameTime(5)), 5);
+});
+
+test('Matroska: a header with too much in it is given up at every arm, and playback goes on', async t => {
+  const film = mkv({gops:4, gop:24, tracks:Array.from({length:4095}, (_, i) => el('ae', el('d7', Buffer.from([(i + 4) >> 8, i + 4 & 255])), el('83', Buffer.from([33])))), extras:[Buffer.alloc(20000, Buffer.from('ec80', 'hex'))]});
+  assert.ok(film.header < 65536);
+  const {page, address, arm, service} = await matroska(t, film);
+  for (let i = 1; i <= 3; i++) {
+    const session = arm();
+    await settle();
+    assert.equal(await page.ask(session, frameTime(30)), 'null');
+    assert.deepEqual(service.log.filter(entry => entry.reason).map(entry => entry.reason), Array(i).fill('load'));
+  }
+  assert.ok((await read(address, '0-')).equals(film.file));
+});
+
+test('Matroska: an unnamed copy, another address, a break and a header that is too long give nothing, and playback goes on', async t => {
+  const film = mkv({gops:6, gop:24});
+  for (const [what, options, reason, made = film] of [['no tag', {tag:null}, 'no-validator'], ['a weak one', {tag:'W/"a"'}, 'no-validator'], ['a long header', {}, 'no-index', mkv({gops:6, gop:24, extras:[el('ec', Buffer.alloc(70000))]})],
+    ['HEVC', {}, 'codec', mkv({gops:6, gop:24, codec:'V_MPEGH/ISO/HEVC'})]]) {
+    const {page, address, arm, service} = await matroska(t, made, {options:{origin:options}}), session = arm();
+    assert.ok((await read(address, '0-')).equals(made.file), what);
+    assert.equal(await page.ask(session, frameTime(30)), 'null', what);
+    assert.deepEqual(service.log.filter(entry => entry.reason).map(entry => entry.reason), [reason], what);
+  }
+  // The second connection leads elsewhere, with the same tag and length.
+  const other = mkv({gops:6, gop:24, sample:(item, r) => picture(item.number + 100, item.key ? 5 : 1, film.samples[item.index].bytes.length - 4, r)}), cut = film.samples[60].offset + 9;
+  assert.equal(other.file.length, film.file.length);
+  const moved = await matroska(t, film, {options:{origin:{address:n => '/media?id=' + (n ? 2 : 1), body:n => n > 1 ? other.file : film.file, breakAt:cut, always:true}}}), one = moved.arm();
+  assert.equal((await read(moved.address, '0-')).length, film.file.length);
+  for (const number of [30, 50, 80]) assert.equal(await moved.page.ask(one, frameTime(number)), 'null');
+  // The same address again: the arm is over, the next one gets what is read from the start.
+  const broken = await matroska(t, film, {options:{origin:{breakAt:cut, always:true}}}), first = broken.arm();
+  assert.ok((await read(broken.address, '0-')).equals(film.file));
+  assert.equal(await broken.page.ask(first, frameTime(30)), 'null');
+  assert.ok(broken.service.log.some(entry => entry.reason === 'reset'));
+  const second = broken.arm();
+  await settle();
+  await read(broken.address, '0-');
+  assert.equal(await broken.page.ask(second, frameTime(80)), 80);
+});
+
+test('Matroska: a film resumed at a saved place plays from what was prepared and has no picture', async t => {
+  still(t);
+  const film = mkv({gops:50, gop:24, sizes:[4000, 900], seeks:[['1549a966', null], ['1654ae6b', null], ['1c53bb6b', null]]}), all = [];
+  for (const keep of [false, true]) {
+    const source = await origin(t, film), relay = await openRelay(source.url, 'video/x-matroska', null, 'Velvo', {fastStart:true, warmSeconds:40}), log = {end:null};
+    t.after(() => relay.close());
+    const capture = keep ? relay.watch(options => createFrameCapture({...options, onEnd(reason) { log.end = reason; }})) : null, place = film.clusters.filter((at, i) => film.samples[i * 40].pts <= 40000).at(-1);
+    await until(() => source.ranges.length >= 3, 'what is prepared');
+    await sleep(30);
+    await read(relay.url, `0-${film.header + 3000}`);
+    assert.ok((await read(relay.url, `${place}-`)).equals(film.file.subarray(place)));
+    all.push(JSON.stringify(source.ranges));
+    if (capture) for (const at of [1, 40.02, 41.02]) assert.equal(capture.take(at).reason, 'missing');
+    if (capture) assert.deepEqual([log.end, capture.stats().memory <= 1048576], [null, true]);
+  }
+  assert.equal(all[0], all[1]);
+});
+
 test('one watcher at a time, and one that cannot be reset disturbs nothing', async t => {
   const film = movie({gops:2, gop:24}), source = await origin(t, film), relay = await openRelay(source.url, 'video/mp4', null, 'Velvo', {fastStart:true});
   t.after(() => relay.close());
@@ -1680,6 +1830,6 @@ test('only the player asks for it, never browsing, and none of it stores, sends 
   assert.equal(read('js/player.js').match(/relayFrame\.arm\(/g).length, 2);
   const client = fs.readFileSync('app/js/relay-frame.js', 'utf8');
   assert.doesNotMatch(client, /localStorage|sessionStorage|indexedDB|XMLHttpRequest|fetch\(|sendBeacon|console|A\.log|querySelector|<video|captureStream/);
-  for (const name of ['avc-track', 'frame-capture', 'frame-session']) assert.doesNotMatch(fs.readFileSync(`service/${name}.js`, 'utf8'), /console|require\('(?:node:)?(?:https?|fs|net|child_process)'\)|speech-capture/);
+  for (const name of ['avc-track', 'avc-mkv', 'frame-capture', 'frame-session', 'mp4-late-index']) assert.doesNotMatch(fs.readFileSync(`service/${name}.js`, 'utf8'), /console|require\('(?:node:)?(?:https?|fs|net|child_process)'\)|speech-capture/);
   assert.doesNotMatch(fs.readFileSync('service/index.js', 'utf8'), /speech/i);
 });

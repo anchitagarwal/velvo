@@ -6,6 +6,8 @@
 // 127.0.0.1 a fixture may reach: servers it started itself. Chrome connects to
 // nothing else, any other port on this machine included, and counts it as
 // external. Requests to these ports and the bytes they bring are counted.
+// opaque: local pages say that their origin is null, as on the TV, which is
+// what the relay answers to. Otherwise Chrome names them file://.
 const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,7 +17,7 @@ const CANDIDATES = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Co
   '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].filter(Boolean);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function launch({width = 1920, height = 1080, loopback = []} = {}) {
+async function launch({width = 1920, height = 1080, loopback = [], opaque = false} = {}) {
   if (!Array.isArray(loopback) || !loopback.every(port => Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('loopback takes port numbers.');
   const executable = CANDIDATES.find(candidate => fs.existsSync(candidate));
   if (!executable) throw new Error('Chrome was not found. Set CHROME_PATH.');
@@ -23,7 +25,7 @@ async function launch({width = 1920, height = 1080, loopback = []} = {}) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'velvo-fixture-'));
   const child = spawn(executable, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
     '--remote-debugging-port=0', '--user-data-dir=' + profile, `--window-size=${width},${height}`, '--force-device-scale-factor=1',
-    '--allow-file-access-from-files', '--host-resolver-rules=' + loopback.map(port => `MAP 127.0.0.1:${port} 127.0.0.1:${port}, `).join('') + 'MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9',
+    ...(opaque ? [] : ['--allow-file-access-from-files']), '--host-resolver-rules=' + loopback.map(port => `MAP 127.0.0.1:${port} 127.0.0.1:${port}, `).join('') + 'MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9',
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions',
     '--disable-default-apps', '--no-pings', 'about:blank'], {stdio: 'ignore'});
   const portFile = path.join(profile, 'DevToolsActivePort');

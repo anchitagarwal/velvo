@@ -54,19 +54,22 @@
   };
 
   // What the player would do around it. load counts loads of the source.
-  var load = 0, session = null, close = null, source = null, stalls = 0, shown = null, callbacks = {extra: 0};
+  var load = 0, follows = false, session = null, close = null, source = null, stalls = 0, shown = null, callbacks = {extra: 0};
   function watchFrames() { video.requestVideoFrameCallback(function (now, meta) { shown = meta.mediaTime; watchFrames(); }); }
   watchFrames();
   video.addEventListener('playing', function () { video.addEventListener('waiting', function () { if (!video.ended && !video.seeking) stalls++; }); }, {once: true});
-  window.__arm = function () {
+  // follow: as the player does for a seek, the one before is handed over. With
+  // the option of that name for __open also after a break.
+  window.__arm = function (follow) {
     var mine = load;
-    session = A.relayFrame.arm(source, function () { return mine === load; });
+    session = A.relayFrame.arm(source, function () { return mine === load; }, function (reason) { if (follows && reason === 'reset') window.__arm(true); }, follow ? session : null);
     return !!session;
   };
-  // options: keep (from the first byte), arm (at once), resumeAt, warm
+  // options: keep (from the first byte), arm (at once), resumeAt, follow (a new session before the seek there), warm
   window.__open = function (url, options) {
     var mine = ++load;
-    if (options.resumeAt) video.addEventListener('loadedmetadata', function () { video.currentTime = options.resumeAt; }, {once: true});
+    follows = !!options.follow;
+    if (options.resumeAt) video.addEventListener('loadedmetadata', function () { if (options.follow) window.__arm(true); video.currentTime = options.resumeAt; }, {once: true});
     return new Promise(function (resolve) {
       close = A.openVodRelay(url, options.container || 'mp4', function (address, hit) {
         if (mine !== load) return;

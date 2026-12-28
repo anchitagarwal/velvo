@@ -5,7 +5,7 @@ const http = require('http');
 const https = require('https');
 const {randomBytes} = require('crypto');
 const {once} = require('events');
-const {startupIndex} = require('./mp4-startup');
+const {startupIndex, boxWalk, openingWalk, passedUnseen} = require('./mp4-startup');
 const {resumeOffset, resumeKeyframe} = require('./mp4-resume');
 const {mkvInfo, mkvOffset, mkvSubtitleTimes} = require('./mkv-resume');
 
@@ -156,8 +156,38 @@ function sameResource(media, part) {
   if (!media.mixed && (part.location.href !== media.location.href || part.etag !== media.etag)) {
     media.mixed = true;
     interrupted(media, 'resource');
+    forgetLate(media);
   }
   return part;
+}
+
+// The index of an MP4 that was opened without it, put together from what is
+// read through this relay anyway (mp4-late-index.js). Only a watcher that asks
+// for it brings it about, and it outlives that watcher, for the next one: the
+// player reads an index once. frame-session.js decides until when.
+//
+// What is known of the boxes (roots) stays with the relay, and so does the
+// reason if the file was ever refused. If a read contradicts an earlier one,
+// the watcher ends at once, and there is never another picture from here.
+function lateIndex(media) {
+  if (!media.late) media.late = require('./mp4-late-index').createLateIndex(rootsOf(media), () => interrupted(media, 'conflict'));
+  return media.late;
+}
+function rootsOf(media) {
+  if (!media.roots) media.roots = boxWalk(media.total);
+  return media.roots;
+}
+// Bytes of an MP4 that was opened without its index went to the player or, if
+// not native, to the app. While no index is put together, those of the player
+// decide whether one ever may be (passedUnseen). The app's do not: the player
+// never saw them.
+function passedBy(media, from, bytes, native) {
+  if (media.late) media.late.add(from, bytes);
+  else if (native && media.regular) passedUnseen(rootsOf(media), from, bytes);
+}
+function forgetLate(media) {
+  if (media.late) media.late.stop();
+  media.late = null;
 }
 
 // Whether all bytes here, the index included, are one copy of one resource.
@@ -770,6 +800,9 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         if (reportResume && onResume) { onResume(); reportResume = false; }
         const flushed = write(bytes);
         settleHit();
+        // This keeps no media. Before anything is waited for, and before the
+        // watcher sees these bytes.
+        passedBy(media, from, bytes, state.native);
         if (!flushed) await drain(from);
         sent(from, next, true);
         observe(from, bytes);
@@ -915,6 +948,8 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
             boxSize < (extended ? 24 : 16) || boxSize > media.total) {
           throw new Error('Not a front-indexed MP4 or Matroska file');
         }
+        // Where its parts lie, as far as this shows. No media.
+        media.roots = openingWalk(media.total, prefix);
       }
       if (probe.closed) throw new Error('Relay closed during setup');
       if (media.index && !media.index.hit && media.index.next === size && media.last >= size) {
@@ -926,6 +961,8 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   } finally {
     if (!media.initial) media.response.destroy();
   }
+  // An MP4 without its index at hand. Only for these is any of it looked at.
+  media.regular = type === 'video/mp4' && !media.index;
   media.onHit = probe.onHit;
   media.resumeAt = type === 'video/mp4' && Number.isFinite(probe.warmSeconds) && probe.warmSeconds > 30 ? probe.warmSeconds : 0;
   media.onInvalidResume = probe.onInvalidResume;
@@ -1075,7 +1112,8 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       let capture = null, sound = false;
       try {
         capture = create({container:mp4 ? 'mp4' : 'mkv', header:whole ? index.bytes : null, total:media.total, single:oneCopy(media),
-          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4), index:() => heldIndex(media, mp4), detach:() => unwatch(media, watcher)});
+          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4), index:() => heldIndex(media, mp4), detach:() => unwatch(media, watcher),
+          late:() => media.regular ? lateIndex(media) : null});
         // Looking at what it returned may throw as well.
         sound = !!capture && typeof capture.observe === 'function' && !watcher.over;
       } catch (_) { /* refused below */ }
@@ -1087,9 +1125,12 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       try { if (capture) capture.stop(); } catch (_) { /* it was never installed */ }
       return null;
     },
+    // No one may use the index that was put together for a watcher any more.
+    forgetIndex() { forgetLate(media); },
     close() {
       probe.closed = true;
       if (media.watcher) unwatch(media, media.watcher);
+      forgetLate(media);
       discardInitial(media);
       cancelAhead(media);
       if (media.tail) {

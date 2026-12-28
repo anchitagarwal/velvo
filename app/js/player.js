@@ -2774,7 +2774,7 @@
   // that this very playback receives, with all it belongs to. There is one only
   // with the viewer's permission for that (A.sceneFacts.keeps), from a relay
   // whose file can give pictures (P.framesRelay), and it starts over with
-  // nothing after each seek. Playback never waits for any of it.
+  // no video after each seek. Playback never waits for any of it.
   var FRAMES_RESETS = 20; // new sessions after broken connections, for one relay
 
   // The permission in force, or null if there is none or the title is one the
@@ -2826,8 +2826,19 @@
   }
 
   // Ends what there is and starts anew where that is permitted and possible.
+  // While the same permission goes on for the same playback, the new session
+  // follows the one there was (before, in relay-frame.js).
   function startFrames() {
+    var last = P.frames, before = null;
+    if (last && last.session && last.v === P.v && last.request === P.loadRequest && last.relay === P.relayUrl && last.creds === A.creds &&
+        last.profile === A.profileId && last.allowed === framesAllowed()) {
+      before = last.session;
+      last.session = null;
+    }
     stopFrames();
+    try { beginFrames(before); } finally { if (before) before.stop(); }
+  }
+  function beginFrames(before) {
     if (!P.framesRelay || !P.usingRelay || P.leaving || P.suspended || P.recovery || P.v.error || !owned()) return;
     var allowed = framesAllowed();
     if (!allowed) return;
@@ -2840,7 +2851,7 @@
         // Another refusal would be the same for this relay.
         if (reason !== 'reset' || ++P.framesResets > FRAMES_RESETS) P.framesRelay = false;
         startFrames();
-      });
+      }, before);
     } catch (e) { /* playback goes on without */ }
     if (!kept.session) stopFrames();
   }
@@ -2848,8 +2859,8 @@
   // The relay is there and the player does not know its address yet. asked:
   // the service was told at the opening to keep video. If that is not
   // permitted any more, it is taken over and ended.
-  function openFrames(kind, frontIndexed, asked) {
-    P.framesRelay = kind === 'mp4' && frontIndexed !== false;
+  function openFrames(kind, asked) {
+    P.framesRelay = kind === 'mp4' || kind === 'mkv';
     P.framesResets = 0;
     startFrames();
     if (!asked || P.frames) return;
@@ -3280,13 +3291,13 @@
       return false;
     }
     var keeping = false; // whether the relay was asked to keep video from its opening on
-    function startVideo(relayUrl, hit, kind, frontIndexed) {
+    function startVideo(relayUrl, hit, kind) {
       if (!current()) return;
       P.usingRelay = !!relayUrl;
       P.relayUrl = relayUrl || null;
       if (P.stopStats && P.stopStats.sourceAttached) P.stopStats.sourceAttached(!!relayUrl);
       if (relayUrl) A.log('VOD relay active');
-      if (relayUrl) openFrames(kind, frontIndexed, keeping);
+      if (relayUrl) openFrames(kind, keeping);
       P.v.src = relayUrl || url;
       P.startingMedia = false;
       P.v.load();
@@ -3301,7 +3312,7 @@
       if (!P.scrub || !P.scrub.pending()) abandonInvalidResume();
     }
     function openRelay(container, onReady, fastStart) {
-      keeping = container === 'mp4' && !!framesAllowed();
+      keeping = (container === 'mp4' || container === 'mkv') && !!framesAllowed();
       var close = A.openVodRelay(url, container, onReady, fastStart, resumeAt, invalidResume, keeping);
       if (request === P.loadRequest) P.closeRelay = close;
       else if (close) close();
@@ -3325,7 +3336,7 @@
             else if (hit && A.peekProbe(url) && A.peekProbe(url).frontIndex) scan(null, true);
             else scan(P.usingRelay ? localUrl : url, false, kind, frontIndexed);
           };
-          startVideo(localUrl, hit, kind, frontIndexed);
+          startVideo(localUrl, hit, kind);
         }, true);
         return true;
       };
