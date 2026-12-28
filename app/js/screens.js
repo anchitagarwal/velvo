@@ -2063,6 +2063,7 @@
       if ((k === A.KEY.BACK || k === A.KEY.ESC) && sheetClose) { sheetClose(); return true; }
       return false;
     },
+    leave: function (entry) { if (entry.stopPairing) entry.stopPairing(); },
     render: function (el, p, entry) {
       entry.state = entry.state || { tab: 'lang' };
       el.innerHTML = '<div class="side"><h2 class="t-l">Ayarlar</h2><div class="menu" style="padding-top:10px"></div></div>' +
@@ -2070,7 +2071,107 @@
         '<h2 class="t-l ttl" style="margin:0 0 30px 30px"></h2><div class="panel"></div></div></div>';
       var menu = A.$('.menu', el), panel = A.$('.panel', el), ttl = A.$('.ttl', el), vt = A.$('.vs .vtrack', el);
       var tabs = [['profile', 'Profil'], ['lang', 'Dil ve altyazı'], ['subs', 'Altyazı görünümü'], ['home', 'Ana sayfa'],
-        ['ratings', 'Film puanları'], ['account', 'IPTV hesabı'], ['about', 'Hakkında']];
+        ['ratings', 'Film puanları']].concat(A.sceneFacts ? [['facts', 'Sahne bilgisi']] : [], [['account', 'IPTV hesabı'], ['about', 'Hakkında']]);
+
+      // Pairing with the Mac that finds scene facts, for this TV, and what
+      // may go to the cloud from there, for this profile. A pairing that is
+      // left before it is done stores nothing.
+      var pairing = null;
+      function stopPairing() { if (pairing) pairing(); pairing = null; }
+      entry.stopPairing = stopPairing;
+      function drawFacts(focusKey) {
+        var S = A.sceneFacts, mac = S.companion(), disclosure = mac && mac.disclosure;
+        stopPairing();
+        panel.innerHTML = '';
+        panel.appendChild(h('p', 'empty', 'Duraklatılan film ya da bölüm için birkaç kaynaklı bilgi gösterir. Kendi Mac\'inde çalışan ayrı bir hizmet gerekir. Kurulum: companion/scene-facts/README.md'));
+        if (!S.supported()) { panel.appendChild(h('p', 'empty', S.problem('unsupported'))); return; }
+        panel.appendChild(h('p', 'empty', 'Bağlantı şifrelidir ve yalnızca Mac geçerli bir sertifika gösterirse kurulur. Sertifika yoksa bu özellik kullanılamaz.'));
+        var form = h('div', 'ratings-form'), status = h('p', 'dim nt');
+        status.setAttribute('role', 'status');
+        status.textContent = mac ? A.t('Eşleştirilen Mac:') + ' ' + mac.name + ' · ' + mac.address : A.t('Mac eşleştirilmedi');
+        form.appendChild(status);
+        function field(label, key, length) {
+          var input = h('input', 'sub-api-input');
+          input.type = 'text';
+          input.setAttribute('inputmode', key === 'facts-code' ? 'numeric' : key === 'facts-address' ? 'decimal' : 'text');
+          input.setAttribute('autocapitalize', 'off');
+          input.setAttribute('spellcheck', 'false');
+          input.setAttribute('autocomplete', 'off');
+          input.setAttribute('maxlength', length);
+          input.setAttribute('aria-label', A.t(label));
+          form.appendChild(h('label', '', esc(label)));
+          form.appendChild(A.fc(input, key));
+          return input;
+        }
+        // The focus of the page follows the remote, as screen readers need. Not
+        // on the text fields: there it would open the keyboard before OK.
+        function action(node) { node.setAttribute('role', 'button'); return S.reachable(node); }
+        if (mac) {
+          form.appendChild(action(btn('', 'Eşleştirmeyi kaldır', 'facts-unpair', function () { S.unpair(); drawFacts('facts-address'); })));
+        } else {
+          var address = field('Mac adresi', 'facts-address', '21'), name = field('Sertifikadaki ad', 'facts-name', '253');
+          var ca = field('Kendi CA sertifikan (base64), genel sertifikada boş', 'facts-ca', '8192'), read = h('p', 'dim nt'), code = field('Mac\'te görünen 8 haneli kod', 'facts-code', '9');
+          // For comparing a long value with what the Mac printed. The value
+          // can also be set by developer tools, which announces nothing, so
+          // it is read again on the way to the button.
+          var describe = function () {
+            var value = S.parseCa(ca.value);
+            read.textContent = value === '' ? '' : value === null ? A.t('Bu, tek bir CA sertifikası değil.') : A.t('Karakter:') + ' ' + value.length + ' · ' + A.t('Son 8:') + ' ' + value.slice(-8);
+          };
+          form.insertBefore(read, ca.nextSibling);
+          ca.addEventListener('input', describe, false);
+          ca.addEventListener('blur', describe, false);
+          var go = action(btn('', 'Eşleştir', 'facts-pair', function () {
+            if (pairing) return;
+            describe();
+            status.textContent = A.t('Eşleştiriliyor…');
+            var answered = false, cancel = S.pair({address: address.value, name: name.value, ca: ca.value, code: code.value}, function (error) {
+              answered = true;
+              pairing = null;
+              if (!A.alive(entry) || !panel.contains(form)) return;
+              if (!error) { A.toast('Eşleştirildi'); drawFacts('facts-research'); return; }
+              status.textContent = A.t({address: 'Ev ağındaki bir adres yaz, ör. 192.168.1.20', name: 'Sertifikadaki adı yaz, ör. mac.home.arpa', ca: 'Bu, tek bir CA sertifikası değil.',
+                code: 'Kod yanlış ya da süresi dolmuş.', certificate: 'Mac\'in sertifikası doğrulanamadı. Adı, CA\'yı ve süresini denetle.'}[error] || S.problem(error));
+            });
+            if (!answered) pairing = cancel;
+          }, 'acc')), focus = go.onfocusx;
+          go.onfocusx = function () { describe(); focus(); };
+          form.appendChild(go);
+        }
+        panel.appendChild(form);
+        if (mac && !disclosure) panel.appendChild(h('p', 'empty', 'Web araması Mac\'te kapalı. Yalnızca Mac notları kullanılır.'));
+        if (disclosure) {
+          var now = function () { return S.consent(mac) || {research: false, frame: false, dialogue: false, keep: false}; };
+          var allow = function (name, key) {
+            return function (on) {
+              var next = now();
+              next[name] = on;
+              if (!S.saveConsent(mac, next)) { drawFacts('facts-research'); return; }
+              if (name === 'research' || name === 'frame' && S.canKeep(mac)) drawFacts(key); // others depend on it
+            };
+          };
+          var permission = function (label, hint, name, key) {
+            var save = allow(name, key), row = toggleRow(label, hint, function () { return now()[name]; }, function (on) { save(on); mark(); }, key);
+            function mark() { row.setAttribute('aria-checked', String(!!now()[name])); }
+            row.classList.add('tall');
+            row.setAttribute('role', 'switch');
+            row.setAttribute('aria-label', A.t(label) + '. ' + hint);
+            mark();
+            S.reachable(row);
+            panel.appendChild(row);
+          };
+          panel.appendChild(h('div', 'ph2', 'Bu profil için izinler'));
+          permission('Web araması', A.t('Yapımın adı, yılı, IMDb numarası ve bölümü Mac\'ine gider. Mac adı, yılı, bölümü ve sahneden tanınan bir sözcüğü şu hizmette arar:') + ' ' + disclosure.search,
+            'research', 'facts-research');
+          if (now().research) {
+            permission('Altyazı satırları', A.t('En çok iki satır Mac\'ine gider ve orada kalır. Yalnızca "köprü" gibi tek bir sözcük aranabilir.'), 'dialogue', 'facts-dialogue');
+            if (disclosure.analysis) permission('Sahne görüntüsü', A.t('Mac üzerinden şuna gönderilir:') + ' ' + disclosure.analysis + '. ' + A.t('Bu TV\'de okunamayabilir. Saklanmaz.'),
+              'frame', 'facts-frame');
+            if (now().frame && S.canKeep(mac)) permission(S.KEEP, A.t(S.KEEP_NOTE), 'keep', 'facts-keep');
+          }
+        }
+        if (focusKey) F.set(F.byKey(focusKey) || F.byKey('facts-unpair') || F.byKey('facts-address'));
+      }
 
       function saveRows(rows) {
         A.prefs.homeRows = rows.map(function (r) { return { type: r.type, id: r.cat.id }; });
@@ -2130,6 +2231,7 @@
       }
 
       function show(tab) {
+        stopPairing();
         entry.state.tab = tab;
         A.$$('.cat', menu).forEach(function (x) { x.classList.toggle('on', x.getAttribute('data-t') === tab); });
         panel.innerHTML = '';
@@ -2219,6 +2321,9 @@
             showStatus();
           }));
           panel.appendChild(form);
+        } else if (tab === 'facts') {
+          ttl.textContent = 'Sahne bilgisi';
+          drawFacts();
         } else if (tab === 'account') {
           ttl.textContent = 'IPTV hesabı';
           var mask = new Array(Math.min(12, (A.creds.pass || '').length) + 1).join('•');

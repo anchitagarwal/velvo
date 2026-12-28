@@ -10,12 +10,12 @@ It answers one question. When a video has no built-in subtitles to compare with,
 |---|---|
 | `service/aac-track.js` | Finds the sole audio track from index bytes the relay already holds, or names the reason it will not |
 | `service/speech-capture.js` | Rebuilds whole AAC frames, with their times, from bytes that native playback received |
-| `service/vod-relay.js` | `relay.watch(create)` installs one capture at a time and isolates playback from it. Only tests and tools call it |
+| `service/vod-relay.js` | `relay.watch(create)` installs one capture at a time and isolates playback from it. For speech only tests and tools call it. The paused picture (`docs/relay-frame.md`), which works only with a permission that is off by default, uses the same single place |
 | `service/mp4-startup.js` | Notes where the media data after an index begins and ends, two numbers and no bytes, when its header arrives with the index |
 | `app/js/speech-activity.js` | Decodes a window with WebCodecs and reduces it to one byte per frame: speech or not |
 | `app/js/speech-sync.js` | `estimate`, `find` and `fallback` |
 
-No route, Luna message or option starts a capture. There is no transport from the service to the app. The browser fixture supplies its own.
+No route, Luna message or option starts a speech capture. There is no transport from the service to the app. The browser fixture supplies its own.
 
 ## What is accepted
 

@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Offline fixture for scene facts in the player. It runs the real app scripts on a video element with a simulated clock. The page reaches no network. Requests to the app's own service are taken by run-scene-facts.cjs. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo scene facts fixture</title>
+<link rel="stylesheet" href="../../app/css/app.css">
+</head>
+<body>
+<div id="screens"></div>
+<nav id="rail" class="rail-zone hidden"></nav>
+<div id="toast" class="toast"></div>
+<script>
+window.FIXTURE = {
+  seed: {
+    iptv_creds: {type: 'xtream', base: 'http://fixture.invalid', user: 'fixture', pass: 'fixture'},
+    sahne_profiles: [{id: 'p1', name: 'Fixture', color: 0}],
+    sahne_active: 'p1',
+    sahne_prefs_p1: {uiLang: /lang=tr/.test(location.search) ? 'tr' : 'en', sub: 'en', audio: 'en'}
+  },
+  api: function () { return []; }
+};
+</script>
+<script src="offline-env.js"></script>
+<script>
+// Stands in for the system library: run-scene-facts.cjs takes the requests to
+// the app's own service from here and gives them to the real one.
+(function () {
+  'use strict';
+  var waiting = {}, last = 0;
+  window.__luna = {
+    sent: [], canceled: [],
+    answer: function (id, result) { var one = waiting[id]; if (one) (result.returnValue ? one.onSuccess : one.onFailure)(result); }
+  };
+  window.webOS = {service: {request: function (uri, options) {
+    var id = ++last;
+    waiting[id] = options;
+    window.__luna.sent.push({id: id, uri: uri, method: options.method, subscribe: options.subscribe, parameters: options.parameters});
+    return {cancel: function () { delete waiting[id]; window.__luna.canceled.push(id); }};
+  }}};
+}());
+</script>
+<script src="../../app/js/core.js"></script>
+<script src="../../app/js/i18n.js"></script>
+<script src="../../app/js/mp4.js"></script>
+<script src="../../app/js/mkv-subtitles.js"></script>
+<script src="../../app/js/subtitle-overlay.js"></script>
+<script src="../../app/js/subtitle-sync.js"></script>
+<script src="../../app/js/subtitle-timing.js"></script>
+<script src="../../app/js/subtitle-picker.js"></script>
+<script src="../../app/js/external-subtitles.js"></script>
+<script src="../../app/js/scrub.js"></script>
+<script src="../../app/js/relay-frame.js"></script>
+<script src="../../app/js/scene-facts.js"></script>
+<script src="../../app/js/player.js"></script>
+<script src="../../app/js/discovery.js"></script>
+<script src="../../app/js/screens.js"></script>
+<script>
+(function () {
+  'use strict';
+  var A = App, episode = {id: 11, ext: 'mp4', season: 1, num: 1, title: 'One'};
+  var item = {kind: 'movie', id: 1, title: 'Glass Harbor', year: '2031', imdbId: 'tt9900001', ext: 'mp4'};
+  function stamp(s) { return new Date(s * 1000).toISOString().slice(11, 19) + ',000'; }
+  A.externalSubtitle.save(item, {language: 'en', release: 'fixture'}, '1\n' + stamp(596) + ' --> ' + stamp(605) + '\nWe can see the old lighthouse from here,\nwhere the water turns.');
+  A.luna = function (uri, params, cb) { if (cb) cb(null, {}); };
+  A.probe = function (url, ext, cb) { setTimeout(function () { cb({status: 'tamam', audio: [], container: 'mp4', subs: []}); }, 0); return function () {}; };
+  window.__play = function () {
+    A.router.go('player', {item: item, queue: /queue/.test(location.search) ? [episode, {id: 12, ext: 'mp4', season: 1, num: 2, title: 'Two'}] : null});
+    var v = document.querySelector('#video'), state = window.__video = {time: 600.5, paused: false, calls: []};
+    Object.defineProperties(v, {
+      currentTime: {get: function () { return state.time; }, set: function (t) { state.calls.push('seek'); state.time = t; }},
+      duration: {value: 7200}, readyState: {value: 4}, seeking: {value: false}, error: {value: null}, paused: {get: function () { return state.paused; }}
+    });
+    v.mediaId = 'fixture';
+    v.play = function () { state.calls.push('play'); state.paused = false; v.dispatchEvent(new Event('play')); v.dispatchEvent(new Event('playing')); };
+    v.pause = function () { state.calls.push('pause'); if (!state.paused) { state.paused = true; v.dispatchEvent(new Event('pause')); } };
+    v.style.background = 'linear-gradient(#1b2a44, #8f6a6a 55%, #101a28)';
+    setTimeout(function () { v.dispatchEvent(new Event('loadedmetadata')); v.dispatchEvent(new Event('playing')); state.calls = []; window.__ready = true; }, 50);
+  };
+  A.screens.before = {render: function (el) { el.appendChild(A.fc(A.h('div', 'btn', 'Before'), 'before-1', function () {})); }};
+  A.router.root('settings');
+  window.__loaded = true;
+}());
+</script>
+</body>
+</html>

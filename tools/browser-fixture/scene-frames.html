@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Offline fixture for the picture of scene facts: the whole app with a real video element and real WebCodecs. The TV's message bus is replaced by run-scene-frames.cjs, which has the real service and an invented Mac. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Velvo scene picture fixture</title>
+<link rel="stylesheet" href="../../app/css/app.css">
+</head>
+<body>
+<div id="screens"></div>
+<nav id="rail" class="rail-zone hidden"></nav>
+<div id="toast" class="toast"></div>
+<script>
+window.FIXTURE = {
+  media: true,
+  seed: {
+    iptv_creds: {type: 'xtream', base: 'http://fixture.invalid', user: 'fixture', pass: 'fixture'},
+    sahne_profiles: [{id: 'p1', name: 'Fixture', color: 0}],
+    sahne_active: 'p1',
+    sahne_prefs_p1: {uiLang: 'en', sub: 'en', audio: 'en'}
+  },
+  api: function () { return []; }
+};
+window.__fetch = window.fetch.bind(window);
+</script>
+<script src="offline-env.js"></script>
+<script>
+(function () {
+  'use strict';
+  var bridges = {}, count = 0, harness = null, queue = Promise.resolve(), play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function () { this.muted = true; return play.call(this); }; // or Chrome wants a click first
+  // Messages leave in the order they were made, as on the bus.
+  function post(what, body) {
+    queue = queue.then(function () { return window.__fetch(harness + what, {method: 'POST', body: JSON.stringify(body)}); }).catch(function () {});
+  }
+  window.PalmServiceBridge = function () { this.token = ++count; };
+  window.PalmServiceBridge.prototype = {
+    call: function (uri, text) {
+      bridges[this.token] = this;
+      post('/call', {token: this.token, method: uri.replace(/^.*\/([^\/]+)$/, '$1'), payload: JSON.parse(text)});
+    },
+    cancel: function () { if (bridges[this.token]) { delete bridges[this.token]; post('/cancel', {token: this.token}); } }
+  };
+  window.__connect = function (address) {
+    harness = address;
+    return window.__fetch(harness + '/events').then(function (response) {
+      var reader = response.body.getReader(), text = '', decode = new TextDecoder();
+      (function next() {
+        reader.read().then(function (part) {
+          if (part.done) return;
+          text += decode.decode(part.value, {stream: true});
+          var lines = text.split('\n');
+          text = lines.pop();
+          lines.forEach(function (line) { var event = JSON.parse(line), bridge = bridges[event.token]; if (bridge) bridge.onservicecallback(JSON.stringify(event.reply)); });
+          next();
+        }, function () {});
+      }());
+      return true;
+    });
+  };
+}());
+</script>
+<script src="../../app/lib/webOSTV.js"></script>
+<script src="../../app/js/core.js"></script>
+<script src="../../app/js/i18n.js"></script>
+<script src="../../app/js/mp4.js"></script>
+<script src="../../app/js/mkv-subtitles.js"></script>
+<script src="../../app/js/subtitle-overlay.js"></script>
+<script src="../../app/js/subtitle-sync.js"></script>
+<script src="../../app/js/subtitle-timing.js"></script>
+<script src="../../app/js/subtitle-picker.js"></script>
+<script src="../../app/js/external-subtitles.js"></script>
+<script src="../../app/js/vod-relay.js"></script>
+<script src="../../app/js/scrub.js"></script>
+<script src="../../app/js/relay-frame.js"></script>
+<script src="../../app/js/scene-facts.js"></script>
+<script src="../../app/js/player.js"></script>
+<script src="../../app/js/discovery.js"></script>
+<script src="../../app/js/screens.js"></script>
+<script>
+(function () {
+  'use strict';
+  var A = App, stalls = 0;
+  A.luna = function (uri, params, cb) { if (cb) cb(null, {}); };
+  A.probe = function (url, ext, cb, prepare) {
+    if (!prepare(ext, function () {})) setTimeout(function () { cb({status: 'yok', audio: [], subs: []}); }, 0);
+    return function () {};
+  };
+  A.screens.before = {render: function (el) { el.appendChild(A.fc(A.h('div', 'btn', 'Before'), 'before-1', function () {})); }};
+  A.router.root('before');
+  // Plays a clip with what the viewer permitted for a paired Mac.
+  window.__start = function (url, mac, keep) {
+    A.store.set('velvo_scene_companion', mac);
+    A.sceneFacts.saveConsent(A.sceneFacts.companion(), {research: true, frame: true, keep: keep});
+    A.streamUrl = function () { return url; };
+    A.router.go('player', {item: {kind: 'movie', id: 1, title: 'Glass Harbor', year: '2031', imdbId: 'tt9900001', ext: 'mp4'}});
+    window.__v = document.querySelector('#video');
+    __v.addEventListener('playing', function () { __v.addEventListener('waiting', function () { if (!__v.ended && !__v.seeking) stalls++; }); }, {once: true});
+  };
+  window.__reached = function (time) { return __v.currentTime >= time && !__v.seeking && !__v.paused && __v.readyState >= 3; };
+  window.__state = function () {
+    var panel = document.querySelector('.facts-panel');
+    return {time: __v.currentTime, paused: __v.paused, stalls: stalls, dropped: __v.getVideoPlaybackQuality().droppedVideoFrames, error: __v.error && __v.error.code,
+      panel: panel && panel.getAttribute('data-state'), text: panel && panel.textContent};
+  };
+  window.__ready = true;
+}());
+</script>
+</body>
+</html>

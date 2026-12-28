@@ -7,6 +7,8 @@ const {openRelay} = require('./vod-relay');
 const service = new Service(pkg.name);
 // Keep the bounded in-memory index available for a short retry on the TV.
 if (service.activityManager) service.activityManager.idleTimeout = 90;
+// Scene facts, a request to the viewer's own Mac. Loaded on first use.
+service.register('sceneFacts', message => require('./scene-facts').handle(message), message => require('./scene-facts').cancel(message));
 const types = {mkv: 'video/x-matroska', mp4: 'video/mp4'};
 const MILESTONES = ['indexDemand', 'indexFillStart', 'indexFilled', 'resumeDemand', 'resumeAccepted', 'preparedEnd', 'preparedStall',
   'indexServeStart', 'indexServed', 'refillDemand', 'refillStart', 'refillFirstByte'];
@@ -19,7 +21,12 @@ const DELIVERY = {
   refill: ['crossed', 'gapMs', 'startMs', 'responseMs', 'firstByteMs', 'windowMs', 'bytes', 'requests',
     'waitMs', 'maxWaitMs', 'responseWaitMs', 'drainMs', 'waiting', 'draining', 'complete', 'failed', 'canceled', 'windowElapsed']
 };
+const APP = 'io.github.ftanborn.velvo';
 let current;
+
+// One paused picture from video already delivered, for a viewer who opted in
+// (docs/relay-frame.md). Nothing of it is loaded or runs until the app asks.
+const pictures = () => require('./frame-session');
 
 function mp4Diagnostics(relay, response) {
   if (relay.container !== 'mp4') return;
@@ -40,7 +47,7 @@ function close(session) {
 
 service.register('open', async message => {
   const {url, container, userAgent} = message.payload;
-  if (message.sender !== 'io.github.ftanborn.velvo' || !message.isSubscription ||
+  if (message.sender !== APP || !message.isSubscription ||
       typeof url !== 'string' || (container !== 'mkv' && container !== 'mp4')) {
     message.respond({returnValue: false, errorText: 'Relay request denied'});
     return;
@@ -76,6 +83,8 @@ service.register('open', async message => {
     }, typeof userAgent === 'string' && /^[ -~]{1,256}$/.test(userAgent) ? userAgent : 'Velvo', session.probe);
     if (session !== current) { relay.close(); return; }
     session.relay = relay;
+    // Before the app learns the address, so that not a byte goes by unseen.
+    if (message.payload.frames === true) try { pictures().attach(session); } catch (_) { /* playback goes on without */ }
     const response = {returnValue: true, url: relay.url, cacheHit: relay.cacheHit, container: relay.container, frontIndexed: relay.frontIndexed};
     mp4Diagnostics(relay, response);
     message.respond(response);
@@ -90,4 +99,26 @@ service.register('open', async message => {
   if (!current || current.token !== message.uniqueToken) return;
   close(current);
   current = null;
+});
+
+// Only the app, and only for the relay it has open: it has to name its
+// address. Canceling the subscription ends the arm.
+service.register('frames', message => {
+  const {relay} = message.payload || {};
+  if (message.sender !== APP || !message.isSubscription || !current || !current.relay ||
+      typeof relay !== 'string' || relay !== current.relay.url) {
+    message.respond({returnValue: false, errorText: 'Frame request denied'});
+    return;
+  }
+  pictures().arm(current, message);
+}, message => {
+  if (current && current.frames) pictures().disarm(current, message.uniqueToken);
+});
+
+service.register('frame', message => {
+  if (message.sender !== APP || !message.payload) {
+    message.respond({returnValue: false, errorText: 'Frame request denied'});
+    return;
+  }
+  pictures().frame(current, message);
 });

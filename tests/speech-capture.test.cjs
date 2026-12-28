@@ -851,7 +851,7 @@ test('the first check on the TV needs the service alone and yields numbers and f
   }
 });
 
-test('an MP4 without its whole index is refused, and the service offers no way to start watching', async t => {
+test('an MP4 without its whole index is refused, and the service offers no way to start listening', async t => {
   const units = frames(9000), file = mp4(units, {video:100}); // an index beyond the first 64 KiB is not
   const {relay} = await served(t, file, 'video/mp4');         // in memory until playback has read it
   let end = null;
@@ -861,6 +861,8 @@ test('an MP4 without its whole index is refused, and the service offers no way t
   if (held) assert.equal(end, 'no-index');
   const service = fs.readFileSync('service/index.js', 'utf8');
   assert.doesNotMatch(service, /watch|capture|speech/i);
+  // What the service can keep is video, for docs/relay-frame.md.
+  assert.doesNotMatch(fs.readFileSync('service/frame-session.js', 'utf8') + fs.readFileSync('service/frame-capture.js', 'utf8'), /speech-capture|readAudioTrack/);
   const parts = ['app/js/vod-relay.js', 'app/js/player.js', 'app/index.html'].map(name => fs.readFileSync(name, 'utf8')).join('');
   assert.doesNotMatch(parts, /speech/i);
 });

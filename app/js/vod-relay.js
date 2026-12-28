@@ -34,7 +34,7 @@
     return null;
   }
 
-  function open(url, container, onReady, fastStart, warmSeconds, onInvalidResume, onMilestone) {
+  function open(url, container, onReady, fastStart, warmSeconds, onInvalidResume, onMilestone, keepFrames) {
     if (!window.webOS || !window.webOS.service || (container !== 'mkv' && container !== 'mp4')) {
       onReady(null);
       return;
@@ -42,6 +42,8 @@
     // Stamp this subscription's request now. It is reported only with its
     // own ready result, so a timed-out or replaced attempt never contributes.
     var request, canceled = false, ready = false, requested = startupStamp();
+    var parameters = {url: url, container: container, userAgent: navigator.userAgent, fastStart: !!fastStart, warmSeconds: warmSeconds};
+    if (keepFrames === true) parameters.frames = true;
     var deadline = setTimeout(function () { fail(null, true); }, 6000);
     if (onMilestone) onMilestone('attempt', requested);
     function close() {
@@ -60,7 +62,7 @@
     }
     request = window.webOS.service.request('luna://io.github.ftanborn.velvo.stream', {
       method: 'open',
-      parameters: {url: url, container: container, userAgent: navigator.userAgent, fastStart: !!fastStart, warmSeconds: warmSeconds},
+      parameters: parameters,
       subscribe: true,
       onSuccess: function (result) {
         if (canceled) return;
@@ -231,7 +233,11 @@
     return function () { if (warm === job) close(); };
   };
 
-  A.openVodRelay = function (url, container, onReady, fastStart, resumeAt, onInvalidResume) {
+  // keepFrames: true only for a viewer who opted in to video being kept in
+  // memory for A.relayFrame (docs/relay-frame.md). The service then begins
+  // before the player can read. A relay prepared while browsing never has that
+  // wish, so there keeping starts with arm().
+  A.openVodRelay = function (url, container, onReady, fastStart, resumeAt, onInvalidResume, keepFrames) {
     var record = currentStartup(), claimed = !!(warm && warm.url === url && warm.resumeAt === resumeTarget(resumeAt));
     var close, canceled = false, retried = false, account = A.creds, profile = A.profileId;
     // A relay opened for an account or profile that is no longer active is
@@ -254,7 +260,7 @@
         claimed = false;
         if (close) close();
         A.log('VOD relay opening timed out; retrying');
-        close = open(url, container, ready, fastStart, resumeAt, onInvalidResume, milestone);
+        close = open(url, container, ready, fastStart, resumeAt, onInvalidResume, milestone, keepFrames);
         return;
       }
       // The browsing warm-up has no playback record until claimed. Attach
@@ -272,7 +278,7 @@
     if (claimed) close = warm.claim(ready, onInvalidResume, milestone);
     else {
       if (warm) warm.stop();
-      close = open(url, container, ready, fastStart, resumeAt || undefined, onInvalidResume, milestone);
+      close = open(url, container, ready, fastStart, resumeAt || undefined, onInvalidResume, milestone, keepFrames);
     }
     return stop;
   };

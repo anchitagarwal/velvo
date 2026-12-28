@@ -1,0 +1,127 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+'use strict';
+
+// Who may keep video and who gets a picture's data, for one open relay. The
+// methods in index.js have checked the sender and the relay before they come
+// here. See docs/relay-frame.md.
+//
+// An arm is one subscription. It owns one capture (frame-capture.js) and has
+// an id of its own, which every later request has to name. The newest arm
+// replaces the one before it, and ending an old one never touches the newer.
+// It also ends by itself, with its answer, once the origin broke off under
+// native playback. The app is told, and has to arm again to go on. That
+// message may be late, so the app asks once more when its picture is ready:
+// whether the picture still counts is decided here, by {confirm}.
+
+const {randomBytes} = require('crypto');
+const {createFrameCapture} = require('./frame-capture');
+
+const PART = 256 * 1024;              // bytes of video in one message, before base64
+const ANSWER_MS = 10000;              // how long an answer waits to be collected
+const CLAIM_MS = 15000;               // how long a capture from opening waits for its arm
+
+function tell(message, response) {
+  try { message.respond(Object.assign({returnValue:true}, response)); } catch (_) { /* the app is gone */ }
+}
+
+function install(session) {
+  const holder = {capture:null, reason:null, onEnd:null};
+  holder.capture = session.relay.watch(source => createFrameCapture(Object.assign({}, source, {
+    onEnd(reason) { holder.reason = reason; if (holder.onEnd) holder.onEnd(reason); }
+  })));
+  if (!holder.capture && !holder.reason) holder.reason = 'busy';
+  return holder;
+}
+
+// Starts keeping video before the app, and so the player, knows the relay's
+// address. Only for a session opened with that wish. Unclaimed, it ends.
+function attach(session) {
+  if (session.early || session.frames) return;
+  const holder = session.early = install(session);
+  if (holder.reason) return;
+  const timer = setTimeout(() => holder.capture.stop(), CLAIM_MS);
+  if (timer.unref) timer.unref();
+  holder.onEnd = () => clearTimeout(timer);
+  holder.claim = () => { clearTimeout(timer); holder.onEnd = null; };
+}
+
+function release(frames) {
+  if (!frames.answer) return;
+  clearTimeout(frames.answer.timer);
+  frames.answer = null;
+}
+
+function arm(session, message) {
+  if (session.frames) session.frames.holder.capture.stop(); // it is told that it ended
+  let holder = session.early;
+  session.early = null;
+  if (holder && !holder.reason) holder.claim();
+  else if (!holder || holder.reason === 'stopped' || holder.reason === 'reset') holder = install(session);
+  if (holder.reason) {
+    tell(message, {returnValue:false, errorText:'Frames unavailable', reason:holder.reason});
+    return;
+  }
+  const frames = session.frames = {token:message.uniqueToken, id:randomBytes(16).toString('hex'), holder, answer:null};
+  holder.onEnd = reason => {
+    release(frames);
+    if (session.frames === frames) session.frames = null;
+    if (!frames.canceled) tell(message, {event:'end', reason});
+  };
+  tell(message, {event:'armed', arm:frames.id});
+}
+
+// The subscription with this token is over.
+function disarm(session, token) {
+  const frames = session.frames;
+  if (!frames || frames.token !== token) return;
+  frames.canceled = true;
+  frames.holder.capture.stop();
+}
+
+function sendPart(message, frames, fields) {
+  const answer = frames.answer, part = answer.next++, from = part * PART;
+  const data = answer.data.toString('base64', from, Math.min(answer.data.length, from + PART));
+  if (answer.next === answer.parts) answer.data = null;
+  tell(message, Object.assign({status:'hit', id:answer.id, part, data}, fields));
+}
+
+// Always answers, once. {seconds} asks for the picture at that time and gets
+// the first part of its video, {part} each next one in turn, and {drop} says
+// that the rest is not wanted. A new question replaces the answer before it.
+//
+// {confirm} asks whether the picture made from the whole answer may be used.
+// Yes, once, if the arm is still the current one, no question came after this
+// one, every part was collected, and the answer has not run out. The video
+// itself is let go with the last part. Only the number is remembered.
+function frame(session, message) {
+  const frames = session && session.frames, {arm:id, id:request, seconds, part, drop, confirm} = message.payload;
+  const miss = reason => tell(message, {status:'miss', id:request, reason});
+  if (!frames || typeof id !== 'string' || id !== frames.id || !Number.isSafeInteger(request) || request < 1) { miss('stale'); return; }
+  if (seconds === undefined) {
+    const answer = frames.answer;
+    if (!answer || answer.id !== request) { miss('stale'); return; }
+    if (drop === true) { release(frames); miss('dropped'); return; }
+    if (confirm === true) {
+      const collected = answer.next === answer.parts;
+      release(frames);
+      if (collected) tell(message, {status:'confirmed', id:request}); else miss('stale');
+      return;
+    }
+    if (part !== answer.next || part === answer.parts) { release(frames); miss('stale'); return; }
+    sendPart(message, frames);
+    return;
+  }
+  release(frames);
+  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 1e6) { miss('range'); return; }
+  let found;
+  try { found = frames.holder.capture.take(seconds); } catch (_) { found = {reason:'error'}; }
+  if (found.reason) { miss(found.reason); return; }
+  const answer = frames.answer = {id:request, data:found.data, parts:Math.ceil(found.data.length / PART), next:0, timer:null};
+  answer.timer = setTimeout(() => { if (frames.answer === answer) release(frames); }, ANSWER_MS);
+  if (answer.timer.unref) answer.timer.unref();
+  sendPart(message, frames, {codec:found.codec, description:found.description.toString('base64'), width:found.width, height:found.height,
+    sizes:found.units.map(unit => unit.size), stamps:found.units.map(unit => unit.stamp), target:found.target, seconds:found.seconds,
+    bytes:found.data.length, parts:answer.parts, partBytes:PART});
+}
+
+module.exports = {attach, arm, disarm, frame};

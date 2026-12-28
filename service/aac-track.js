@@ -152,29 +152,38 @@ async function breathe(stopped) {
 }
 
 // Follows the boxes after the index, from bytes as they pass, to the media
-// data that has to hold [first, last). Returns prove(from, bytes): true once
-// that is certain, false while more bytes are needed. Throws when it is not so.
-function mediaData(at, total, first, last) {
-  let header = Buffer.alloc(0), boxes = 0, proven = false;
+// data. Returns follow(from, bytes): {start, end} of its content once that is
+// certain, null while more bytes are needed. Of the bytes it keeps the header
+// of one box at a time, nothing else. Throws when there can be no such place.
+function mediaPlace(at, total) {
+  let header = Buffer.alloc(0), boxes = 0, place = null;
   return (from, bytes) => {
-    while (!proven) {
+    while (!place) {
       const wanted = header.length >= 8 && header.readUInt32BE(0) === 1 ? 16 : 8, next = at + header.length;
       if (header.length < wanted) {
-        if (next < from || next >= from + bytes.length) return false;
+        if (next < from || next >= from + bytes.length) return null;
         header = Buffer.concat([header, bytes.subarray(next - from, next - from + wanted - header.length)]);
         continue;
       }
       const type = header.toString('latin1', 4, 8), short = header.readUInt32BE(0);
       const size = short === 1 ? header.readUInt32BE(8) * 4294967296 + header.readUInt32BE(12) : short || total - at;
       need(size >= leastSize(type, wanted) && size <= total - at && ++boxes <= MAX_ROOTS, 'layout');
-      if (type === 'mdat') {
-        need(first >= at + wanted && last <= at + size, 'layout');
-        proven = true;
-      } else need(FILLER.includes(type) && short, 'layout');
+      if (type === 'mdat') place = {start:at + wanted, end:at + size};
+      else need(FILLER.includes(type) && short, 'layout');
       at += size;
       header = Buffer.alloc(0);
     }
-    return true;
+    return place;
+  };
+}
+// The same for media data that has to hold [first, last). Returns
+// prove(from, bytes): true once that is certain. Throws when it is not so.
+function mediaData(at, total, first, last) {
+  const follow = mediaPlace(at, total);
+  return (from, bytes) => {
+    const place = follow(from, bytes);
+    need(!place || first >= place.start && last <= place.end, 'layout');
+    return !!place;
   };
 }
 
@@ -580,4 +589,5 @@ async function readAudioTrack(container, header, total, stopped = () => false) {
   }
 }
 
-module.exports = {readAudioTrack, head, vint, ID, FRAME_SECONDS, MAX_UNIT};
+module.exports = {readAudioTrack, head, vint, ID, FRAME_SECONDS, MAX_UNIT,
+  mp4:{need, boxes, only, inside, timescale, table, played, trimmed, breathe, mediaPlace}}; // shared with avc-track.js

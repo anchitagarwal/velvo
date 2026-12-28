@@ -13,7 +13,13 @@ const LOOPBACK = '127.0.0.1';
 const REDIRECTS = [301, 302, 303, 307, 308];
 const RETRYABLE = [408, 429, 500, 502, 503, 504, 509];
 const EXPIRED_REDIRECT = [401, 403, 404, 410];
+const PREFIX = 65536;                 // bytes read afresh at every fast opening
 const CORRUPT_RESUME = Symbol('zero-filled resume sample');
+// An ETag that stands for one exact copy of a file: quoted, not empty and not
+// weak. Every later response has to repeat it (see upstream). It says so only
+// about the address that gave it: another address may use the same tag for
+// other bytes (see sameResource).
+const ONE_COPY = /^"[\x21\x23-\x7e\x80-\xff]+"$/;
 
 function mediaUrl(value, base) {
   const url = new URL(value, base);
@@ -114,7 +120,8 @@ function waitForDrain(response) {
   });
 }
 
-// ---- Watching what native playback receives (see speech-capture.js)
+// ---- Watching what native playback receives (see speech-capture.js and
+// frame-capture.js)
 // A watcher sees bytes after playback got them. Whatever it does or throws,
 // delivery and teardown go on as without it, so its first failure ends it.
 
@@ -130,6 +137,43 @@ function unwatch(media, watcher) {
 function show(media, from, bytes) {
   const watcher = media.watcher;
   try { watcher.capture.observe(from, bytes); } catch (_) { unwatch(media, watcher); }
+}
+
+// The origin broke off under native playback. A watcher with a reset is told
+// at once, before the pause and the new connection that may follow.
+function interrupted(media, reason) {
+  const watcher = media.watcher;
+  if (!watcher || !watcher.capture) return;
+  try { if (watcher.capture.reset) watcher.capture.reset(reason); } catch (_) { unwatch(media, watcher); }
+}
+
+// Every accepted response comes by here before a byte of it is used. One from
+// another address than the relay's first, down to the query, or with another
+// tag, may be another file, whatever its tag and length. Playback takes it as
+// ever. A watcher that joins pieces of video must not: it ends, and there is
+// no other for this relay, since its index and prepared bytes are shared.
+function sameResource(media, part) {
+  if (!media.mixed && (part.location.href !== media.location.href || part.etag !== media.etag)) {
+    media.mixed = true;
+    interrupted(media, 'resource');
+  }
+  return part;
+}
+
+// Whether all bytes here, the index included, are one copy of one resource.
+// An index remembered from an earlier opening is known to be this copy's only
+// as far as the fresh prefix it was compared with goes. A longer one is good
+// enough for playback, as before, and not proven.
+function oneCopy(media) {
+  const index = media.index, remembered = !!index && !!(index.hit || index.partialHit);
+  return ONE_COPY.test(media.etag || '') && !media.mixed && !(remembered && index.bytes.length > PREFIX);
+}
+
+// How much of the index is in memory by now: none ever, part or the whole.
+function heldIndex(media, mp4) {
+  const index = media.index;
+  if (!mp4 || !index) return {state:'none', bytes:null, mediaData:null};
+  return {state:index.next === index.bytes.length ? 'whole' : 'partial', bytes:index.bytes, mediaData:index.mediaData};
 }
 
 // Parts of the file already in memory that may say where its media data lies:
@@ -442,7 +486,7 @@ async function prepareAhead(origin, media, userAgent, resume) {
   if (length <= 0) return;
   const ahead = media.ahead = {start, next:start, userAgent, bytes:Buffer.alloc(length)};
   try {
-    const part = await startupRange(origin, start, start + length - 1, ahead, media, media.etag);
+    const part = sameResource(media, await startupRange(origin, start, start + length - 1, ahead, media, media.etag));
     ahead.etag = part.etag;
     ahead.modified = part.modified;
     for await (const chunk of part.response) {
@@ -464,7 +508,7 @@ async function prepareMatroska(origin, media, userAgent, seconds) {
   const end = Math.min(media.total - 1, info.cuesOffset + 2 * 1024 * 1024 - 1);
   const tail = media.tail = {start, next:start, userAgent, bytes:Buffer.alloc(end - start + 1)};
   try {
-    const part = await startupRange(origin, start, end, tail, media, media.etag);
+    const part = sameResource(media, await startupRange(origin, start, end, tail, media, media.etag));
     for await (const chunk of part.response) {
       if (tail.closed || tail.next + chunk.length > part.last + 1) return;
       tail.next += chunk.copy(tail.bytes, tail.next - start);
@@ -538,9 +582,21 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     if (!draining) return waitForDrain(res);
     return waitForDrain(res).then(() => { leave(draining, 'drain', state); });
   }
+  // The watcher there was when this transfer began or last wrote. One that
+  // took its place since, as while a write drained, neither sees those bytes
+  // nor ends with the connection they came from.
+  let watcher = state.native ? media.watcher : null;
+  function write(bytes) {
+    watcher = state.native ? media.watcher : null;
+    return writer.write(bytes);
+  }
   // Bytes at from went to native playback.
   function observe(from, bytes) {
-    if (media.watcher && state.native && !state.closed && (writer === res || writer.accepted)) show(media, from, bytes);
+    if (watcher && media.watcher === watcher && !state.closed && (writer === res || writer.accepted)) show(media, from, bytes);
+  }
+  function brokeOff() {
+    if (watcher && media.watcher === watcher && !state.closed) interrupted(media);
+    watcher = null;
   }
   // [from, to) was written and any backpressure has drained.
   function sent(from, to, upstream) {
@@ -563,6 +619,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
   function finish(bytes, from, to, upstream, preparedEnd) {
     if (from !== null) ended(from, to, upstream);
     if (preparedEnd && !state.closed) state.preparedEnd = preparedEnd;
+    watcher = state.native ? media.watcher : null;
     try { writer.end(bytes); } catch (error) {
       if (state.last) { leave(state.last.draining, 'drain'); state.last = null; }
       state.preparedEnd = null;
@@ -587,7 +644,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
     const bytes = index.bytes.subarray(next, stop);
     if (stop > range.end) { finish(bytes, from, stop, false); return; }
     next = stop;
-    if (!writer.write(bytes)) await drain(from);
+    if (!write(bytes)) await drain(from);
     sent(from, stop, false);
     observe(from, bytes);
   }
@@ -623,7 +680,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         return;
       }
       next = stop;
-      const flushed = writer.write(bytes);
+      const flushed = write(bytes);
       settleHit();
       if (!flushed) await drain(from);
       sent(from, stop, false);
@@ -677,6 +734,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
           if (attempts) media.freshUntil = 0;
           part = await startupRange(origin, next, range.end, state, media, etag, attempt);
         }
+        sameResource(media, part);
         responding = leave(responding, 'response', state);
         if (refill && !refill.reported && refill.responseMs === null) refill.responseMs = Date.now() - refill.demandAt;
       }
@@ -710,7 +768,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         const from = next;
         next += bytes.length;
         if (reportResume && onResume) { onResume(); reportResume = false; }
-        const flushed = writer.write(bytes);
+        const flushed = write(bytes);
         settleHit();
         if (!flushed) await drain(from);
         sent(from, next, true);
@@ -722,6 +780,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       if (next === part.last + 1) { attempts = 0; continue; }
     } catch (error) {
       if (state.closed) return;
+      brokeOff();
       if (error === CORRUPT_RESUME || error.permanent || retrying && !writer.accepted) throw error;
     } finally {
       leave(responding, 'response', state);
@@ -729,6 +788,7 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
       if (state.request) state.request.destroy();
     }
     if (next > range.end) break;
+    brokeOff();                         // also when the origin just ended early
     const now = Date.now();
     if (next > before && now - lastReset > 20000) { attempts = 0; lastReset = now; }
     if (++attempts > 3) throw new Error('Upstream media transfer interrupted');
@@ -787,6 +847,7 @@ async function sendRange(res, origin, range, media, state, onResume) {
     await sendMedia(res, origin, range, media, state, onResume, resumeWriter(res, sample, accept));
   } catch (error) {
     if (error !== CORRUPT_RESUME || state.closed) throw error;
+    interrupted(media);                 // this copy is not what it says it is
     cancelAhead(media);
     discardInitial(media);
     media.freshUntil = 0;
@@ -830,7 +891,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     }
     if (fast) {
       media.freshUntil = Date.now() + 12000;
-      const size = Math.min(65536, media.total);
+      const size = Math.min(PREFIX, media.total);
       if (media.last + 1 < size) throw new Error('Short initial range');
       const prefix = await readPrefix(media.response, size);
       if (probe.closed) throw new Error('Relay closed during setup');
@@ -1001,18 +1062,20 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     indexInitialBytes,
     mediaTotalBytes: media.total,
     url: 'http://' + LOOPBACK + ':' + server.address().port + route,
-    // For tests and measurement only: the service never calls this. create
-    // receives what this relay holds and returns {observe, stop}. It has to
-    // call detach once it ends by itself, so that another can follow. One at
-    // a time: null when one is installed, or when this one was refused.
+    // Only frame-session.js calls this in the service, for a viewer who opted
+    // in; tests and tools do too. create receives what this relay holds and
+    // returns {observe, stop}, and reset if it cares about interruptions. It
+    // has to call detach once it ends by itself, so that another can follow.
+    // One at a time: null when one is installed, or when this one was refused.
+    // single: all bytes here are one named copy of one resource (oneCopy).
     watch(create) {
       if (probe.closed || media.watcher) return null;
       const index = media.index, mp4 = type === 'video/mp4', whole = index && (!mp4 || index.next === index.bytes.length);
       const watcher = media.watcher = {capture:null, over:false};
       let capture = null, sound = false;
       try {
-        capture = create({container:mp4 ? 'mp4' : 'mkv', header:whole ? index.bytes : null, total:media.total,
-          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4), detach:() => unwatch(media, watcher)});
+        capture = create({container:mp4 ? 'mp4' : 'mkv', header:whole ? index.bytes : null, total:media.total, single:oneCopy(media),
+          mediaData:mp4 && whole ? index.mediaData : null, held:() => heldPieces(media, mp4), index:() => heldIndex(media, mp4), detach:() => unwatch(media, watcher)});
         // Looking at what it returned may throw as well.
         sound = !!capture && typeof capture.observe === 'function' && !watcher.over;
       } catch (_) { /* refused below */ }

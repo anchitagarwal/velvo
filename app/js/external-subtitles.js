@@ -420,7 +420,9 @@
       conflict:clean.yearConflict || !!(cleanedYear && year && cleanedYear !== year)};
   }
 
-  function automaticTarget(item, parentOnly) {
+  // withYear also gives the year of a series and lets it stand in for an
+  // IMDb ID that no record has. It never replaces a rejected identity.
+  function automaticTarget(item, parentOnly, withYear) {
     // Continue Watching and My List reopen saved display data. Only scoped
     // evidence from the earlier record can supply the missing identity.
     var history = item.subtitleHistory;
@@ -443,7 +445,7 @@
     ids = ids.map(imdbNumber).filter(Boolean);
     var imdb = ids[0] || '';
     if (ids.some(function (id) { return id !== imdb; })) return null;
-    if (series && (listing.seriesPart || !imdb ||
+    if (series && (listing.seriesPart || !imdb && (!withYear || history !== undefined) ||
         (!parentOnly && (item.season == null || !(+item.season >= 0) || !(+item.epNum > 0))))) return null;
     var savedCut = history && history.cut;
     if (series && history) {
@@ -471,7 +473,7 @@
       if (names.some(function (entry) { return entry.conflict || (entry.name && entry.name !== name && !matchingIds); })) return null;
       years = [item.year, listing.year, history && history.year].concat(names.map(function (entry) { return entry.year; }))
         .map(movieYear).filter(Boolean);
-    }
+    } else if (withYear) years = [item.year, listing.year].map(movieYear).filter(Boolean);
     var year = years[0] || 0;
     if ((!imdb && !year) || years.some(function (value) { return value !== year; })) return null;
     var key = JSON.stringify([item.kind, String(item.id), item.ext || '', name, year, imdb, cut,
@@ -508,6 +510,9 @@
     },
     keyVersion: function () { return keyVersion; },
     canMatch: function (item) { return !!automaticTarget(item); },
+    // {title, name, year, imdb, cut} if the records of an item agree, or null.
+    identity: function (item) { return automaticTarget(item, false, true); },
+    movieName: movieName,
     favoriteEvidence: function (item) {
       var source = A.extend({}, item, {kind:item.type});
       var target = automaticTarget(source, true);

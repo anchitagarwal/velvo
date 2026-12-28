@@ -47,6 +47,12 @@
     4. From Subtitle timing with text being typed, press Back repeatedly: text, panel, list, controls, exit, one per press. Repeat with the pointer resting on a control. STOP leaves from any layer.
     5. In the timing field, type a digit with OK and press Back within half a second. Then type, press Done and press Back. Compare the recorded events and the layers closed.
     6. Preview far ahead, press Back, leave at once, and check the resume time. Repeat after 5 s of playback, and with a preview at the end of an episode.
+- [x] Connect the on-demand Scene facts panel for movies and episodes to the optional Mac companion. Pairing uses verified TLS. Local notes work without a cloud provider. Web research, dialogue and image sharing require permission. See `companion/scene-facts/README.md` for setup.
+  - [x] Add separate, default-off permission to keep up to 24 MiB of compressed video in memory during eligible playback. This excludes decoder and temporary memory. On a cache miss, check the paired Mac and permissions before requesting the paused frame. Use only permitted context if no reliable picture is available. See `docs/relay-frame.md` for format limits, measurements and the device checklist.
+  - Integration candidate tested offline in Chrome through the real player, relay, TV service client and TLS companion with a simulated message bus and synthetic research responses. A numbered clip paused at frame 56 delivered frame 56. Reopening at the same pause reused the answer and left playback paused. No extra origin reads. With buffering off or a missing strong ETag the companion returned facts without an image. Back before a delayed capture reply sent no scene request.
+  - [ ] Verify pairing, certificate entry, permission changes, Back, STOP, playback and history on the C3 with cloud access off. The earlier C3 test decoded separately supplied samples. Native canvas reads did not yield the video.
+  - [ ] Check C3 memory, cleanup, playback continuity and frame numbers against the paused clock and displayed picture with silent numbered clips. Count eligible copies without recording addresses or validators. Confirm fallback after seeks, reconnects, missing or changing strong ETags, or an index that is unavailable.
+  - [ ] Measure real provider coverage and attribution only in a separately authorized live test.
 
 ## Continue Watching
 

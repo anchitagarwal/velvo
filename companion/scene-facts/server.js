@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The private API: POST /v1/pair, /v1/status and /v1/facts, over TLS only, on
+// one address of the home network. Logs hold event names, counts and times only.
+'use strict';
+
+const crypto = require('node:crypto');
+const https = require('node:https');
+const {LIMITS, VERSION, ContractError, parseRequest, only} = require('./contract');
+const {privateAddress} = require('./config');
+
+class Revoked extends Error {}
+const PAIR_FOR = 300000, PAIR_TRIES = 5, PER_MINUTE = 20;
+
+// A one-time code, shown on this Mac only. It ends after five minutes, five
+// wrong tries or its first use.
+function createPairing(now = Date.now) {
+  let code = null, until = 0, tries = 0;
+  return {
+    start() { code = String(crypto.randomInt(0, 1e8)).padStart(8, '0'); until = now() + PAIR_FOR; tries = 0; return code; },
+    use(given) {
+      if (!code || now() >= until || typeof given !== 'string' || !/^\d{8}$/.test(given)) return false;
+      const right = crypto.timingSafeEqual(Buffer.from(given), Buffer.from(code));
+      if (right || ++tries >= PAIR_TRIES) code = null;
+      return right;
+    }
+  };
+}
+
+// tls: {cert, key} as checkTls in certificate.js returns it. There is no way
+// to run without it.
+function createServer({host, port, name, tls, store, service, pairing, log = () => {}, now = Date.now}) {
+  if (!privateAddress(host)) throw new Error('Only a private address can be used.');
+  if (!name || !tls || !tls.cert || !tls.key) throw new Error('A certificate is needed.');
+  const active = new Map(), recent = new Map();
+
+  // A player that sent "Expect: 100-continue" holds its body back until here,
+  // so one without a valid token, or that was permitted something else, never
+  // gets to send a title or a picture.
+  function read(request, response) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      const tooLarge = () => { const error = new ContractError(); error.status = 413; reject(error); };
+      if (+request.headers['content-length'] > LIMITS.body) { tooLarge(); return; }
+      if (/^100-continue$/i.test(request.headers.expect || '')) response.writeContinue();
+      request.on('data', chunk => { size += chunk.length; if (size > LIMITS.body) { request.pause(); tooLarge(); } else chunks.push(chunk); });
+      request.on('error', reject);
+      request.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (_) { reject(new ContractError()); } });
+    });
+  }
+
+  function busy(client) {
+    const minute = (recent.get(client) || []).filter(at => now() - at < 60000);
+    if (minute.length < PER_MINUTE) minute.push(now()); else return true;
+    recent.set(client, minute);
+    return false;
+  }
+
+  async function handle(request, response) {
+    const started = now(), bound = server.address();
+    const headers = {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'};
+    const send = (status, value) => {
+      if (response.writableEnded || response.destroyed) return;
+      const body = value === undefined ? '' : JSON.stringify(value);
+      if (status !== 200) headers.Connection = 'close';
+      response.writeHead(status, {...headers, 'Content-Length': Buffer.byteLength(body)});
+      response.end(body);
+    };
+    const refuse = (status, code) => { log('refused ' + code); send(status, {v: VERSION, error: code}); };
+    if (!bound || request.headers.host !== name + ':' + bound.port) { refuse(421, 'host'); return; }
+    if (!privateAddress(String(request.socket.remoteAddress).replace(/^::ffff:/, ''))) { refuse(403, 'address'); return; }
+    // Players are apps. A page in a browser has no business here.
+    if (request.headers.origin !== undefined) { refuse(403, 'origin'); return; }
+    if (!['/v1/pair', '/v1/status', '/v1/facts'].includes(request.url)) { refuse(404, 'path'); return; }
+    if (request.method !== 'POST') { refuse(405, 'method'); return; }
+    if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) { refuse(415, 'type'); return; }
+    try {
+      if (request.url === '/v1/pair') {
+        if (busy('pair')) { refuse(429, 'busy'); return; }
+        const body = only(await read(request, response), ['v', 'code']);
+        if (body.v !== VERSION) throw new ContractError();
+        if (!pairing.use(body.code)) { refuse(403, 'code'); return; }
+        log('paired');
+        send(200, {v: VERSION, instance: service.instance, token: store.addClient(), binding: service.binding, disclosure: service.disclosure});
+        return;
+      }
+      const token = /^Bearer ([\w-]{43})$/.exec(request.headers.authorization || ''), client = token && store.clientOf(token[1]);
+      if (!client) { refuse(401, 'token'); return; }
+      if (busy(client + request.url)) { refuse(429, 'busy'); return; }
+      // Read anew each time, so a player that is revoked meanwhile causes no
+      // further call and gets no answer.
+      const check = () => { if (store.clientOf(token[1]) !== client) throw new Revoked(); };
+      if (request.url === '/v1/status') {
+        if (only(await read(request, response), ['v']).v !== VERSION) throw new ContractError();
+        check();
+        log('status');
+        send(200, {v: VERSION, instance: service.instance, binding: service.binding, disclosure: service.disclosure});
+        return;
+      }
+      // The providers may have changed since the player asked. Then its body is
+      // not even received.
+      if (request.headers['x-scene-binding'] !== service.binding) { refuse(412, 'binding'); return; }
+      // One request per player: a new one ends the one before. So does the
+      // player hanging up.
+      const cancel = new AbortController();
+      response.on('close', () => { if (!response.writableFinished) cancel.abort(); });
+      const wanted = parseRequest(await read(request, response));
+      if (cancel.signal.aborted) return;
+      check();
+      if (active.has(client)) active.get(client).abort();
+      active.set(client, cancel);
+      try {
+        const answer = await service.facts(wanted, cancel.signal, check);
+        if (cancel.signal.aborted) throw new Error('canceled');
+        check();
+        log(`facts ${answer.research}, ${answer.cards.length} cards, ${now() - started} ms`);
+        send(200, answer);
+      } finally { if (active.get(client) === cancel) active.delete(client); }
+    } catch (error) {
+      if (error instanceof Revoked) refuse(401, 'token');
+      else if (error instanceof ContractError) refuse(error.status || 400, 'request');
+      else if (response.destroyed) log('canceled');
+      else refuse(error.message === 'canceled' || error.code === 'canceled' ? 409 : 500, error.message === 'canceled' || error.code === 'canceled' ? 'replaced' : 'internal');
+    }
+  }
+
+  const answer = (request, response) => { handle(request, response).catch(() => response.destroy()); };
+  const server = https.createServer({cert: tls.cert, key: tls.key, minVersion: 'TLSv1.2', handshakeTimeout: 5000, maxHeaderSize: 8192, headersTimeout: 5000,
+    requestTimeout: 10000, keepAliveTimeout: 2000}, answer);
+  server.on('checkContinue', answer);
+  server.maxConnections = 16;
+  return {
+    listen: () => new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, () => resolve(server.address())); }),
+    close: () => new Promise(resolve => { active.forEach(cancel => cancel.abort()); server.close(() => resolve()); server.closeAllConnections(); })
+  };
+}
+
+module.exports = {createServer, createPairing};
