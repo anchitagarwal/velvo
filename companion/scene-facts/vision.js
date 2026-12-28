@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Names what one paused picture shows, on this Mac, with the small program in
+// vision/main.swift. No shell, no network, no file and no key: the picture goes
+// in on stdin, a few known words come out, and everything else is an error.
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const {execFile, spawn} = require('node:child_process');
+const {CLUES, LIMITS} = require('./contract');
+
+const SOURCE = path.join(__dirname, 'vision', 'main.swift'), PROGRAM = 'velvo-vision';
+// The same bounds as in main.swift. At most two run at a time. A third is told
+// so at once, since a viewer who waits is better off with the notes.
+const BYTES = 72 * 1024, SIDE = [64, 640], ANSWER = 256, STILL = 4 + 96 * 96 * 3 + 400 * 1024, TIMEOUT = 5000, AT_ONCE = 2, EVERY = 250;
+
+class VisionError extends Error { constructor(code) { super(code); this.code = code; } }
+
+const digest = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const programIn = home => path.join(home, 'vision', PROGRAM);
+
+// True if this is the very program that "local build" made: a plain file of
+// this user that nobody else can write to.
+function trusted(file, sha) {
+  try {
+    const info = fs.lstatSync(file);
+    return info.isFile() && info.uid === process.getuid() && !(info.mode & 0o022) && info.size < 16 * 1024 * 1024 && digest(file) === sha;
+  } catch (_) { return false; }
+}
+
+// Reads the size in the header, so that nothing but a small ordinary JPEG is
+// ever handed to the program. That one checks again, and the whole of it.
+function smallJpeg(bytes) {
+  const end = bytes.length;
+  if (end < 100 || end > BYTES || bytes.readUInt16BE(0) !== 0xffd8 || bytes.readUInt16BE(end - 2) !== 0xffd9) return false;
+  let sized = false;
+  for (let at = 2; at + 4 <= end;) {
+    const marker = bytes[at + 1], length = bytes.readUInt16BE(at + 2);
+    if (bytes[at] !== 0xff || length < 2 || at + 2 + length > end) return false;
+    if (marker === 0xda) return sized;
+    if (marker === 0xc0) {
+      if (sized || length < 8 || bytes[at + 4] !== 8) return false;
+      if ([bytes.readUInt16BE(at + 5), bytes.readUInt16BE(at + 7)].some(side => side < SIDE[0] || side > SIDE[1])) return false;
+      sized = true;
+    } else if (![0xc4, 0xdb, 0xdd, 0xfe].includes(marker) && (marker < 0xe0 || marker > 0xef)) return false;
+    at += 2 + length;
+  }
+  return false;
+}
+
+// Exactly {"v":1,"clues":[...]} with up to three different known ids, or null.
+function readAnswer(bytes) {
+  const match = /^\{"v":1,"clues":\[((?:"[a-z]+"(?:,"[a-z]+")*)?)\]\}\n$/.exec(bytes.toString('latin1')), ids = match && JSON.parse('[' + match[1] + ']');
+  return ids && ids.length <= LIMITS.clues && new Set(ids).size === ids.length && ids.every(id => Object.hasOwn(CLUES, id)) ? ids : null;
+}
+
+// Two sides, the pixels of the preview, and the picture made anew, or null.
+function readStill(bytes) {
+  if (bytes.length < 4) return null;
+  const width = bytes.readUInt16BE(0), height = bytes.readUInt16BE(2), at = 4 + width * height * 3;
+  if (!width || !height || width > 96 || height > 96 || height % 2 || bytes.length < at + 100 || bytes.readUInt16BE(at) !== 0xffd8) return null;
+  return {width, height, pixels: bytes.subarray(4, at), jpeg: bytes.subarray(at)};
+}
+
+// program: {file, sha}. timeout is only replaced in tests.
+function createVision({file, sha, timeout = TIMEOUT}) {
+  let running = 0;
+
+  // check() throws once the player may no longer ask. It is asked throughout,
+  // and the program is killed at once then, or when the player hangs up.
+  function run(task, frame, limit, read, signal, check) {
+    return new Promise((resolve, reject) => {
+      const bytes = Buffer.from(frame, 'base64'), chunks = [];
+      if (signal && signal.aborted) { reject(new VisionError('canceled')); return; }
+      if (!smallJpeg(bytes) || !trusted(file, sha)) { reject(new VisionError('failed')); return; }
+      if (running >= AT_ONCE) { reject(new VisionError('busy')); return; }
+      let size = 0, settled = false, timer = null, poll = null, child;
+      const settle = (error, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer); clearInterval(poll);
+        if (signal) signal.removeEventListener('abort', aborted);
+        if (error) { child.kill('SIGKILL'); reject(error); } else resolve(value);
+      };
+      const aborted = () => settle(new VisionError('canceled'));
+      running++;
+      try { child = spawn(file, [task], {stdio: ['pipe', 'pipe', 'ignore'], env: {}, cwd: '/', shell: false}); }
+      catch (_) { running--; reject(new VisionError('failed')); return; }
+      // The place is free again when the program is really gone.
+      let counted = true;
+      const gone = () => { if (counted) { counted = false; running--; } };
+      child.once('error', () => { if (child.pid === undefined) gone(); settle(new VisionError('failed')); });
+      child.once('close', code => {
+        gone();
+        const value = code === 0 ? read(Buffer.concat(chunks)) : null;
+        settle(value ? null : new VisionError('failed'), value);
+      });
+      child.stdout.on('error', () => {});
+      child.stdout.on('data', chunk => { size += chunk.length; if (size > limit) settle(new VisionError('failed')); else chunks.push(chunk); });
+      child.stdin.on('error', () => {}); // it may end before it has read all
+      child.stdin.end(bytes);
+      timer = setTimeout(() => settle(new VisionError('late')), timeout);
+      if (check) poll = setInterval(() => { try { check(); } catch (error) { settle(error); } }, EVERY);
+      if (signal) signal.addEventListener('abort', aborted);
+    });
+  }
+
+  return {
+    look: ({frame, signal, check}) => run('classify', frame, ANSWER, readAnswer, signal, check),
+    still: ({frame, signal, check}) => run('still', frame, STILL, readStill, signal, check)
+  };
+}
+
+const command = (file, args, options) => new Promise((resolve, reject) => execFile(file, args, {shell: false, maxBuffer: 1024 * 1024, ...options}, (error, out) => error ? reject(error) : resolve(out)));
+
+// Compiles the program from the source in this folder, with Apple's compiler,
+// into the settings folder. Returns the hash it is known by from then on.
+async function build(home) {
+  if (process.platform !== 'darwin') throw new Error('Local picture clues need a Mac.');
+  const env = {PATH: '/usr/bin:/bin'}, folder = path.join(home, 'vision');
+  // Asked first: without the tools, swiftc would open an install window.
+  try { await command('/usr/bin/xcode-select', ['-p'], {env}); } catch (_) { throw new Error('Apple\'s command line tools are missing. Install them with: xcode-select --install'); }
+  fs.mkdirSync(folder, {recursive: true, mode: 0o700});
+  const work = fs.mkdtempSync(path.join(folder, 'build-')), made = path.join(work, PROGRAM);
+  try {
+    try { await command('/usr/bin/swiftc', ['-O', '-module-cache-path', path.join(work, 'cache'), '-o', made, SOURCE], {env: {...env, TMPDIR: work}, cwd: work, timeout: 600000}); }
+    catch (_) { throw new Error('The program could not be compiled. Its source is ' + SOURCE); }
+    fs.chmodSync(made, 0o700);
+    let answer = null;
+    try { answer = readAnswer(Buffer.from(await command(made, ['check'], {env: {}, cwd: '/', timeout: 60000, killSignal: 'SIGKILL'}))); } catch (_) { /* below */ }
+    if (!answer) throw new Error('Apple\'s classifier does not run on this Mac.');
+    const sha = digest(made);
+    fs.renameSync(made, programIn(home));
+    return sha;
+  } finally { fs.rmSync(work, {recursive: true, force: true}); }
+}
+
+module.exports = {createVision, build, trusted, programIn, smallJpeg, readAnswer, readStill};

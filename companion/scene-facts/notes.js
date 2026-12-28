@@ -37,7 +37,8 @@ function readNote(raw) {
   };
 }
 
-// Reads every note. A file with a fault is left out and counted.
+// Reads every note. A file with a fault is left out and counted. Those saved
+// by "add" (curate.js) are marked: see cardsAt.
 function loadNotes(folder) {
   const notes = [];
   let invalid = 0, names = [];
@@ -46,17 +47,24 @@ function loadNotes(folder) {
     try {
       const file = path.join(folder, name);
       if (fs.statSync(file).size > 256 * 1024) bad();
-      notes.push(readNote(JSON.parse(fs.readFileSync(file, 'utf8'))));
+      notes.push({...readNote(JSON.parse(fs.readFileSync(file, 'utf8'))), exact: name.startsWith('researched-')});
     } catch (_) { invalid++; }
   });
   return {notes, invalid};
 }
 
-function cardsAt(notes, work, scene, language) {
+// seen: ids a picture was found to show, if any. They reorder what is shown
+// here anyway and never add to it. A fact without a time that names such a
+// thing may be about this scene, and is marked so, but only where the edition,
+// the length and, for a series, the very episode are known to be the same.
+function cardsAt(notes, work, scene, language, seen = []) {
   const names = [work.title, ...work.altTitles].map(fold), cards = [];
   notes.forEach(note => {
     const mine = note.work;
     if (mine.kind !== work.kind || mine.imdbId && work.imdbId && mine.imdbId !== work.imdbId || mine.year && work.year && mine.year !== work.year) return;
+    // A researched note with an ID needs that ID from the player, and one
+    // without needs the player's own title, not an alternative one.
+    if (note.exact && (mine.imdbId ? mine.imdbId !== work.imdbId : !mine.names.includes(names[0]))) return;
     const byId = mine.imdbId && mine.imdbId === work.imdbId;
     if (!byId && !(mine.year && mine.year === work.year && mine.names.some(name => names.includes(name)))) return;
     note.facts.forEach(fact => {
@@ -65,10 +73,18 @@ function cardsAt(notes, work, scene, language) {
       if (timed && (work.cut !== mine.cut || !mine.duration || Math.abs(mine.duration - scene.duration) > 5 || scene.time < fact.from || scene.time > fact.to)) return;
       const values = {...fact.values};
       if (values.textTr) { if (language === 'tr') values.text = values.textTr; delete values.textTr; }
-      cards.push({kind: fact.kind, template: fact.template, values, match: timed ? 'scene' : 'title', clue: fact.clue, from: fact.from, to: fact.to, origin: 'notes', source: {...fact.source}});
+      const maybe = seen.includes(fact.clue) && work.cut === mine.cut && !!mine.duration && Math.abs(mine.duration - scene.duration) <= 5 && (work.kind === 'movie' || fact.episode !== null);
+      cards.push({exact: !!note.exact, card: {kind: fact.kind, template: fact.template, values, match: timed ? 'scene' : maybe ? 'related' : 'title', clue: fact.clue, from: fact.from, to: fact.to, origin: 'notes', source: {...fact.source}}});
     });
   });
-  return cards.sort((a, b) => (a.match === 'scene' ? 0 : 1) - (b.match === 'scene' ? 0 : 1));
+  const rank = ({card}) => card.match === 'scene' ? (seen.includes(card.clue) ? 0 : 1) : card.match === 'related' ? 2 : 3;
+  cards.sort((a, b) => rank(a) - rank(b));
+  // Researched notes under two names of one title can meet here for the first
+  // time. One that says what another card says already is left out, never one
+  // the owner wrote.
+  const said = ({card}) => [card.match === 'scene', card.kind, fold(card.values.place || card.values.name || card.values.text)].join('|');
+  const known = new Set(cards.filter(one => !one.exact).map(said));
+  return cards.filter(one => !one.exact || !known.has(said(one)) && known.add(said(one))).map(one => one.card);
 }
 
 module.exports = {readNote, loadNotes, cardsAt};

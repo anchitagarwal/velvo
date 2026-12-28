@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Answers one validated request: notes of this Mac first, then, only with
-// the viewer's consent to these very providers, a bounded search.
+// the viewer's consent to these very providers, a bounded search. Or, in the
+// local mode, the notes in the order of what this Mac sees in the picture.
 'use strict';
 
 const {VERSION, LIMITS, CLUES} = require('./contract');
@@ -12,10 +13,14 @@ const SOURCES = ['wikipedia.org', 'britannica.com', 'imdb.com', 'afi.com', 'bfi.
 const DAY = 86400000, TOTAL = 16000, SEARCHES = 2, CACHED = 100, EMPTY_FOR = 600000;
 
 // search and analysis: {id, name, run} or null. notes(): the notes to use.
-function createService({instance, revision = 0, search = null, analysis = null, notes = () => [], sources = SOURCES, dailyCalls = 200, now = Date.now}) {
+// vision: see vision.js, for the local mode, which has neither of the two.
+// still: see still.js, or null.
+function createService({instance, revision = 0, search = null, analysis = null, vision = null, still = null, notes = () => [], sources = SOURCES, dailyCalls = 200, now = Date.now}) {
   const cache = new Map(); // query -> {at, records}
   let day = 0, calls = 0;
-  const disclosure = search ? {id: [instance + (revision ? '.' + revision : ''), search.id].concat(analysis ? analysis.id : []).join(':'), search: search.name, analysis: analysis ? analysis.name : null} : null;
+  if (vision && (search || analysis)) throw new Error('The local mode uses no other provider.');
+  const local = vision && {id: instance + (revision ? '.' + revision : '') + ':vision' + (still ? ':preview' : ''), search: null, analysis: 'Apple Vision', local: true, ...(still ? {preview: true} : {})};
+  const disclosure = local ? local : search ? {id: [instance + (revision ? '.' + revision : ''), search.id].concat(analysis ? analysis.id : []).join(':'), search: search.name, analysis: analysis ? analysis.name : null} : null;
   // Names this installation with its present providers. A player checks it
   // before each use and has to name it with each request for facts.
   const binding = disclosure ? disclosure.id : instance + (revision ? '.' + revision : '') + ':off';
@@ -82,7 +87,34 @@ function createService({instance, revision = 0, search = null, analysis = null, 
     return failure && !cards.length ? {cards, clues: [], state: failure} : {cards, clues, state: 'done'};
   }
 
-  async function facts(request, signal, check = () => {}) {
+  // What the picture shows is a guess. It orders the notes that belong here
+  // anyway, and any trouble with it leaves them as they are.
+  async function look(request, signal, check, turn) {
+    const {work, scene, consent, frame} = request;
+    const reply = (state, ids = []) => ({v: VERSION, instance, binding, cards: cardsAt(notes(), work, scene, request.language, ids).slice(0, LIMITS.cards),
+      clues: ids.map(id => ({id, from: 'vision'})), research: 'local', vision: state, disclosure});
+    if (!consent.local || consent.disclosure !== disclosure.id) return reply('consent');
+    if (!consent.frame) return reply('declined');
+    if (!frame) return reply('missing');
+    check();
+    let ids;
+    try { ids = await vision.look({frame, signal, check}); }
+    catch (error) {
+      check();
+      if (signal.aborted || !['late', 'busy', 'failed'].includes(error.code)) throw error;
+      return reply(error.code);
+    }
+    check();
+    if (signal.aborted) throw new Error('canceled');
+    if (still && consent.preview) still.offer(turn, frame, signal, check);
+    return reply(ids.length ? 'done' : 'none', ids);
+  }
+
+  // A press has come in, before anything of it is read. Returns its turn.
+  const arrive = () => still ? still.arrive() : 0;
+
+  async function facts(request, signal, check = () => {}, turn = arrive()) {
+    if (vision) return look(request, signal, check, turn);
     const own = cardsAt(notes(), request.work, request.scene, request.language), {work, consent} = request;
     const reply = (state, cards = [], clues = []) => ({v: VERSION, instance, binding, cards: own.concat(cards).slice(0, LIMITS.cards), clues, research: state, disclosure});
     if (!search) return reply('off');
@@ -94,7 +126,7 @@ function createService({instance, revision = 0, search = null, analysis = null, 
     return reply(result.state, result.cards, result.clues);
   }
 
-  return {facts, disclosure, instance, binding};
+  return {facts, arrive, disclosure, instance, binding};
 }
 
 module.exports = {createService, SOURCES};

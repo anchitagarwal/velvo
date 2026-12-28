@@ -25,7 +25,7 @@ The relay has a single place for a watcher. Speech sync uses the same one, so th
 
 ## In the app
 
-**Permission.** It is stored for the profile next to those of Scene facts, as `keep`. It counts only while the Mac is paired, its providers are the ones agreed to, one of them analyzes pictures, and web research and the picture are permitted. Dropping any of these drops it, and it has to be allowed again. It is offered in the panel and in the settings below a permitted picture, and only where WebCodecs exists. It never goes to the Mac.
+**Permission.** It is stored for the profile next to those of Scene facts, as `keep`. It requires a paired Mac, unchanged settings and permission to send the picture. In local mode Apple Vision processes the picture on the Mac with web research disabled. Cloud mode also requires web research permission and a configured image provider. Dropping any of these drops it, and it has to be allowed again. It is offered in the panel and in the settings below a permitted picture, and only where WebCodecs exists. It never goes to the Mac.
 
 **What is kept.** Only for a movie or episode that Scene facts can identify, that plays through the relay as an MP4, wherever its index is, or as an MKV. MKV capture requires continuous data from the first cluster. After a seek it can recover if the player reads again from that cluster ([why](#matroska)). Browsing, previews of details, live TV and direct playback keep nothing. With the permission the wish goes along when the player opens its relay, and the player arms just before it sets the address. It waits for neither.
 

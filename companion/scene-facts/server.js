@@ -86,6 +86,11 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
       }
       const token = /^Bearer ([\w-]{43})$/.exec(request.headers.authorization || ''), client = token && store.clientOf(token[1]);
       if (!client) { refuse(401, 'token'); return; }
+      // Every press of a paired player begins with a status, and some end there:
+      // with an answer it remembers, a question for permission, or Back. So from
+      // either request on a picture of an earlier press is over, of any player
+      // and also if this press turns out to be of no use.
+      const turn = service.arrive ? service.arrive() : undefined;
       if (busy(client + request.url)) { refuse(429, 'busy'); return; }
       // Read anew each time, so a player that is revoked meanwhile causes no
       // further call and gets no answer.
@@ -110,7 +115,7 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
       if (active.has(client)) active.get(client).abort();
       active.set(client, cancel);
       try {
-        const answer = await service.facts(wanted, cancel.signal, check);
+        const answer = await service.facts(wanted, cancel.signal, check, turn);
         if (cancel.signal.aborted) throw new Error('canceled');
         check();
         log(`facts ${answer.research}, ${answer.cards.length} cards, ${now() - started} ms`);

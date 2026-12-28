@@ -2147,7 +2147,7 @@
               var next = now();
               next[name] = on;
               if (!S.saveConsent(mac, next)) { drawFacts('facts-research'); return; }
-              if (name === 'research' || name === 'frame' && S.canKeep(mac)) drawFacts(key); // others depend on it
+              if (name === 'research' || name === 'frame' && (S.canKeep(mac) || disclosure.preview)) drawFacts(key); // others depend on it
             };
           };
           var permission = function (label, hint, name, key) {
@@ -2161,7 +2161,12 @@
             panel.appendChild(row);
           };
           panel.appendChild(h('div', 'ph2', 'Bu profil için izinler'));
-          permission('Web araması', A.t('Yapımın adı, yılı, IMDb numarası ve bölümü Mac\'ine gider. Mac adı, yılı, bölümü ve sahneden tanınan bir sözcüğü şu hizmette arar:') + ' ' + disclosure.search,
+          if (disclosure.local) {
+            panel.appendChild(h('p', 'empty', S.LOCAL.about));
+            permission(S.LOCAL.frame, S.frameNote(disclosure), 'frame', 'facts-frame');
+            if (now().frame && S.canKeep(mac)) permission(S.KEEP, A.t(S.KEEP_NOTE), 'keep', 'facts-keep');
+            if (now().frame && disclosure.preview) permission(S.LOCAL.preview, A.t(S.LOCAL.previewNote), 'preview', 'facts-preview');
+          } else permission('Web araması', A.t('Yapımın adı, yılı, IMDb numarası ve bölümü Mac\'ine gider. Mac adı, yılı, bölümü ve sahneden tanınan bir sözcüğü şu hizmette arar:') + ' ' + disclosure.search,
             'research', 'facts-research');
           if (now().research) {
             permission('Altyazı satırları', A.t('En çok iki satır Mac\'ine gider ve orada kalır. Yalnızca "köprü" gibi tek bir sözcük aranabilir.'), 'dialogue', 'facts-dialogue');
@@ -2170,7 +2175,7 @@
             if (now().frame && S.canKeep(mac)) permission(S.KEEP, A.t(S.KEEP_NOTE), 'keep', 'facts-keep');
           }
         }
-        if (focusKey) F.set(F.byKey(focusKey) || F.byKey('facts-unpair') || F.byKey('facts-address'));
+        if (focusKey) F.set(F.byKey(focusKey) || F.byKey('facts-frame') || F.byKey('facts-unpair') || F.byKey('facts-address'));
       }
 
       function saveRows(rows) {
