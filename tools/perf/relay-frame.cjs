@@ -3,7 +3,7 @@
 // What keeping video for a paused picture costs the service, offline.
 // 1. Measured: a process of its own reads a synthetic film through the real
 //    relay as fast as it goes, without and with the capture, and reports its
-//    peak memory, longest event loop pause and speed.
+//    peak memory, longest event loop pause and speed. The same as MP4 and MKV.
 // 2. Measured: one answer of the largest size.
 // 3. Simulated: how often the paused picture is still there when the player
 //    has read so many seconds ahead. No player is involved.
@@ -15,13 +15,14 @@ const http = require('node:http');
 const {createFrameCapture} = require('../../service/frame-capture');
 const {openRelay} = require('../../service/vod-relay');
 const {movie, sliceHead, unit, FPS} = require('../../tests/relay-frame-fixture.cjs');
+const {mkv} = require('../../tests/mkv-video-fixture.cjs');
 
 const MIB = 1048576, noise = Buffer.alloc(8 * MIB, 0x5a);
 // A film of so many megabits a second: a quarter of each group is its first picture.
-function film(megabits, seconds, gop) {
+function film(megabits, seconds, gop, make = movie) {
   const group = megabits * 125000 * gop / FPS;
   const size = item => Math.floor(item.key ? group / 4 : group * 3 / 4 / (gop - 1));
-  return movie({gops:Math.ceil(seconds * FPS / gop), gop, sizes:[16, 1], sample(item) {
+  return make({gops:Math.ceil(seconds * FPS / gop), gop, sizes:[16, 1], sample(item) {
     return unit(Buffer.concat([sliceHead(item.key ? 5 : 1), noise.subarray(0, size(item))]));
   }});
 }
@@ -42,8 +43,8 @@ async function child(mode, address, bytes) {
 }
 
 async function main() {
-  for (const [megabits, seconds] of [[4, 120], [40, 60]]) {
-    const made = film(megabits, seconds, 48), server = http.createServer((req, res) => {
+  for (const [megabits, seconds, kind] of [[4, 120, 'MP4'], [4, 120, 'MKV'], [40, 60, 'MP4'], [40, 60, 'MKV']]) {
+    const made = film(megabits, seconds, 48, kind === 'MKV' ? mkv : movie), server = http.createServer((req, res) => {
       if (req.url === '/movie') { res.writeHead(302, {Location:'/signed'}).end(); return; }
       const [, a, b] = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range), end = b ? +b : made.file.length - 1;
       res.writeHead(206, {'Content-Range':`bytes ${a}-${end}/${made.file.length}`, 'Content-Length':end - a + 1, ETag:'"film"'});
@@ -53,7 +54,7 @@ async function main() {
     const address = `http://127.0.0.1:${server.address().port}/movie`;
     for (const mode of ['off', 'on', 'off', 'on']) {
       const one = fork(__filename, ['--child', mode, address, String(made.file.length)]);
-      console.log(`measured ${megabits} Mbit/s, ${Math.round(made.file.length / MIB)} MiB at full speed ` + JSON.stringify(await new Promise((resolve, reject) => { one.once('message', resolve); one.once('exit', code => { if (code) reject(new Error('the measuring process failed')); }); })));
+      console.log(`measured ${kind} ${megabits} Mbit/s, ${Math.round(made.file.length / MIB)} MiB at full speed ` + JSON.stringify(await new Promise((resolve, reject) => { one.once('message', resolve); one.once('exit', code => { if (code) reject(new Error('the measuring process failed')); }); })));
     }
     server.close(); server.closeAllConnections();
   }
@@ -68,6 +69,12 @@ async function main() {
   for (let at = large.header + 16; at < large.file.length; at += 65536) one.observe(at, large.file.subarray(at, at + 65536));
   for (let i = 0; i < 20; i++) { const began = performance.now(), answer = one.take(9.98); times.push(performance.now() - began); if (answer.reason) throw new Error(answer.reason); if (!i) console.log('measured largest answer ' + JSON.stringify({pictures:answer.units.length, MiB:+(answer.data.length / MIB).toFixed(2)})); }
   console.log('measured ms to gather it ' + JSON.stringify({median:+times.sort((a, b) => a - b)[10].toFixed(2), most:+times[19].toFixed(2)}));
+
+  // Of a Matroska file the whole group is looked at, also what is decoded later.
+  const long = film(6.2, 21, 240, mkv), other = createFrameCapture({container:'mkv', single:true, total:long.file.length, header:long.file.subarray(0, 65536)}), spans = [];
+  for (let at = 0; at < long.file.length; at += 65536) other.observe(at, long.file.subarray(at, at + 65536));
+  for (let i = 0; i < 20; i++) { const began = performance.now(), answer = other.take(9.98); spans.push(performance.now() - began); if (answer.reason) throw new Error(answer.reason); if (!i) console.log('measured largest answer, MKV ' + JSON.stringify({pictures:answer.units.length, MiB:+(answer.data.length / MIB).toFixed(2)})); }
+  console.log('measured ms to gather it, MKV ' + JSON.stringify({median:+spans.sort((a, b) => a - b)[10].toFixed(2), most:+spans[19].toFixed(2)}));
 
   for (const [megabits, gop] of [[4, 48], [4, 240], [8, 48], [16, 48], [40, 48]]) {
     const seconds = Math.min(90, 1600 / megabits), made = film(megabits, seconds, gop), row = {};

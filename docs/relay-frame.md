@@ -9,6 +9,7 @@ It answers one question: which picture does the file show at the time the player
 | File | Role |
 |---|---|
 | `service/avc-track.js` | Reads the one video track from index bytes the relay holds, or names the reason it will not. Finds the sample shown at a time |
+| `service/avc-mkv.js` | The same for a Matroska file, from the header the relay holds, and follows its blocks from the first cluster on |
 | `service/frame-capture.js` | Keeps whole compressed video samples in a ring of 24 MiB and gathers what one picture needs |
 | `service/frame-session.js` | Who may keep video and collect an answer: arms, parts, expiry |
 | `service/index.js` | Two private Luna methods, `frames` (a subscription) and `frame`, and the wish `frames: true` on `open` |
@@ -24,7 +25,7 @@ The relay has a single place for a watcher. Speech sync uses the same one, so th
 
 **Permission.** It is stored for the profile next to those of Scene facts, as `keep`. It counts only while the Mac is paired, its providers are the ones agreed to, one of them analyzes pictures, and web research and the picture are permitted. Dropping any of these drops it, and it has to be allowed again. It is offered in the panel and in the settings below a permitted picture, and only where WebCodecs exists. It never goes to the Mac.
 
-**What is kept.** Only for a movie or episode that Scene facts can identify, that plays through the relay as an MP4 with its index in front. Browsing, previews of details, live TV, MKV and direct playback keep nothing. With the permission the wish goes along when the player opens its relay, and the player arms just before it sets the address. It waits for neither.
+**What is kept.** Only for a movie or episode that Scene facts can identify, that plays through the relay as an MP4 with its index in front, or as an MKV. An MKV gives pictures only while it is watched from its beginning without a seek ([why](#matroska)). Browsing, previews of details, live TV and direct playback keep nothing. With the permission the wish goes along when the player opens its relay, and the player arms just before it sets the address. It waits for neither.
 
 **When it ends.** The session is bound to the video element, load, address, relay, title and copy, sound track, media number, account, profile and the very permission.
 
@@ -100,12 +101,12 @@ The relay notices a break only when it wants to read on. While the player is ful
 ### When to begin
 
 - **At opening, with `keepFrames`.** The service begins before it tells the app the relay's address, and nobody waits. The first arm for that relay takes this over. If none comes within 15 s it is dropped.
-- **With `arm` alone.** The message races the player's first read. If it loses, the first group of pictures lacks its start and gives nothing. The next group is complete. A relay prepared while browsing can only be joined like this.
+- **With `arm` alone.** The message races the player's first read. If it loses, the first group of pictures of an MP4 lacks its start and gives nothing. The next group is complete. An MKV then gives nothing at all, since it needs every byte from its first cluster on, unless the player reads that again. A relay prepared while browsing can only be joined like this.
 - **When the viewer asks and is already paused.** Too late. Nothing was kept, so the answer is null unless playback goes on.
 
-**No sound is kept, and nothing at all before it is certain what is video.** That takes the whole index, read and checked, and the place of the media data. Until then bytes go by uncopied. While waiting, only the header of the one box being passed is held, 16 bytes at most, and of the media data two numbers. Afterwards only samples of the video track are copied.
+**No sound is kept, and nothing at all before it is certain what is video.** For an MKV the header the relay holds tells, and the blocks do from the first cluster on ([Matroska](#matroska)). The rest of this section is about MP4. There it takes the whole index, read and checked, and the place of the media data. Until then bytes go by uncopied. While waiting, only the header of the one box being passed is held, 16 bytes at most, and of the media data two numbers. Afterwards only samples of the video track are copied.
 
-| Index | First group with `keepFrames` |
+| Index of an MP4 | First group with `keepFrames` |
 |---|---|
 | Within the first 64 KiB, also when remembered from an earlier opening | Kept |
 | Longer, fetched by playback itself | Missing, since its start arrives with the last piece of the index. The next group is kept, or a later one if the index takes long to read |
@@ -113,7 +114,7 @@ The relay notices a break only when it wants to read on. While the player is ful
 
 ## When there is a picture
 
-All of this has to hold, or the answer is null. A nearby picture is never given instead.
+All of this has to hold, or the answer is null. A nearby picture is never given instead. What is said of the file, its index, tables, timeline and lengths is about MP4. For those of an MKV see [Matroska](#matroska). One copy, one address, video, slices, decoder and JPEG are the same for both.
 
 - **One copy:** the origin's first answer names the file with a strong `ETag`: quoted, not empty, not weak. The relay already refuses any later answer whose tag differs. Without such a tag nothing is kept (`no-validator`), even if length and date match.
 - **One address:** a tag says something only about the address that gave it. Every answer the relay uses has to come from the very address its first one came from after all redirects, down to the query. That covers playback's ranges, retries, prepared ranges and reads by the app. If one differs, the arm ends (`resource`) before a byte of it is used, and this relay takes no other. Playback uses the answer as before. The addresses are only compared in the relay's memory, never kept longer, sent or logged.
@@ -151,11 +152,14 @@ A read elsewhere in the file changes nothing: samples are kept by their place in
 | Before the index is read | No media |
 | Index tables | 12 bytes a sample, 6 MB at most, and up to 2 MB for chunk runs |
 | One answer, a copy of its own | 8 MiB in the service, the same in the app |
-| One call during playback | 8,192 samples, stops when it finds 8 ms have passed |
-| Work in a second | 40 ms, then it rests for 2 s. The third time ends it |
+| One call during playback | 8,192 samples, stops when it finds 8 ms have passed. For an MKV a call that took longer ends the capture, also when all its work was done |
+| Work in a second | 40 ms, then it rests for 2 s. The third time ends it. For an MKV the first time does, and so does a call that is stopped |
+| Matroska header | The first 64 KiB, as held by the relay, read at once at each arm. That is work like a call during playback: 8,192 elements at any depth, 8 ms and its part of the 40 ms. A header that takes more ends the arm (`load`) before anything is kept. Of each element after it at most 32 bytes are held |
+| Matroska group | 1,024 pictures. Each one is stored and looked at when it arrives |
+| Matroska bytes from elsewhere | 8 MiB in a row without the one byte that is next, then it ends (`no-anchor`) |
 | Reading an index | 10 s |
 | Chunks inside the decoder | 8 |
-| Units walked | 128 in a sample, 4,096 for an answer. Of a slice only its header is read, and its length |
+| Units walked | 128 in a sample, 4,096 for an answer, in both containers. Those of a Matroska picture also count among the 8,192 steps of a call, which ends the capture also when the last picture of the call goes too far. Of a slice only its header is read, and its length |
 | Tables of the other tracks | Read once, in the same slices of 8,192 steps, with 8 bytes for each video chunk while it lasts, 4 MB at most |
 | Configuration box | 4 KiB, checked before it is copied |
 
@@ -200,7 +204,7 @@ Four numbers that are easily mixed up:
 | Origin broke off; armed again after it | 0 of 1; 1 of 1 | 0.2 ms; 27 ms |
 | Arm ended, newer arm or relay closed once the JPEG was made, notice 400 ms late | 0 of 3 | null in 92 to 94 ms |
 | Every redirect signed anew: first address; next one; armed again | 1 of 1; 0 of 2 | 55 ms; under 1 ms |
-| MKV, MP4 with its index at the end | refused | 0 ms |
+| MP4 with its index at the end | refused | 0 ms |
 | Decoder, reply, arm silent | null | 8.0, 3.0, 4.0 s |
 
 - All 55 pictures of the two runs (28 and 27) had the right number and time. In each run three were compared with the clip's own picture at the same size: 1.2 to 1.5 of 255 apart on average. The JPEGs were about 2.6 KB. These clips are mostly flat, so real ones are larger.
@@ -211,6 +215,26 @@ Four numbers that are easily mixed up:
 - **Work:** 4.6 ms in 40 s, at most 0.11 ms at once. Ring and tables: 18.9 MB at most, 25.2 MB on the 48 Mbit/s clip.
 
 **The clock is not the screen.** At two of the eight pauses in the last run, and six in the one before, the last picture Chrome said it had presented was one *later* than the one its paused clock stands for. The JPEG follows the clock. It can therefore be one picture off what the viewer sees. Whether the C3 does this is unknown.
+
+#### MKV
+
+Added later the same day, from one complete run of the same command with everything as it is now (44 pictures right in all, 16 of them from MKV. `run-relay-frame.cjs mkv` runs this part alone). Its clips are ffmpeg remuxes of those above.
+
+| Case | Pictures | Median, longest |
+|---|---|---|
+| 720p, 4 Mbit/s, 2 s groups, no sound, eight pauses in 40 s | 8 of 8 | 69, 76 ms |
+| 1080p, 23.976, 10 s groups, PCM sound (repeated later, see below) | 4 of 4 | 212, 217 ms |
+| All delivered before the pause | 4 of 4 | 73, 95 ms |
+| After a seek, armed again; started at 20 s | 0 of 2 | null in 1 ms |
+| 48 Mbit/s, four pauses | 1 of 4, the others pushed out or not closed yet | 140 ms, null in 1 ms |
+| Copied with AAC, video at 21 ms; sound before zero | refused (`start`) | 0 ms |
+| Uneven durations, in block groups | refused (`blocks`) | 0 ms |
+
+- **Same viewing without it:** one origin request and one player request of 18,469,468 bytes each way. No stall, no dropped frame of 960. No question caused a request.
+- **Coverage:** 13,323 of 14,408 milliseconds had a picture. The other 1,085 (7.5%) were too close to a change, three times as many as in the MP4, as the margin is three times as wide.
+- **Work:** 9.5 ms in 40 s, at most 0.6 ms at once. Ring: 18.9 MB at most, 25.2 MB at 48 Mbit/s.
+- At six of the eight pauses Chrome had presented the next picture already, as above.
+- **A long group closes late.** At 11.3 s in the 1080p clip there was a picture in one run and none in another (`missing`): its group ends at 20.9 s, and Chrome had once read that far and once not. The fixture now pauses at 5.5, 9.9, 17.5 and 19.9 s and waits up to 15 s for the group to close. That row is from the MKV part alone, repeated after the fixes for overlapping groups, further seek heads and counted units. The other figures here are from before them.
 
 ### In the whole app
 
@@ -238,6 +262,18 @@ The last of three runs, all passing, with one easy clip on a Mac.
 | Speed at 40 Mbit/s | 2,444, 2,541 MiB/s | 2,337, 2,355 MiB/s |
 
 Gathering an answer of 239 pictures and 7.4 MiB took 0.9 ms, at most 7.6. That happens while the player is paused.
+
+The same later that day for MKV, four times each, from two runs:
+
+| | Without | With |
+|---|---|---|
+| 58 MiB at 4 Mbit/s: peak memory of the process | 127 to 131 MiB | 121 to 123 MiB |
+| 287 MiB at 40 Mbit/s: peak memory of the process | 157 to 167 MiB | 170 to 195 MiB |
+| Longest pause of the event loop | 0.4 to 1.9 ms | 0.6 to 2.5 ms |
+| Speed at 40 Mbit/s | 2,156 to 2,462 MiB/s | 1,904 to 2,183 MiB/s |
+| Work of the capture, whole film at 4 and at 40 Mbit/s | | 9 to 13 ms, 15 to 18 ms |
+
+That is about twice the work of an MP4, since each picture is looked at when it arrives. The answer of 239 pictures took 0.2 ms, at most 1.0. A run just before these, with other work slowing the Mac to a third, reached the 40 ms in one of four MKV films, all 287 MiB of which went by in half a second. The capture ended with `load`, as intended, and playback went on. The limit counts time on the clock, so a busy TV reaches it sooner.
 
 ### Simulated: how far ahead may the player read?
 
@@ -294,18 +330,65 @@ Not measured with this code. In a separate check on the C3, WebCodecs decoded 12
 - **Some undamaged files are refused for the length they declare** (`timing`). ffmpeg 8.1.2 gave a file made with x264's usual settings (B pictures that others refer to) one picture more of media than its samples add up to. That was so for each of its `testsrc2` clips tried with those settings at 360p and 720p, for none of a fractal or of noise, and for none of the clips above. How many real films it concerns is unknown. The answer is null, never a wrong picture. The rule is older than the last fixes and was left as it is.
 - Files that break the rules for tables or samples above without harm are refused as well: spare rows, a repeated table, a message or parameter set after a slice. The samples are not decoded to find out.
 - After a long pause or a break the player arms again, and pictures return only with video that arrives after that.
-- Not covered: HEVC, AV1, 10 bits, interlaced, `avc3`, non-square pixels, rotated, encrypted, delayed or cut tracks, lengths that are missing or contradict the samples, chunks of the video out of order, another track with incomplete tables, sizes in `stz2` in any track, two video tracks, an index at the end or over 16 MiB, direct playback without the relay. How many listings that leaves is unknown.
+- Not covered in either container: HEVC, AV1, 10 bits, interlaced, `avc3`, non-square pixels, rotated, encrypted, delayed or cut tracks, lengths that are missing or contradict the samples, chunks of the video out of order, another track with incomplete tables, sizes in `stz2` in any track, two video tracks, an index at the end or over 16 MiB, direct playback without the relay. How many listings that leaves is unknown.
 - What is kept from the opening on and never armed stays for up to 15 s. If the permission is withdrawn in between, the player arms and stops at once. If even that message is lost, the 15 s apply.
 
 ### Matroska
 
-Refused. The parts it would need exist for sound, but the proof does not:
+An MKV has no list of samples. What a picture is and when it is shown is known only from the elements in between, so they are followed one by one.
 
-- A file may be entered only at a cluster it declares. Played from the start with its cues at the end, that is the first cluster only, so any gap ends it for good.
-- There is no list of samples. That a picture has no other one between it and the next can be known only from the bytes in between, after reordering, and the last picture before a gap never ends.
-- Times are whole milliseconds. In a 23.976 test file they were up to 0.5 ms off and steps were 41 or 42 ms. The margin around a change of picture would have to double at least.
+**How it is followed**
 
-It could work for a capture kept from the opening on, with block groups, lacing and discarded padding refused. That needs its own work and tests.
+- From the header the relay holds, under the same rules of one copy and one address. The first cluster has to begin within its 64 KiB (`no-index`).
+- From that first cluster only, by the sizes the elements declare, over the bytes the player's socket accepted. Bytes are never searched for something that looks like a start. Cues are not used to get in elsewhere.
+- A byte that did not come by stops it there until that very byte does. Reads elsewhere, such as of the cues, change nothing. No time is guessed across a gap.
+- Only video pictures are copied. Sound, subtitles, unknown elements and the header itself are passed over.
+
+**What the file has to be**
+
+- `matroska`, with one info, one track list and clusters of known size. The seek head has to agree with what is found, and may name only the usual parts of a file. One that names another seek head is refused before anything is kept, since that one could tell of ordered chapters where playback has not been yet. A further seek head after the first cluster ends the capture when playback comes to it. No linked files and no ordered chapters.
+- Exactly one video track, enabled, `V_MPEG4/ISO/AVC` to the byte, not encoded or compressed by the container, square pixels, progressive or unstated (`FlagInterlaced` 0 or 2, anything else is refused), no cropping, projection, stereo or alpha. Its codec record passes the same check as an MP4's.
+- No codec delay or track offset on any track, no track scale but 1.
+- The first cluster and the first picture at time zero, and no block of any track before zero. No answer is given until a plain block of every sound track has come by to its last byte. One that is empty, laced, not shown or has reserved bits does not count, and one in a block group counts only if it is alone in it, once all of the group has come by. What else a group may say, even a plain duration, is not checked for sound, so it is no proof. The times of clusters need not rise, so nothing else rules out that one begins before zero.
+- If a duration is declared, it is one finite positive number. A picture that begins after it ends the capture (`timing`), and nothing is shown beyond it.
+
+**What a picture needs**
+
+- Its group is closed: from an IDR picture, marked as a key, to the next one, which has arrived whole and lies after every picture of the group. So the end of each interval is known.
+- Nothing after an IDR picture may be shown at or before it. That holds for the whole film, also when the group of that picture was lost, is unclear or left the ring. Otherwise a later picture could belong into a group that is already closed.
+- Every picture of the group is one plain, unlaced simple block with one whole picture. No two have the same time.
+- The paused time is more than one tick and 0.5 ms from any change of picture. At the usual tick of 1 ms that is 1.5 ms on both sides, ends included. The very start of a picture is refused too, unlike in an MP4, since its time is rounded.
+
+**What ends it for that relay**
+
+| Reason | Cause |
+|---|---|
+| `blocks` | A video block that is laced, not shown or empty, has reserved bits, or whose group says more than duration, references and priority: a new codec state, additions, discarded padding, anything unknown. Also a first picture in a block group |
+| `malformed` | A video block that is not one whole picture by the rules above: damaged, two pictures, more than 128 units, parameter sets other than the declared ones |
+| `timing`, `start` | Times that contradict the order of IDR pictures or the declared duration, or lie before zero |
+| `layout`, `unknown-size` | A structure that contradicts itself |
+| `oversized`, `load`, `no-anchor` | A picture over 4 MiB, too much work, in the header as well, too many bytes from elsewhere |
+
+**A busy TV may lose the pictures of an MKV.** The 8 ms of a call are time on the clock, so a pause that has nothing to do with this code counts as well, and one is enough for the rest of that relay. That is on purpose: the limit on work during playback comes before the number of pictures. How often it happens on the C3 is unknown.
+
+It does not go on at the next IDR picture after any of these, since that one could no longer be trusted to match the codec record. Only harmless surprises cost no more than their group, and the one before it if they are where that one should end: a plain picture in a block group, an unknown element in a cluster, an IDR picture without its mark.
+
+**What that leaves out**
+
+- **Resumed and sought films.** After a seek, a resume at a saved place, or an origin that broke off, there is no picture for the rest of that relay, unless the player reads on from the first cluster.
+- A film with a sound track that has no such block, or none yet, however long it plays. Pictures begin once every sound track has had one.
+- **Films with a sound track that is only ever laced,** several frames to a block, give no picture. What is in such a block would have to be read to know that it holds sound. The same goes for a sound track whose blocks all come in groups with a duration or anything else beside them.
+- The last group of a film, as nothing after it says when it ends.
+- Ordered chapters at the end of a file that its header does not mention are noticed only when playback gets there.
+- Groups that do not fit into 24 MiB together with the start of the next. An MKV therefore reaches less far than an MP4 at a high bit rate.
+- **Many ffmpeg remuxes.** By default ffmpeg 8.1.2 moves the video of a film with AAC to 21 ms, and without that shift the sound begins at -21 ms (`start`). AAC it encoded itself has a codec delay (`edits`), as Opus does. Films of uneven picture durations get block groups (`blocks`). How players place such a start on their clock is not known here, so none is guessed.
+- WebM, HEVC and all that is not covered in an MP4.
+
+As with an MP4, a miss while the session is alive is not followed by a try with the canvas. Once a file was refused there is no session, and the ordinary permitted try with the canvas is made as without this feature.
+
+### HEVC
+
+Looked at and declined, in both containers. The check of parameter sets, slices and order that makes an H.264 answer certain would have to be written anew for VPS, SPS, PPS and slice headers. Pictures that lead an open random access point (CRA with RASL) are dropped after a start there, so a group is not closed as it is here. Most such films are 10 bit and HDR, which a small JPEG would not show rightly without tone mapping. It could not be proven offline either: in a separate check by the lead, headless Chrome said `isConfigSupported: false` to a synthetic `hvc1.1.6.L63.90` with its record. Such files are refused (`codec`): the relay keeps no video of them. With no session left, the ordinary permitted try with the canvas remains, as it does without this feature. On the C3 that has given no picture so far.
 
 ## Check on the C3
 
@@ -316,6 +399,7 @@ Before it: this draft reviewed again, the run authorized, playback on the TV cle
 1. **Which origins qualify.** Without playing anything new, count at the relay's openings how many first answers carry a strong `ETag`, and in how many relays every later answer came from the same address, as a yes or no each. No address, title or tag is recorded. If hardly any do both, stop here.
 2. **Traffic, nothing decoded.** Play 60 s at 4 Mbit/s with `keepFrames`. Record `stats()`, how many bytes and seconds the socket has accepted beyond the clock at each pause, the number of ranges it asks for, the memory of the service and of the app, and stalls, against the same run without. Repeat at 10 and 16 Mbit/s. Pass: the same requests and bytes, no added stall, `limited` and `rests` 0, `maxMs` under 8. Stop here if the player reads further ahead than 24 MiB hold.
 3. **Pictures.** First whether the clock read right after `pause()` is still the same a second later, since otherwise there is never a picture. Then ten pauses: early, late, just after a seek, at a whole second, and after a pause of over 30 s. Compare the numbers in the JPEGs with the clock, and with a photo of the screen for the one-picture question above. Record time to answer, messages, their size and that of the JPEGs, which have to stay within 320 × 180 and 70 KiB. Then 1080p with 10 s groups.
+   The same with an MKV played from its beginning: silent or with PCM, never sought. Compare the clock with the numbers near a change of picture as well, since a player may place the start of an MKV differently.
 4. **Letting go.** Stop, seek, exit, a second film, the app in the background, a decoder that is busy, and an origin that breaks off in the middle of an answer. Memory has to come back, playback has to resume each time.
 
 The permission stays off by default after the check, whatever the result, until that is decided. A wrong number at any point ends the check. Real films and other codecs come after that, each decided separately.

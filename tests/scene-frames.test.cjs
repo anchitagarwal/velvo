@@ -11,6 +11,7 @@ const { test } = require('node:test');
 const { Node, loadApp } = require('./fake-dom.cjs');
 const { JPEG } = require('./scene-facts-fixture.cjs');
 const { movie, numberOf, FPS } = require('./relay-frame-fixture.cjs');
+const { mkv } = require('./mkv-video-fixture.cjs');
 const { loadService } = require('./luna-fixture.cjs');
 const { parseRequest } = require('../companion/scene-facts/contract.js');
 const { NAME } = require('./scene-facts-tls.cjs');
@@ -146,18 +147,41 @@ test('it takes the pairing, the search, the analysis, the picture and a TV that 
   assert.deepEqual([s.opens[0].keep, s.arms.length, typeof s.A.sceneFacts.keeps()], [true, 1, 'string']);
 });
 
-test('nothing is kept for what no picture can come from: live TV, MKV, a late index, direct playback, an uncertain title', () => {
+test('nothing is kept for what no picture can come from: live TV, another container, a late index, direct playback, an uncertain title', () => {
   const live = play({ item: { kind: 'live', ext: undefined } });
   assert.deepEqual([live.opens.length, live.arms.length], [0, 0]);
-  const mkv = play({ item: { ext: 'mkv' }, kind: 'mkv' });
-  assert.deepEqual([mkv.opens[0].keep, mkv.arms.length], [false, 0]);
+  const avi = play({ item: { ext: 'avi' }, kind: undefined, local: null });
+  assert.deepEqual([avi.opens[0].keep, avi.arms.length], [false, 0]);
   const unnamed = play({ item: { year: '', imdbId: '' } });
   assert.deepEqual([unnamed.opens[0].keep, unnamed.arms.length], [false, 0]);
-  for (const options of [{ kind: 'mkv' }, { front: false }, { local: null }]) assert.equal(play(options).live, 0, JSON.stringify(options));
+  for (const options of [{ kind: 'avi' }, { front: false }, { local: null }, { kind: 'mkv', local: null }, { item: { ext: 'mkv' }, kind: 'mkv', consent: { frame: true } }]) assert.equal(play(options).live, 0, JSON.stringify(options));
   // Where there is none, the picture is tried as without the permission.
   const s = play({ local: null });
   s.facts();
   assert.deepEqual([s.canvas.draws, s.sent.length], [1, 1]);
+});
+
+test('an MKV is kept like an MP4, whichever of the two the listing says it is', () => {
+  // The relay says of an MKV that it has no index in front, and that is no reason.
+  for (const [ext, kind, front] of [['mkv', 'mkv', false], ['mp4', 'mkv', false], ['mkv', 'mp4', true]]) {
+    const s = play({ item: { ext }, kind, front });
+    assert.deepEqual([s.opens[0].container, s.opens[0].keep, s.arms.length, s.live, s.arm.src], [ext, true, 1, 1, undefined]);
+    s.facts();
+    s.ask.done(s.picture());
+    assert.equal(s.sent[0].body.frame, JPEG);
+  }
+  const s = play({ item: { ext: 'mkv' }, kind: 'mkv', front: false });
+  s.video.currentTime = 90;
+  assert.deepEqual([s.arms.length, s.arms[0].stopped > 0, s.live], [2, true, 1], 'a seek starts over');
+  s.arm.end(null);
+  assert.deepEqual([s.arms.length, s.live], [2, 0], 'the service cannot go on: over for this relay');
+  s.facts();
+  assert.equal(s.canvas.draws, 1, 'and the one try with the canvas as without it');
+  // Withdrawn while the relay opens.
+  const late = play({ item: { ext: 'mkv' }, kind: 'mkv', front: false, hold: true });
+  late.A.sceneFacts.saveConsent(late.A.sceneFacts.companion(), { research: true, frame: true, keep: false });
+  late.opens[0].ready();
+  assert.deepEqual([late.opens[0].keep, late.arms.length, late.live, late.video.src], [true, 1, 0, RELAY]);
 });
 
 test('armed before the player can read, never waiting, and only for the address it plays', () => {
@@ -726,6 +750,24 @@ test('the whole way: ordinary playback, two paused moments, the right pictures a
   s.R.back();
   if (s.R.top().name === 'player') s.R.back();
   await until(() => s.of('open')[0].canceled && s.of('frames').every(one => one.canceled), 'the end of everything');
+});
+
+test('the whole way with an MKV: the right pictures, and none after a seek', async t => {
+  t.mock.method(process, 'hrtime', () => [0, 0]); // a busy computer would end it
+  const film = mkv({ gops: 5, gop: 24 }), s = await whole(t, film, { item: { ext: 'mkv' } });
+  assert.deepEqual([s.of('open')[0].payload.container, s.of('open')[0].payload.frames, s.of('frames')[0].src], ['mkv', true, undefined]);
+  assert.ok((await s.read()).equals(film.file));
+  s.begin();
+  const asked = s.ranges.length;
+  for (const number of [30, 71]) {
+    assert.equal(numberIn((await s.askAt((number + 0.4) / FPS)).frame), number);
+    await s.close();
+  }
+  s.video.currentTime = 1;
+  assert.equal(s.of('frames').length, 2);
+  await s.read(film.samples[40].offset);
+  assert.equal('frame' in await s.askAt(60.4 / FPS), false);
+  assert.deepEqual([s.counts.open, s.ranges.length - asked], [0, 1], 'only playback itself asked for more');
 });
 
 test('withdrawn while playing: the service has let go, and playback and its relay go on', async t => {

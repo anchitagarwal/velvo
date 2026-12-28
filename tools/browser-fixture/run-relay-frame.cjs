@@ -11,7 +11,7 @@
 // Chrome can reach only the relays and this harness. Clips and the browser
 // profile live in temporary folders of their own and are deleted. Prints
 // counts, bytes and milliseconds. Needs ffmpeg with libx264 and Chrome.
-// Usage: node tools/browser-fixture/run-relay-frame.cjs
+// Usage: node tools/browser-fixture/run-relay-frame.cjs [mkv]     (mkv: only the part about Matroska)
 'use strict';
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
@@ -67,11 +67,12 @@ async function serve(files) {
   return {server, port:await listen(server), of:name => reads[name] || {ranges:[], sent:0}};
 }
 
-const pages = new Set();
+const pages = new Set(), services = [];
 // One app: a page, its service and the bus between them.
 async function start(relays = 1) {
   let output = null;
   const service = loadService(), calls = new Map(), tokens = {}, hooks = {};
+  services.push(service);
   const bus = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     if (req.url === '/events') { output = res; res.flushHeaders(); return; }
@@ -124,13 +125,15 @@ async function start(relays = 1) {
 // timeline(t): the number the clip shows at t, and when that picture began.
 const constant = fps => t => { const n = Math.floor(t * fps + 1e-6); return {number:n, start:n / fps}; };
 const results = {hits:[], answers:[]};
-function check(name, file, answer, timeline, compare = false) {
+// The times of a Matroska file are whole milliseconds.
+const MKV_TIME = 0.00051, MKV_EDGE = 0.0021;
+function check(name, file, answer, timeline, compare = false, slack = 0.0001) {
   assert.ok(!answer.hung && !answer.unarmed, name + ' was answered');
   results.answers.push({name, hit:answer.hit, ms:answer.ms});
   if (!answer.hit) return null;
   const jpeg = Buffer.from(answer.jpeg, 'base64'), number = readNumber(jpeg, answer.width, answer.height), wanted = timeline(answer.time);
   assert.equal(number, wanted.number, `${name}: the picture at ${answer.time.toFixed(4)} s`);
-  assert.ok(Math.abs(answer.pts - wanted.start) < 0.0001, name + ': its time');
+  assert.ok(Math.abs(answer.pts - wanted.start) < slack, name + ': its time');
   assert.ok(answer.width === 320 && answer.height === 180 && jpeg.length <= 71680 && 'data:image/jpeg;base64,'.length + answer.jpeg.length <= 98304, name + ': small');
   assert.equal(answer.disposed, true);
   const hit = {name, number, ms:answer.ms, bytes:jpeg.length};
@@ -138,15 +141,27 @@ function check(name, file, answer, timeline, compare = false) {
   results.hits.push(hit);
   return hit;
 }
+// A Matroska group counts once the first picture of the next one has arrived.
+// Paused before that, a busy computer may need a while. Nothing is asked of the
+// page or the origin for it.
+async function arrived(capture, time) {
+  for (const until = Date.now() + 15000; capture.take(time).reason === 'missing' && Date.now() < until;) await sleep(50);
+}
+// Why there was none, in numbers and reasons only.
+function explain(capture, time) {
+  const {active, ready, bytes, kept, evicted, limited, rests, cpuMs, maxMs} = capture.stats();
+  return JSON.stringify({reason:capture.take(time).reason || 'the service has it', active, ready, bytes, kept, evicted, limited, rests, cpuMs:round(cpuMs), maxMs:round(maxMs, 2), ended:services.flatMap(one => one.log).filter(entry => entry.reason).map(entry => entry.reason).slice(-3)});
+}
 // Nothing is the right answer only this close to a change of picture.
-function due(name, file, answer, fps, compare) {
-  const hit = check(name, file, answer, constant(fps), compare), pictures = answer.time * fps;
-  if (!hit) assert.ok(Math.abs(pictures - Math.round(pictures)) / fps < 0.0006, `${name}: a picture at ${answer.time} s`);
+function due(name, file, answer, fps, compare, mkv = false, capture = null) {
+  const hit = check(name, file, answer, constant(fps), compare, mkv ? MKV_TIME : undefined), pictures = answer.time * fps;
+  if (!hit) assert.ok(Math.abs(pictures - Math.round(pictures)) / fps < (mkv ? MKV_EDGE : 0.0006), `${name}: a picture at ${answer.time} s${capture ? ' ' + explain(capture, answer.time) : ''}`);
   return hit;
 }
 const totals = log => ({requests:log.ranges.length, bytes:log.sent});
 const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
 
+const onlyMkv = process.argv[2] === 'mkv';
 (async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'velvo-relay-frame-'));
   let origin;
@@ -162,8 +177,16 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
       heavy:clip(folder, 'heavy', {gop:24, bitrate:'48M', noise:60, seconds:24}),
       late:clip(folder, 'late', {seconds:10, output:['-movflags', '0']})
     };
-    files.mkv = path.join(folder, 'mkv.mkv');
-    execFileSync('ffmpeg', ['-v', 'error', '-i', files.vfr, '-map', '0', '-c', 'copy', files.mkv]);
+    const remux = (name, from, ...options) => { files[name] = path.join(folder, name + '.mkv'); execFileSync('ffmpeg', ['-v', 'error', '-i', files[from], '-map', '0', '-c', 'copy', ...options, files[name]]); };
+    // Without sound or with plain samples ffmpeg starts the video at zero. Next
+    // to AAC it starts it 21 ms later, or the sound 21 ms before zero.
+    remux('steadymkv', 'steady', '-an');
+    remux('filmmkv', 'film', '-c:a', 'pcm_s16le');
+    remux('shortmkv', 'late', '-an');
+    remux('unevenmkv', 'vfr', '-an');
+    remux('heavymkv', 'heavy', '-an');
+    remux('aacmkv', 'late');
+    remux('beforemkv', 'late', '-avoid_negative_ts', 'disabled');
     print('clips', Object.fromEntries(Object.entries(files).map(([name, file]) => [name, fs.statSync(file).size])));
     origin = await serve(files);
     const url = name => `http://127.0.0.1:${origin.port}/movie/${name}`;
@@ -171,16 +194,17 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
 
     // ---- 1. The same viewing with and without: eight pauses, to the end.
     const pauses = [0.4, 3.1, 7.77, 12.2, 17.05, 22.6, 28.9, 35.3];
-    async function viewing(mode) {
-      const app = await start(), name = 'steady_' + mode, on = mode === 'on', port = app.own[0], lead = [], read = [], sweep = {}, upstream = [];
+    async function viewing(mode, clip = 'steady') {
+      const mkv = clip === 'steadymkv', app = await start(), name = clip + '_' + mode, on = mode === 'on', port = app.own[0], lead = [], read = [], sweep = {}, upstream = [];
       try {
-        const {capture} = await app.open(url(name), {keep:on, arm:on});
+        const {capture} = await app.open(url(name), {keep:on, arm:on, container:mkv ? 'mkv' : 'mp4'});
         const apart = [];                 // pictures between ours and the last one Chrome says it presented
         for (const at of pauses) {
           const pause = await app.page.evaluate(`__pauseAt(${at})`);
           if (on) {
+            if (mkv) await arrived(capture(), pause.time);
             const before = origin.of(name).ranges.length, state = await app.page.evaluate('__state()');
-            const hit = due('steady', files.steady, await app.page.evaluate('__capture()'), 24, at === 12.2 || at === 35.3);
+            const hit = due(clip, files[clip], await app.page.evaluate('__capture()'), 24, at === 12.2 || at === 35.3, mkv, capture());
             upstream.push(origin.of(name).ranges.length - before);
             if (hit && pause.shown !== null) apart.push(Math.round(pause.shown * 24) - hit.number);
             lead.push(round(state.ahead));
@@ -205,7 +229,7 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
           const quiet = totals(origin.of(name));
           await app.page.evaluate('__stop()');
           await app.page.waitFor('__arm()');
-          check('late arm, no traffic', files.steady, await app.page.evaluate('__capture()'), constant(24));
+          check('late arm, no traffic', files[clip], await app.page.evaluate('__capture()'), constant(24));
           assert.equal(results.answers.pop().hit, false, 'nothing was kept for an arm that came too late');
           assert.deepEqual(totals(origin.of(name)), quiet, 'and nothing was fetched for it');
           assert.equal(captures.length && captures.filter(item => item.stats().active).length, 1);
@@ -214,17 +238,78 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
         return {out, ranges:log.ranges};
       } finally { await app.close(); }
     }
-    const both = await Promise.allSettled([viewing('on'), viewing('off')]);
-    for (const one of both) if (one.status === 'rejected') throw one.reason;
-    const [on, off] = both.map(one => one.value);
-    print('steady with', on.out);
-    print('steady without', off.out);
-    assert.deepEqual(on.ranges, off.ranges, 'the origin was asked for the same ranges');
-    for (const [what, side] of [['origin', 'requests'], ['origin', 'bytes'], ['player', 'requests'], ['player', 'bytes']]) assert.equal(on.out[what][side], off.out[what][side], `${what} ${side}`);
-    assert.ok(on.out.stalls <= off.out.stalls && on.out.dropped <= off.out.dropped, 'no added stall or dropped frame');
-    assert.ok(on.out.newRequestsDuringCapture.every(count => count === 0));
+    for (const clip of onlyMkv ? ['steadymkv'] : ['steady', 'steadymkv']) {
+      const both = await Promise.allSettled([viewing('on', clip), viewing('off', clip)]);
+      for (const one of both) if (one.status === 'rejected') throw one.reason;
+      const [on, off] = both.map(one => one.value);
+      print(clip + ' with', on.out);
+      print(clip + ' without', off.out);
+      assert.deepEqual(on.ranges, off.ranges, 'the origin was asked for the same ranges');
+      for (const [what, side] of [['origin', 'requests'], ['origin', 'bytes'], ['player', 'requests'], ['player', 'bytes']]) assert.equal(on.out[what][side], off.out[what][side], `${what} ${side}`);
+      assert.ok(on.out.stalls <= off.out.stalls && on.out.dropped <= off.out.dropped, 'no added stall or dropped frame');
+      assert.ok(on.out.newRequestsDuringCapture.every(count => count === 0));
+    }
 
-    // ---- 2. One page for the rest.
+    // ---- 2. Matroska: sound beside it, uneven durations, long groups, high
+    // bit rates, seeks, and the timelines that are refused.
+    const matroska = await start(8);
+    try {
+      const {page} = matroska, open = (name, options = {}) => matroska.open(url(name), {container:'mkv', ...options}), mine = {}, short = constant(24);
+      const ask = async (name, clip, timeline) => { const hit = check(name, files[clip], await page.evaluate('__capture()'), timeline, false, MKV_TIME); mine[name] = (mine[name] || []).concat(!!hit); return hit; };
+      const film = await open('filmmkv');
+      // The groups end at 10.4 and 20.9 s, and Chrome has to read that far
+      // ahead. So the pauses are in the later half of each.
+      for (const at of [5.5, 9.9, 17.5, 19.9]) {
+        const pause = await page.evaluate(`__pauseAt(${at})`);
+        await arrived(film.capture(), pause.time);
+        due('mkv, 1080p, 10 s groups, PCM sound', files.filmmkv, await page.evaluate('__capture()'), 24000 / 1001, at === 9.9, true, film.capture());
+        await page.evaluate('__play()');
+      }
+      await page.evaluate('__close()');
+      const whole = await open('shortmkv');
+      await page.evaluate('__pauseAt(2)');
+      for (const until = Date.now() + 15000; whole.capture().stats().bytes < fs.statSync(files.shortmkv).size && Date.now() < until;) await sleep(50);
+      assert.ok(whole.capture().stats().bytes >= fs.statSync(files.shortmkv).size, 'all of it was delivered ' + explain(whole.capture(), 2));
+      const quiet = totals(origin.of('shortmkv'));
+      for (const at of [2.6, 3.35, 5.02, 7.4]) {
+        await page.evaluate('__play()');
+        await page.evaluate(`__pauseAt(${at})`);
+        due('mkv, all delivered', files.shortmkv, await page.evaluate('__capture()'), 24, false, true, whole.capture());
+      }
+      assert.deepEqual(totals(origin.of('shortmkv')), quiet, 'without a byte from the origin');
+      // No way in but from the beginning.
+      await page.evaluate('__stop(), __arm(), __seek(1)');
+      await page.evaluate('__play()'); await page.evaluate('__pauseAt(1.5)');
+      assert.equal(await ask('mkv, after a seek, armed again', 'shortmkv', short), null);
+      await page.evaluate('__close()');
+      await open('steadymkv_seek', {resumeAt:20});
+      await page.evaluate('__pauseAt(20.5)');
+      assert.equal(await ask('mkv, started at 20 s', 'steadymkv', constant(24)), null);
+      await page.evaluate('__close()');
+      const heavy = await open('heavymkv');
+      for (const at of [0.52, 3.2, 6.1, 9.4]) {
+        await page.evaluate(`__pauseAt(${at})`);
+        await ask('mkv, 48 Mbit/s', 'heavymkv', constant(24));
+        await page.evaluate('__play()');
+      }
+      const stats = heavy.capture().stats();
+      print('mkv, 48 Mbit/s', {hits:mine['mkv, 48 Mbit/s'], evicted:stats.evicted, maxMemory:stats.maxMemory, limited:stats.limited, cpuMs:round(stats.cpuMs), maxMs:round(stats.maxMs, 2), active:stats.active});
+      assert.ok(stats.maxMemory <= 24 * 1048576);
+      await page.evaluate('__close()');
+      for (const [name, what, reason] of [['aacmkv', 'mkv, video starts at 21 ms', 'start'], ['beforemkv', 'mkv, sound starts before zero', 'start'], ['unevenmkv', 'mkv, uneven durations', 'blocks']]) {
+        await open(name);
+        await page.evaluate('__pauseAt(3.02)');
+        assert.equal(await ask(what, name, kept), null);
+        assert.equal(matroska.service.log.filter(entry => entry.reason).at(-1).reason, reason, name);
+        assert.equal((await page.evaluate('__state()')).error, null, 'it plays');
+        await page.evaluate('__close()');
+      }
+      assert.equal((await page.evaluate('__state()')).extra, 0);
+      print('mkv, largest message', Math.max(...matroska.service.log.map(entry => entry.bytes)));
+    } finally { await matroska.close(); }
+
+    // ---- 3. One page for the rest.
+    if (!onlyMkv) {
     const app = await start(16), page = app.page;
     try {
       // Pictures after everything was delivered: hits without any traffic.
@@ -385,8 +470,8 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
       await page.evaluate('__close()');
 
       // Not supported: refused at once, played all the same.
-      for (const [name, container] of [['mkv', 'mkv'], ['late', 'mp4']]) {
-        await app.open(url(name), {container});
+      for (const name of ['late']) {
+        await app.open(url(name));
         await page.evaluate('__pauseAt(1.02)');
         assert.equal(check(name, files[name], await page.evaluate('__capture()'), kept), null, name + ' gives nothing');
         await page.evaluate('__close()');
@@ -394,12 +479,13 @@ const print = (what, value) => console.log(what + ' ' + JSON.stringify(value));
       assert.equal((await page.evaluate('__state()')).extra, 0, 'no question had two answers');
       print('largest message', Math.max(...app.service.log.map(entry => entry.bytes)));
     } finally { await app.close(); }
+    }
 
     const groups = {};
     for (const {name, hit, ms} of results.answers) { const g = groups[name] = groups[name] || {asked:0, hits:0, hitMs:[], missMs:[]}; g.asked++; if (hit) g.hits++; (hit ? g.hitMs : g.missMs).push(ms); }
     for (const [name, g] of Object.entries(groups)) print(name, {asked:g.asked, hits:g.hits, hitMs:{median:round(median(g.hitMs)), most:g.hitMs.length ? round(Math.max(...g.hitMs)) : null}, missMs:round(median(g.missMs))});
     const why = {};
-    for (const {reason} of app.service.log) if (reason) why[reason] = (why[reason] || 0) + 1;
+    for (const {reason} of services.flatMap(one => one.log)) if (reason) why[reason] = (why[reason] || 0) + 1;
     print('reasons the service gave', why);
     print('pictures', {verified:results.hits.length, jpegBytes:median(results.hits.map(hit => hit.bytes)), differenceOf255:results.hits.filter(hit => hit.difference !== undefined).map(hit => round(hit.difference, 2))});
     print('harness process', {rssMiB:Math.round(process.memoryUsage().rss / 1048576)});

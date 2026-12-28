@@ -687,4 +687,4 @@ async function readVideoTrack(header, total, stopped = () => false) {
   }
 }
 
-module.exports = {readVideoTrack, pictureKind};
+module.exports = {readVideoTrack, pictureKind, readConfig}; // readConfig for avc-mkv.js

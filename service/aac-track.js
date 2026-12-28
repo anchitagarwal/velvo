@@ -590,4 +590,5 @@ async function readAudioTrack(container, header, total, stopped = () => false) {
 }
 
 module.exports = {readAudioTrack, head, vint, ID, FRAME_SECONDS, MAX_UNIT,
-  mp4:{need, boxes, only, inside, timescale, table, played, trimmed, breathe, mediaPlace}}; // shared with avc-track.js
+  mp4:{need, boxes, only, inside, timescale, table, played, trimmed, breathe, mediaPlace}, // shared with avc-track.js
+  mkv:{need, uint, float}}; // shared with avc-mkv.js

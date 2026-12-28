@@ -2849,7 +2849,7 @@
   // the service was told at the opening to keep video. If that is not
   // permitted any more, it is taken over and ended.
   function openFrames(kind, frontIndexed, asked) {
-    P.framesRelay = kind === 'mp4' && frontIndexed !== false;
+    P.framesRelay = kind === 'mkv' || kind === 'mp4' && frontIndexed !== false;
     P.framesResets = 0;
     startFrames();
     if (!asked || P.frames) return;
@@ -3301,7 +3301,7 @@
       if (!P.scrub || !P.scrub.pending()) abandonInvalidResume();
     }
     function openRelay(container, onReady, fastStart) {
-      keeping = container === 'mp4' && !!framesAllowed();
+      keeping = (container === 'mp4' || container === 'mkv') && !!framesAllowed();
       var close = A.openVodRelay(url, container, onReady, fastStart, resumeAt, invalidResume, keeping);
       if (request === P.loadRequest) P.closeRelay = close;
       else if (close) close();
