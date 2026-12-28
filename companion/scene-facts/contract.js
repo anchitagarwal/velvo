@@ -89,7 +89,7 @@ function parseRequest(raw) {
   if (body.v !== VERSION) fail();
   const work = only(body.work, ['kind', 'title', 'altTitles', 'year', 'imdbId', 'cut', 'season', 'episode']);
   const scene = only(body.scene, ['time', 'duration']);
-  const consent = only(body.consent, ['disclosure', 'research', 'frame', 'dialogue']);
+  const consent = only(body.consent, ['disclosure', 'research', 'frame', 'dialogue', 'local', 'preview']);
   const episode = work.kind === 'episode' || (work.kind === 'movie' ? false : fail());
   const alternatives = work.altTitles === undefined ? [] : work.altTitles;
   if (!Array.isArray(alternatives) || alternatives.length > LIMITS.altTitles) fail();
@@ -108,17 +108,21 @@ function parseRequest(raw) {
     scene: {time: whole(scene.time, 0, duration), duration},
     consent: {
       disclosure: orNull(consent.disclosure, value => plain(value, 80)),
-      research: orNull(consent.research, flag), frame: flag(consent.frame), dialogue: flag(consent.dialogue)
+      research: orNull(consent.research, flag), frame: flag(consent.frame), dialogue: flag(consent.dialogue),
+      local: consent.local === undefined ? false : consent.local === true || fail(), preview: consent.preview === undefined ? false : consent.preview === true || fail()
     },
     dialogue: [], frame: null
   };
+  // Consent for this Mac alone never comes with any for the web, and only it
+  // can let the owner of the Mac look at the picture.
+  if (out.consent.local && (out.consent.research !== null || out.consent.dialogue) || out.consent.preview && !(out.consent.local && out.consent.frame)) fail();
   // What was not permitted is refused, not ignored: the player has a fault.
   if (body.dialogue !== undefined) {
     if (!out.consent.research || !out.consent.dialogue || !Array.isArray(body.dialogue) || body.dialogue.length > LIMITS.dialogue) fail();
     out.dialogue = body.dialogue.map(line);
   }
   if (body.frame !== undefined) {
-    if (!out.consent.research || !out.consent.frame) fail();
+    if (!out.consent.research && !out.consent.local || !out.consent.frame) fail();
     out.frame = jpeg(body.frame);
   }
   return out;

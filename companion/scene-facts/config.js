@@ -39,16 +39,19 @@ function open(home = HOME) {
   function settings() {
     const value = read('config.json', null);
     if (!value) return null;
-    const research = value.research || {}, analysis = value.analysis || {}, list = given => Array.isArray(given) ? given : [];
+    const research = value.research || {}, analysis = value.analysis || {}, local = value.local || {}, list = given => Array.isArray(given) ? given : [];
     if (!/^[a-f0-9]{8,32}$/.test(value.instance) || !privateAddress(value.host) || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65535 ||
         !list(value.sources).every(host => /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(host)) || value.revision != null && !(Number.isInteger(value.revision) && value.revision >= 0) ||
         analysis.model != null && !/^[a-z0-9][a-z0-9.-]{2,80}$/.test(analysis.model) ||
+        local.program != null && !/^[a-f0-9]{64}$/.test(local.program) ||
         value.dailyCalls != null && !(Number.isInteger(value.dailyCalls) && value.dailyCalls >= 0 && value.dailyCalls <= 5000)) throw new Error('config.json holds an unusable setting.');
     if (!NAME.test(value.name) || ![value.cert, value.key].every(file => typeof file === 'string' && path.isAbsolute(file))) throw new Error('No certificate is set up. Run init again with --name, --cert and --key.');
     return {instance: value.instance, revision: value.revision || 0, host: value.host, port: value.port, name: value.name, cert: value.cert, key: value.key, sources: list(value.sources),
       dailyCalls: value.dailyCalls == null ? 200 : value.dailyCalls,
       research: {enabled: research.enabled === true, provider: research.provider || 'brave', extraSnippets: research.extraSnippets === true},
-      analysis: {enabled: analysis.enabled === true, provider: analysis.provider || 'anthropic', model: analysis.model || null}};
+      analysis: {enabled: analysis.enabled === true, provider: analysis.provider || 'anthropic', model: analysis.model || null},
+      // Clues from this Mac alone. program is the hash of the one that was built.
+      local: {enabled: local.enabled === true, preview: local.preview === true, program: local.program || null}};
   }
 
   const hash = token => crypto.createHash('sha256').update(token).digest();
@@ -73,12 +76,13 @@ function open(home = HOME) {
       return same || !now.instance;
     },
     // The revision is part of what a viewer permits. So a provider that was
-    // switched away and back has to be permitted again.
-    change(edit) {
+    // switched away and back has to be permitted again. revise is false only
+    // for a change that no player is concerned by.
+    change(edit, revise = true) {
       const value = read('config.json', null);
       if (!value) throw new Error('Run init first.');
       edit(value);
-      value.revision = (value.revision || 0) + 1;
+      if (revise) value.revision = (value.revision || 0) + 1;
       write('config.json', value);
       settings();
     },

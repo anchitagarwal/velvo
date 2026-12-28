@@ -277,4 +277,4 @@ function cardsFrom(raw, work, clues, hosts) {
   return kept.map((card, i) => [card, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([card]) => card);
 }
 
-module.exports = {cardsFrom, aboutWork, clean, fold};
+module.exports = {cardsFrom, aboutWork, clean, fold, escape, sentences, realPlace, DESCRIPTORS, HEDGE, FILMED, NAME, PLACE};
