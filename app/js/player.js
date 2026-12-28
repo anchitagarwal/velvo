@@ -2865,7 +2865,7 @@
     startFrames();
     if (!asked || P.frames) return;
     try {
-      var unwanted = A.relayFrame.arm(P.relayUrl, function () { return true; });
+      var unwanted = A.relayFrame.arm(P.relayUrl, function () { return true; }, null, null, true);
       if (unwanted) unwanted.stop();
     } catch (e) { /* the service lets go by itself after 15 s */ }
   }

@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict');
 const child = require('node:child_process');
 const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -112,9 +113,9 @@ test('a file that changes while the picture is drawn anew stops the model, and l
   assert.deepEqual(await run(() => {}, { intact: n => { if (n === 2) allowed = false; return true; } }, { check() { if (!allowed) throw new Error('revoked'); } }), ['revoked', 0, 2]);
   // What drawing or the second check took is not given again.
   let at = 0;
-  assert.deepEqual(await run(() => { at = 12000; }, { now: () => at }), ['late', 0, 2]);
+  assert.deepEqual(await run(() => { at = 30000; }, { now: () => at }), ['late', 0, 1]);
   at = 0;
-  assert.deepEqual(await run(() => {}, { now: () => at, intact: n => { if (n === 2) at = 12000; return true; } }), ['late', 0, 2]);
+  assert.deepEqual(await run(() => {}, { now: () => at, intact: n => { if (n === 2) at = 30000; return true; } }), ['late', 0, 2]);
   // The place is free again after each of them.
   let asked = 0;
   const again = analyzer(says([]), { intact: () => ++asked !== 2 });
@@ -143,14 +144,113 @@ test('one runs at a time, and it is gone at once when it is late, canceled or no
   const late = analyzer(HANG, { timeout: 300 });
   assert.equal(await code(late.look()), 'late');
   await until(() => gone(late.runs[0].pid));
-  // The time counts for all of it: what drawing took is not given again.
-  let at = 0;
-  const slow = analyzer(HANG, { now: () => at, still: async () => { at = 11950; return { pixels: Buffer.alloc(3), jpeg: Buffer.alloc(9) }; } }), from = Date.now();
-  assert.equal(await code(slow.look()), 'late');
-  assert.ok(Date.now() - from < 5000);
   // Left while the picture is drawn anew: the model never starts.
   const early = new AbortController(), left = analyzer(says([]), { still: async () => { early.abort(); return { pixels: Buffer.alloc(3), jpeg: Buffer.alloc(9, 1) }; } });
   assert.deepEqual([await code(left.look({ signal: early.signal })), left.runs.length], ['canceled', 0]);
+});
+
+test('Qwen gets 30 seconds including the redraw, and a hung model is killed at the deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let at = 0;
+  let spawnMs = 0, sent = 0;
+  const advance = ms => { at += ms; t.mock.timers.tick(ms); };
+  let model;
+  const killed = [];
+  function start() {
+    advance(spawnMs);
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { end() { sent++; } });
+    child.kill = signal => { killed.push(signal); child.emit('close', null); };
+    model = child;
+    return child;
+  }
+  const vlm = createVlm({ id: VERSION, now: () => at, intact: () => true, start,
+    still: async () => { advance(4500); return { pixels: Buffer.alloc(3), jpeg: Buffer.alloc(9) }; } });
+  const output = () => {
+    model.stdout.emit('data', Buffer.from('{"v":1,"clues":["bridge"]}\n'));
+    model.emit('close', 0);
+  };
+
+  const success = vlm.look({ frame: FRAME });
+  await Promise.resolve(); // redraw finished and the child timer is armed
+  advance(25000);
+  output();
+  assert.deepEqual(await success, ['bridge']);
+  assert.deepEqual(killed, []);
+
+  spawnMs = 2500;
+  const hung = code(vlm.look({ frame: FRAME }));
+  await Promise.resolve();
+  advance(22999);
+  assert.deepEqual(killed, []);
+  advance(1);
+  assert.deepEqual(killed, ['SIGKILL']);
+  assert.equal(await hung, 'late');
+
+  spawnMs = 25500;
+  const before = sent;
+  const lateSpawn = code(vlm.look({ frame: FRAME }));
+  await Promise.resolve();
+  assert.equal(sent, before, 'an expired spawn never receives the picture');
+  assert.deepEqual(killed, ['SIGKILL', 'SIGKILL']);
+  assert.equal(await lateSpawn, 'late');
+
+  spawnMs = 0;
+  const late = code(vlm.look({ frame: FRAME }));
+  await Promise.resolve();
+  at += 25500; // the child answer is handled before a delayed timeout callback
+  output();
+  assert.equal(await late, 'late');
+});
+
+test('a Qwen file check that exhausts the deadline never starts redraw', async () => {
+  let at = 0, redraws = 0;
+  const vlm = createVlm({ id: VERSION, now: () => at, intact: () => { at = 30000; return true; },
+    still: async () => { redraws++; return { pixels: Buffer.alloc(3), jpeg: Buffer.alloc(9) }; } });
+  assert.equal(await code(vlm.look({ frame: FRAME })), 'late');
+  assert.equal(redraws, 0);
+});
+
+test('the shipped Python runner can finish a simulated 29-second inference before its OS watchdog', t => {
+  const bootstrap = `
+import runpy, signal, sys
+from types import ModuleType, SimpleNamespace
+
+def load(*args, **kwargs):
+    # Measure the real alarm armed by main(), then advance only the model's clock.
+    seconds = signal.alarm(0)
+    if seconds <= 29:
+        signal.raise_signal(signal.SIGALRM)
+    if seconds <= 30:
+        raise RuntimeError("watchdog must outlast the Mac deadline")
+    return SimpleNamespace(config=None), None
+
+mlx = ModuleType("mlx_vlm")
+mlx.load = load
+mlx.generate = lambda *args, prompt, **kwargs: SimpleNamespace(
+    text="scene" if prompt.startswith("Which best") else "bridge", finish_reason="stop")
+prompts = ModuleType("mlx_vlm.prompt_utils")
+prompts.apply_chat_template = lambda processor, config, text, **kwargs: text
+sys.modules.update({"mlx_vlm": mlx, "mlx_vlm.prompt_utils": prompts})
+
+def fixture(frame, event, arg):
+    if event == "call" and frame.f_code.co_name == "main" and frame.f_code.co_filename == sys.argv[0]:
+        sys.settrace(None)
+        # Bypass platform probes and image decoding in this offline stand-in.
+        frame.f_globals.update(confined=lambda: True, watch=lambda parent: None, picture=lambda jpeg: jpeg,
+            sys=SimpleNamespace(flags=sys.flags, pycache_prefix=sys.pycache_prefix,
+                version_info=(3, 12), argv=sys.argv, path=sys.path))
+
+runner = sys.argv.pop(1)
+sys.settrace(fixture)
+runpy.run_path(runner, run_name="__main__")
+`;
+  const run = child.spawnSync('python3', ['-I', '-S', '-B', '-X', 'pycache_prefix=/var/empty/none',
+    '-c', bootstrap, RUNNER, '/unused/packages', '/unused/model', 'bridge'], { encoding: 'utf8', input: 'picture', timeout: 5000 });
+  if (run.error?.code === 'ENOENT') { t.skip('needs Python 3'); return; }
+  assert.equal(run.status, 0, run.error?.message || run.signal || run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), { v: 1, clues: ['bridge'] });
 });
 
 // ------------------------------------------------- the files and the sandbox
@@ -491,13 +591,16 @@ const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitle
 const LOCAL = { id: INSTANCE + ':' + VERSION, search: null, analysis: QWEN, local: true }, WEB = { id: INSTANCE + ':wikidata:' + VERSION, search: null, analysis: QWEN, web: 'Wikidata' };
 const SEEN = { research: 'local', vision: 'done', clues: [{ id: 'bridge', from: 'vision' }], cards: [] }, FOUND = { ...SEEN, research: 'done' };
 const json = value => JSON.parse(JSON.stringify(value));
-function tv({ mac: says = LOCAL, known = says, consent, lang = 'en', answer = SEEN, title = 'Glass Harbor' } = {}) {
-  const clock = { now: 1e12 }, s = loadApp({ scripts: SCRIPTS, clock }), { A, F, body } = s, sent = [];
+function tv({ mac: says = LOCAL, known = says, consent, lang = 'en', answer = SEEN, title = 'Glass Harbor', statusDelay = 0, frameDelay = 0, factsDelay = 0 } = {}) {
+  const clock = { now: 1e12 }, s = loadApp({ scripts: SCRIPTS, clock }), { A, F, body } = s, sent = [], canceled = [];
+  const after = (delay, fn) => { if (delay) s.context.setTimeout(fn, delay); else fn(); };
   s.context.window.performance = { now: () => clock.now };
   s.context.window.webOS = { service: { request(uri, { parameters, onSuccess }) {
     if (parameters.action === 'facts') sent.push(json(parameters.body));
-    onSuccess({ returnValue: true, reply: json({ v: 1, instance: INSTANCE, binding: says.id, disclosure: says, ...(parameters.action === 'facts' ? answer : {}) }) });
-    return { cancel() {} };
+    after(parameters.action === 'facts' ? factsDelay : statusDelay, () => onSuccess({
+      returnValue: true, reply: json({ v: 1, instance: INSTANCE, binding: says.id, disclosure: says, ...(parameters.action === 'facts' ? answer : {}) })
+    }));
+    return { cancel() { canceled.push(parameters.action); } };
   } } };
   A.relayFrame = null;
   A.creds = { type: 'xtream', base: 'fixture-provider', user: 'fixture-user', pass: 'fixture-password' };
@@ -505,11 +608,56 @@ function tv({ mac: says = LOCAL, known = says, consent, lang = 'en', answer = SE
   A.store.set('velvo_scene_companion', { address: ADDRESS + ':8765', name: NAME, ca: '', instance: INSTANCE, token: 'T'.repeat(43), binding: known.id, disclosure: known, grant: 'g1' });
   if (consent) A.prefs.sceneFacts = { grant: 'g1', id: known.id, research: !!known.web, frame: true, dialogue: false, keep: false, ...(known.web ? { web: 'Wikidata' } : { local: true }), ...consent };
   const item = { kind: 'movie', id: 1, title, year: '2031', imdbId: 'tt9900001', ext: 'mp4' }, node = name => body.descendants().find(one => one.getAttribute('data-key') === name);
-  const panel = A.sceneFacts.open(body, { item, copy: item, time: 600.4, duration: 7200, dialogue() { throw new Error('a line was read'); }, frame: done => done(JPEG.replace(/base64,.*/, 'base64,/9j/' + 'A'.repeat(400))) }, { live: () => true, close() { panel.close(); } });
-  clock.now += 800;
-  return { sent, node, press(name) { F.set(node(name)); node(name).onok(); clock.now += 800; }, seen: () => body.querySelector('.fp-seen'), focused: () => s.document.activeElement,
-    get state() { return body.querySelector('.facts-panel').getAttribute('data-state'); }, get text() { return body.querySelector('.facts-panel').textContent; } };
+  const panel = A.sceneFacts.open(body, { item, copy: item, time: 600.4, duration: 7200, dialogue() { throw new Error('a line was read'); },
+    frame: done => after(frameDelay, () => done(JPEG.replace(/base64,.*/, 'base64,/9j/' + 'A'.repeat(400)))) }, { live: () => true, close() { panel.close(); } });
+  if (!statusDelay && !frameDelay && !factsDelay) clock.now += 800;
+  return { sent, canceled, node, wait: s.wait, close: panel.close, press(name) { F.set(node(name)); node(name).onok(); clock.now += 800; },
+    seen: () => body.querySelector('.fp-seen'), focused: () => s.document.activeElement,
+    get state() { return body.querySelector('.facts-panel')?.getAttribute('data-state'); }, get text() { return body.querySelector('.facts-panel').textContent; } };
 }
+
+test('a Qwen picture gets a fresh panel wait after slow status and capture in both modes', () => {
+  for (const [mac, answer] of [[LOCAL, SEEN], [WEB, FOUND]]) {
+    const s = tv({ mac, answer, consent: {}, statusDelay: 7900, frameDelay: 2900, factsDelay: 34999 });
+    s.wait(10799);
+    assert.equal(s.sent.length, 0);
+    s.wait(1);
+    assert.ok(s.sent[0].frame);
+    s.wait(34998);
+    assert.equal(s.state, 'loading');
+    s.wait(1);
+    assert.ok(s.seen());
+
+    const closed = tv({ mac, answer, consent: {}, factsDelay: 31000 });
+    closed.wait(24000);
+    closed.close();
+    assert.ok(closed.canceled.includes('facts'));
+    closed.wait(10000);
+    assert.equal(closed.state, undefined);
+  }
+});
+
+test('status and capture keep their deadlines, and a hung picture request expires', () => {
+  const overdue = tv({ consent: {}, statusDelay: 8001 });
+  overdue.wait(8001);
+  assert.deepEqual(overdue.sent, []);
+  assert.match(overdue.text, /took too long/);
+
+  const missed = tv({ consent: {}, statusDelay: 7900, frameDelay: 3001, factsDelay: 31000 });
+  missed.wait(10900);
+  assert.equal(missed.sent[0].frame, undefined);
+  missed.wait(11100);
+  assert.match(missed.text, /took too long/);
+  missed.wait(31000);
+  assert.equal(missed.seen(), null);
+
+  const hung = tv({ consent: {}, factsDelay: 37001 });
+  hung.wait(36999);
+  assert.equal(hung.state, 'loading');
+  hung.wait(2);
+  assert.match(hung.text, /took too long/);
+  assert.equal(hung.seen(), null);
+});
 
 test('the TV asks for this analyzer by its name, in both modes and languages', () => {
   for (const mac of [LOCAL, WEB]) for (const lang of ['en', 'tr']) {

@@ -19,14 +19,15 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {spawn} = require('node:child_process');
+const {performance} = require('node:perf_hooks');
 const config = require('./config');
 const {CLUES} = require('./contract');
 const {createVision, trusted, programIn, once, readAnswer, VisionError, ANSWER} = require('./vision');
 
 const LISTED = fs.readFileSync(path.join(__dirname, 'vlm', 'pins.json')), PINS = JSON.parse(LISTED), RUNNER = path.join(__dirname, 'vlm', 'runner.py'), NAME = 'Qwen3-VL-2B-Instruct 4-bit (MLX)';
-// For one press in all. The TV waits longer. One at a time, as each takes about
-// two gigabytes.
-const TIMEOUT = 12000, MEMORY = 8 * 1024 ** 3;
+// For one picture on the Mac, including the redraw. The TV waits longer.
+// One at a time, as each takes about two gigabytes.
+const TIMEOUT = 30000, MEMORY = 8 * 1024 ** 3;
 // Forbids everything but what is listed: reading the system, the interpreter,
 // its packages and the model, and the graphics processor. No network, no other
 // program and no file. The compiler of Metal is a service of macOS and keeps its
@@ -111,35 +112,43 @@ async function treeHash(root) {
 // gives the child, and intact() says whether all it runs and reads is still
 // what was checked. It is asked before the picture is touched, and again when
 // the picture is there and the child is about to start, as that took time.
-function createVlm({id, still, start, intact, timeout = TIMEOUT, now = Date.now}) {
+function createVlm({id, still, start, intact, timeout = TIMEOUT, now = () => performance.now()}) {
   let busy = false;
   const same = () => { try { return intact() === true; } catch (_) { return false; } };
   // At most one, as this one was asked for one.
   const read = bytes => { const ids = readAnswer(bytes); return ids && ids.length <= 1 ? ids : null; };
 
   async function look({frame, signal, check = () => {}}) {
-    const from = now(), left = () => Math.max(1, timeout - (now() - from)), allowed = () => { check(); if (signal && signal.aborted) throw new VisionError('canceled'); };
+    const until = now() + timeout, remaining = () => until - now();
+    const allowed = () => { check(); if (signal && signal.aborted) throw new VisionError('canceled'); };
+    const within = () => { if (remaining() <= 0) throw new VisionError('late'); };
     if (busy) throw new VisionError('busy');
     busy = true;
-    let running = false, over = false, made = null;
+    let running = false, over = false, made = null, answer;
     try {
       allowed();
+      within();
       if (!same()) throw new VisionError('failed');
-      made = await still({frame, signal, check});
+      within();
+      made = await still({frame, signal, check, remaining});
       made.pixels.fill(0);
       allowed();
+      within();
       if (!same()) throw new VisionError('failed');
-      // Nothing is waited for from here on. What the check took counts as well.
+      // Redrawing and both checks use part of the model's time.
       allowed();
-      if (now() - from >= timeout) throw new VisionError('late');
+      within();
       running = true;
-      return await once({start, bytes: made.jpeg, limit: ANSWER, read, timeout: left(), signal, check, gone: () => { running = false; if (over) busy = false; }});
+      answer = await once({start, bytes: made.jpeg, limit: ANSWER, read, timeout, remaining, signal, check, gone: () => { running = false; if (over) busy = false; }});
     } finally {
       if (made) made.jpeg.fill(0);
       over = true;
       // The place is free again when the process is really gone.
       if (!running) busy = false;
     }
+    allowed();
+    within();
+    return answer;
   }
   return Object.freeze({analyzer: Object.freeze({id, name: NAME}), offline: true, look});
 }
@@ -163,7 +172,7 @@ async function verify({interpreter, packages, model, still}, pins) {
     if (await hashOf(python) !== pins.python || await treeHash(library) !== pins.library || await treeHash(packages) !== pins.packages || look() !== seen) refuse();
   } catch (_) { refuse(); }
   const code = fs.readFileSync(RUNNER, 'utf8'), ids = Object.keys(CLUES).join();
-  // Another file, prompt, limit or word is another analyzer, to be asked for anew.
+  // Another file, prompt, sandbox or word is another analyzer, to be asked for anew.
   const id = 'qwen3vl-2b-4bit.' + sha(JSON.stringify([pins, code, ids, PROFILE, ENV])).slice(0, 12);
   const args = ['-D', 'PYTHON=' + python, '-D', 'LIBRARY=' + library, '-D', 'PACKAGES=' + packages, '-D', 'MODEL=' + model, '-p', PROFILE, python, '-I', '-S', '-B', '-X', 'pycache_prefix=/var/empty/none', '-c', code, packages, model, ids];
   return {id, still, start: () => spawn('/usr/bin/sandbox-exec', args, {stdio: ['pipe', 'pipe', 'ignore'], env: ENV, cwd: '/', shell: false}),

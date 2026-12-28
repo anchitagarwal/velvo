@@ -69,7 +69,8 @@ function readStill(bytes) {
 // that come out is the answer. start() gives the child. check() throws once the
 // player may no longer ask. It is asked throughout, and the program is killed at
 // once then, or when the player hangs up. gone() is told when it really is.
-function once({start, bytes, limit, read, timeout, signal, check, gone}) {
+// remaining() optionally caps this run with the caller's ongoing deadline.
+function once({start, bytes, limit, read, timeout, remaining, signal, check, gone}) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0, settled = false, counted = true, timer = null, poll = null, child;
@@ -82,18 +83,25 @@ function once({start, bytes, limit, read, timeout, signal, check, gone}) {
       if (error) { child.kill('SIGKILL'); reject(error); } else resolve(value);
     };
     const aborted = () => settle(new VisionError('canceled'));
+    const expired = () => remaining && remaining() <= 0;
+    if (expired()) { left(); reject(new VisionError('late')); return; }
     try { child = start(); } catch (_) { left(); reject(new VisionError('failed')); return; }
     child.once('error', () => { if (child.pid === undefined) left(); settle(new VisionError('failed')); });
     child.once('close', code => {
       left();
+      if (expired()) { settle(new VisionError('late')); return; }
       const value = code === 0 ? read(Buffer.concat(chunks)) : null;
       settle(value ? null : new VisionError('failed'), value);
     });
     child.stdout.on('error', () => {});
     child.stdout.on('data', chunk => { size += chunk.length; if (size > limit) settle(new VisionError('failed')); else chunks.push(chunk); });
     child.stdin.on('error', () => {}); // it may end before it has read all
+    if (remaining && signal && signal.aborted) { aborted(); return; }
+    if (expired()) { settle(new VisionError('late')); return; }
     child.stdin.end(bytes);
-    timer = setTimeout(() => settle(new VisionError('late')), timeout);
+    const wait = remaining ? Math.min(timeout, Math.ceil(remaining())) : timeout;
+    if (remaining && wait <= 0) { settle(new VisionError('late')); return; }
+    timer = setTimeout(() => settle(new VisionError('late')), wait);
     if (check) poll = setInterval(() => { try { check(); } catch (error) { settle(error); } }, EVERY);
     if (signal) signal.addEventListener('abort', aborted);
   });
@@ -103,20 +111,20 @@ function once({start, bytes, limit, read, timeout, signal, check, gone}) {
 function createVision({file, sha, timeout = TIMEOUT}) {
   let running = 0;
 
-  async function run(task, frame, limit, read, signal, check) {
+  async function run(task, frame, limit, read, signal, check, remaining) {
     const bytes = Buffer.from(frame, 'base64');
     if (signal && signal.aborted) throw new VisionError('canceled');
     if (!smallJpeg(bytes) || !trusted(file, sha)) throw new VisionError('failed');
     if (running >= AT_ONCE) throw new VisionError('busy');
     running++;
     // The place is free again when the program is really gone.
-    return once({start: () => spawn(file, [task], {stdio: ['pipe', 'pipe', 'ignore'], env: {}, cwd: '/', shell: false}), bytes, limit, read, timeout, signal, check, gone: () => { running--; }});
+    return once({start: () => spawn(file, [task], {stdio: ['pipe', 'pipe', 'ignore'], env: {}, cwd: '/', shell: false}), bytes, limit, read, timeout, remaining, signal, check, gone: () => { running--; }});
   }
 
   return {
     analyzer: APPLE,
     look: ({frame, signal, check}) => run('classify', frame, ANSWER, readAnswer, signal, check),
-    still: ({frame, signal, check}) => run('still', frame, STILL, readStill, signal, check)
+    still: ({frame, signal, check, remaining}) => run('still', frame, STILL, readStill, signal, check, remaining)
   };
 }
 

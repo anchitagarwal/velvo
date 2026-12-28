@@ -33,12 +33,16 @@
  * A finished picture is handed over only after the service said that its arm
  * and question still count. What the service has to tell may arrive late, so
  * silence from it proves nothing.
+ *
+ * window.__velvoFrames holds what became of the last few sessions, for a look
+ * at it on a TV: fixed words and counts, no address, title, time or picture.
+ * Nothing reads it, stores it or sends it.
  */
 (function (A) {
   'use strict';
 
   var SOURCE = /^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{48}$/;
-  var ARM_MS = 4000, REPLY_MS = 3000, CAPTURE_MS = 8000;
+  var ARM_MS = 4000, REPLY_MS = 3000, CONFIRM_MS = 1000, CAPTURE_MS = 8000;
   var MAX_UNITS = 360, MAX_BYTES = 8388608, MAX_PART = 262144, MAX_CONFIG = 4096;
   var MAX_WIDTH = 4096, MAX_HEIGHT = 2304;
   var MAX_QUEUE = 8, FEED_MS = 4;           // chunks inside the decoder, and how soon to look again
@@ -50,11 +54,46 @@
     return typeof value === 'number' && value >= 0 && value <= most && Math.floor(value) === value;
   }
 
+  // Every session: {state, reason, proof, pictures, misses}. state is asked,
+  // armed, refused, silent, ended or stopped, reason why the service refused or
+  // ended it, proof what the service says of the origin's answers (proofOf in
+  // service/vod-relay.js), and misses how often there was no picture, by reason.
+  var RECORDS = 8, REASONS = 24, WORD = /^[a-z][a-z-]{0,23}$/;
+  var PROOF = ['basis', 'tag', 'index', 'resource', 'answer'];
+  function word(value) { return typeof value === 'string' && WORD.test(value) ? value : null; }
+  function record(quiet) {
+    var entry = {state: 'asked', reason: null, proof: null, pictures: 0, misses: {}};
+    if (quiet) return entry;
+    var list = window.__velvoFrames = Array.isArray(window.__velvoFrames) ? window.__velvoFrames : [];
+    list.push(entry);
+    if (list.length > RECORDS) list.splice(0, list.length - RECORDS);
+    return entry;
+  }
+  function noteState(entry, state, result) {
+    entry.state = state;
+    if (!result) return;
+    entry.reason = word(result.reason);
+    if (!result.proof || typeof result.proof !== 'object') return;
+    entry.proof = {};
+    PROOF.forEach(function (name) { entry.proof[name] = word(result.proof[name]); });
+  }
+  function noteMiss(entry, reason) {
+    var name = word(reason) || 'unknown', known = Object.prototype.hasOwnProperty.call(entry.misses, name);
+    if (known || Object.keys(entry.misses).length < REASONS) entry.misses[name] = (known ? entry.misses[name] : 0) + 1;
+  }
+
+  // Milliseconds of a clock that no one can set, or NaN without one.
+  function now() {
+    var clock = window.performance;
+    return clock && typeof clock.now === 'function' ? clock.now() : NaN;
+  }
+
   // One message to the service. done(result) comes once, with null for a
-  // failure or silence. Returns cancel. The request object is held here: the
-  // webOS library keeps only one of those made in the same millisecond, and a
+  // failure or silence, and refused(reply), if given, right before that for a
+  // failure. Returns cancel. The request object is held here: the webOS
+  // library keeps only one of those made in the same millisecond, and a
   // collected one never answers.
-  function ask(method, parameters, wait, subscribe, done) {
+  function ask(method, parameters, wait, subscribe, done, refused) {
     var request = null, over = false, timer = setTimeout(function () { finish(null); }, wait);
     function close() {
       over = true;
@@ -70,7 +109,8 @@
     }
     try {
       request = window.webOS.service.request('luna://io.github.ftanborn.velvo.stream', {
-        method: method, parameters: parameters, subscribe: subscribe, onSuccess: finish, onFailure: function () { finish(null); }
+        method: method, parameters: parameters, subscribe: subscribe, onSuccess: finish,
+        onFailure: function (reply) { if (!over && refused) refused(reply); finish(null); }
       });
       if (over && request) request.cancel();
     } catch (e) { setTimeout(function () { finish(null); }, 0); }
@@ -235,8 +275,9 @@
 
   // Asks the service to keep the video that playback receives from here on.
   // Returns at once: playback never waits for the answer. Null when this can
-  // not work here or is out of date already.
-  function arm(source, isCurrent, onEnd, before) {
+  // not work here or is out of date already. quiet: only to let go of what the
+  // service keeps, so no record of it.
+  function arm(source, isCurrent, onEnd, before, quiet) {
     var cancelBefore = before ? before.pass() : null;
     function letGo() {
       var cancel = cancelBefore;
@@ -247,7 +288,7 @@
     var account = A.creds, profile = A.profileId;
     var stopped = false;                    // by the caller, or out of date
     var closed = false;                     // the service keeps nothing for it (any more)
-    var token = null, ids = 0, active = null, cancelArm = null;
+    var token = null, ids = 0, active = null, cancelArm = null, log = null;
 
     function holds(guard) { try { return !!guard(); } catch (e) { return false; } }
     function current() {
@@ -256,6 +297,7 @@
     }
     function stop() {
       if (stopped) return;
+      if (log && !closed) log.state = 'stopped';
       stopped = closed = true;
       if (active) active.end();
       letGo();
@@ -274,14 +316,18 @@
     }
 
     if (!current()) return null;
+    log = record(quiet === true);
     cancelArm = ask('frames', {relay: source}, ARM_MS, true, function (result) {
       letGo();
       if (closed) return;
       if (result && result.event === 'armed' && !token && /^[a-f0-9]{32}$/.test(result.arm || '')) {
         token = result.arm;
+        noteState(log, 'armed', result);
         if (active) active.go();
         return;
       }
+      if (result) { log.state = 'ended'; log.reason = word(result.reason); }
+      else if (log.state === 'asked') log.state = 'silent';
       closed = true;
       token = null;
       if (active) active.fail();
@@ -289,7 +335,7 @@
       try {
         if (typeof onEnd === 'function' && current()) onEnd(result && result.event === 'end' && result.reason === 'reset' ? 'reset' : null);
       } finally { if (cancelArm) cancelArm(); }
-    });
+    }, function (reply) { noteState(log, 'refused', reply); });
     if (closed && cancelArm) cancelArm();
 
     // A question works until it has a picture the service confirmed, which is
@@ -340,6 +386,7 @@
         outcome = null;
         silent = true;                      // answered: cancel has nothing left to do
         if (active === self) active = null;
+        if (result) log.pictures++;
         done(result);
       }
       function fail() {
@@ -349,13 +396,19 @@
       }
 
       // The picture is ready. The service has the last word on it, and a yes
-      // hands it over at once: nothing is queued after that.
+      // hands it over at once: nothing is queued after that. The yes holds for
+      // the moment it was given. If the service has to take it back while it is
+      // on its way, nobody here can know, so it may not take long. A timer alone
+      // would not do: after the page stood still, a late reply may come first.
       function confirm(result) {
+        var asked = now();
         made = result;
-        cancelAsk = ask('frame', {arm: token, id: id, confirm: true}, REPLY_MS, false, function (reply) {
+        cancelAsk = ask('frame', {arm: token, id: id, confirm: true}, CONFIRM_MS, false, function (reply) {
           cancelAsk = null;
           if (!working()) return;
-          if (!reply || reply.status !== 'confirmed' || reply.id !== id) { fail(); return; }
+          var took = now() - asked;
+          if (!(took >= 0 && took <= CONFIRM_MS)) reply = null; // as if none had come
+          if (!reply || reply.status !== 'confirmed' || reply.id !== id) { noteMiss(log, reply ? 'unconfirmed' : 'silent'); fail(); return; }
           outcome = made;
           made = null;
           clean();
@@ -371,7 +424,7 @@
           cancelAsk = null;
           if (!working()) return;
           if (reply && reply.status === 'miss') collecting = false;
-          if (!reply || reply.status !== 'hit' || reply.id !== id || reply.part !== part) { fail(); return; }
+          if (!reply || reply.status !== 'hit' || reply.id !== id || reply.part !== part) { noteMiss(log, reply ? reply.reason : 'silent'); fail(); return; }
           if (!part) job = plan(reply);
           var bytes = job && bytesOf(reply.data, job.partBytes);
           if (!bytes || bytes.length !== Math.min(job.partBytes, job.bytes - part * job.partBytes)) { fail(); return; }
@@ -379,10 +432,10 @@
           if (!part) {
             var wanted = job;
             decoder = decoding(wanted, function (frame) {
-              if (!frame) { fail(); return; }
+              if (!frame) { noteMiss(log, 'decoder'); fail(); return; }
               if (!working()) { frame.close(); return; }
               stopEncoding = encoding(frame, function (jpeg, width, height) {
-                if (!jpeg) { fail(); return; }
+                if (!jpeg) { noteMiss(log, 'jpeg'); fail(); return; }
                 var result = picture(jpeg, width, height, wanted.seconds);
                 if (working()) confirm(result); else result.dispose();
               });

@@ -3,6 +3,7 @@
 // production client with throwaway certificates. Only the private address it
 // was given leads here.
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
@@ -12,7 +13,7 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 const { create, read } = require('../service/scene-facts.js');
 const { NAME, ADDRESS, CA, LEAF, authority, issue, loopback } = require('./scene-facts-tls.cjs');
-const { fakeRequest, brave, PAGES, facts } = require('./scene-facts-fixture.cjs');
+const { fakeRequest, brave, PAGES, facts, JPEG } = require('./scene-facts-fixture.cjs');
 const root = '../companion/scene-facts/';
 const { createTransport } = require(root + 'transport.js');
 const { SEARCH } = require(root + 'providers.js');
@@ -226,6 +227,63 @@ test('canceling, a newer request and the time limit end the connection, and a st
   client.cancel(gone.message);
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.deepEqual([early.seen.requests, gone.answers], [0, []]);
+});
+
+test('the HTTPS bridge extends only consented Qwen picture requests in local and Wikidata modes', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let outgoing;
+  const client = create(() => {
+    outgoing = Object.assign(new EventEmitter(), { flushHeaders() {}, destroy() { this.destroyed = true; } });
+    return outgoing;
+  });
+  const qwen = (web = false) => {
+    const binding = INSTANCE + '.2:' + (web ? 'wikidata:' : '') + 'qwen3vl-2b-4bit.0123456789ab';
+    return payload(8765, { binding, body: facts({ frame: JPEG.split(',')[1], consent: {
+      disclosure: binding, frame: true, dialogue: false, ...(web ? { wikidata: true, research: true } : { local: true, research: null })
+    } }) });
+  };
+  function reply() {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: { 'content-type': 'application/json' } });
+    outgoing.emit('response', response);
+    response.emit('data', Buffer.from('{"v":1}'));
+    response.emit('end');
+  }
+
+  for (const request of [qwen(), qwen(true)]) {
+    const pending = subscribe(client, request);
+    t.mock.timers.tick(34999);
+    assert.deepEqual(pending.answers, []);
+    reply();
+    assert.deepEqual(pending.answers, [{ returnValue: true, reply: { v: 1 } }]);
+  }
+
+  const hung = subscribe(client, qwen());
+  t.mock.timers.tick(34999);
+  assert.equal(outgoing.destroyed, undefined);
+  t.mock.timers.tick(1);
+  assert.equal(outgoing.destroyed, true);
+  reply();
+  assert.deepEqual(hung.answers.map(answer => answer.reason), ['timeout']);
+
+  const canceled = subscribe(client, qwen(true));
+  t.mock.timers.tick(25000);
+  client.cancel(canceled.message);
+  assert.equal(outgoing.destroyed, true);
+  reply();
+  assert.deepEqual(canceled.answers, []);
+
+  const missing = qwen(), declined = qwen(true);
+  delete missing.body.frame;
+  declined.body.consent.research = false;
+  const apple = qwen();
+  apple.binding = apple.body.consent.disclosure = INSTANCE + ':vision';
+  for (const request of [checking(8765), pairing(8765), payload(8765), missing, declined, apple]) {
+    const pending = subscribe(client, request);
+    t.mock.timers.tick(19999);
+    assert.deepEqual(pending.answers, []);
+    t.mock.timers.tick(1);
+    assert.deepEqual(pending.answers.map(answer => answer.reason), ['timeout']);
+  }
 });
 
 test('the service is registered beside the relay and loaded on its first use only', async () => {
