@@ -9,6 +9,7 @@
 // apart from that how many were given up or failed (loopbackCanceled).
 // opaque: local pages say that their origin is null, as on the TV, which is
 // what the relay answers to. Otherwise Chrome names them file://.
+// gpu: with the decoders of the computer, which HEVC needs.
 const {spawn} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -18,13 +19,13 @@ const CANDIDATES = [process.env.CHROME_PATH, '/Applications/Google Chrome.app/Co
   '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].filter(Boolean);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function launch({width = 1920, height = 1080, loopback = [], opaque = false} = {}) {
+async function launch({width = 1920, height = 1080, loopback = [], opaque = false, gpu = false} = {}) {
   if (!Array.isArray(loopback) || !loopback.every(port => Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('loopback takes port numbers.');
   const executable = CANDIDATES.find(candidate => fs.existsSync(candidate));
   if (!executable) throw new Error('Chrome was not found. Set CHROME_PATH.');
   if (typeof WebSocket !== 'function') throw new Error('This Node.js version has no WebSocket client.');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'velvo-fixture-'));
-  const child = spawn(executable, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+  const child = spawn(executable, ['--headless=new', ...(gpu ? [] : ['--disable-gpu']), '--no-first-run', '--no-default-browser-check',
     '--remote-debugging-port=0', '--user-data-dir=' + profile, `--window-size=${width},${height}`, '--force-device-scale-factor=1',
     ...(opaque ? [] : ['--allow-file-access-from-files']), '--host-resolver-rules=' + loopback.map(port => `MAP 127.0.0.1:${port} 127.0.0.1:${port}, `).join('') + 'MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9',
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions',

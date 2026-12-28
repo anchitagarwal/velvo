@@ -26,7 +26,9 @@ test('combines little-endian hash words with carry and wraps at 64 bits',()=>{
 });
 
 // `kept` starts from what an earlier launch left in storage, with its own key.
-function onlineSetup(kept) {
+// `now` is the clock the code under test reads, if not the real one. It runs in
+// a context of its own, where a changed Date.now of this file is not seen.
+function onlineSetup(kept,now) {
  const {A:App,store}=loadApp({scripts:['discovery']});
  if(kept)kept.forEach((value,name)=>store.set(name,value));
  const requests=[];
@@ -38,7 +40,7 @@ function onlineSetup(kept) {
   abort(){this.aborted=true;}
   reply(status,value){this.status=status;this.responseText=value;this.onload();}
  }
- vm.runInNewContext(fs.readFileSync('app/js/external-subtitles.js','utf8'),{App,Uint8Array,XMLHttpRequest:XHR});
+ vm.runInNewContext(fs.readFileSync('app/js/external-subtitles.js','utf8'),{App,Uint8Array,XMLHttpRequest:XHR,...(now?{Date:{now,parse:Date.parse}}:{})});
  if(!kept)App.externalSubtitle.saveKey('test-key');
  return {App,requests,store};
 }
@@ -451,7 +453,9 @@ test('downloads spent on a copy are remembered by identity, never twice and at m
 });
 
 test('records of spent downloads are bounded, survive bad data and fail closed', () => {
- const {App,requests}=onlineSetup(), P=App.externalSubtitle, name=App.pk('velvo_subtitle_checks');
+ // Each look at the clock is a second later, so that no two uses are at once.
+ let time=Date.now();
+ const {App,requests}=onlineSetup(null,()=>time+=1000), P=App.externalSubtitle, name=App.pk('velvo_subtitle_checks');
  signIn(App,'one');
  const [row,next]=found(App,requests,some(2));
  assert.equal(P.reserve(film,row),true);
@@ -471,12 +475,7 @@ test('records of spent downloads are bounded, survive bad data and fail closed',
  assert.equal(Object.keys(kept).length,300);
  assert.ok(!Object.keys(kept).some(key=>/"x0"/.test(key)),'the oldest go first');
  // Four accounts for each profile, the one used longest ago goes first.
- const now=Date.now;
- let time=now();
- try{
-  Date.now=()=>time+=1000;
-  for(const user of ['two','three','four','one','five']){signIn(App,user);P.reserve({...film,id:9},found(App,requests,some(1),{...film,id:9})[0]);}
- }finally{Date.now=now;}
+ for(const user of ['two','three','four','one','five']){signIn(App,user);P.reserve({...film,id:9},found(App,requests,some(1),{...film,id:9})[0]);}
  assert.equal(Object.keys(App.store.get(name).accounts).length,4);
  signIn(App,'two');assert.equal(P.checked({...film,id:9}).length,0);
  for(const user of ['one','three','four','five']){signIn(App,user);assert.equal(P.checked({...film,id:9}).length,1,user);}

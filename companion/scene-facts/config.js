@@ -29,6 +29,11 @@ const chosen = value => plain(value.local) && Object.hasOwn(value.local, 'analyz
 const sound = value => modes(value) && value.local.preview !== true && typeof value.local.program === 'string' && PROGRAM.test(value.local.program) &&
   typeof value.local.analyzer === 'string' && ANALYZER.test(value.local.analyzer);
 
+// The switch for video from the TV. It has a place of its own, where versions
+// that do not know it leave it alone.
+const video = value => value === undefined || plain(value) && Object.keys(value).every(key => ['enabled', 'program'].includes(key)) &&
+  (value.enabled === undefined || typeof value.enabled === 'boolean') && (value.program === undefined || typeof value.program === 'string' && PROGRAM.test(value.program));
+
 // Addresses of a home network or this machine. Nothing else is ever bound.
 function privateAddress(host) {
   const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host));
@@ -62,7 +67,7 @@ function open(home = HOME) {
     if (!/^[a-f0-9]{8,32}$/.test(value.instance) || !privateAddress(value.host) || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65535 ||
         !list(value.sources).every(host => /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(host)) || value.revision != null && !(Number.isInteger(value.revision) && value.revision >= 0) ||
         analysis.model != null && !/^[a-z0-9][a-z0-9.-]{2,80}$/.test(analysis.model) ||
-        local.program != null && !PROGRAM.test(local.program) || chosen(value) && !sound(value) ||
+        local.program != null && !PROGRAM.test(local.program) || !video(value.video) || chosen(value) && !sound(value) ||
         value.dailyCalls != null && !(Number.isInteger(value.dailyCalls) && value.dailyCalls >= 0 && value.dailyCalls <= 5000)) throw new Error(UNUSABLE);
     if (!NAME.test(value.name) || ![value.cert, value.key].every(file => typeof file === 'string' && path.isAbsolute(file))) throw new Error('No certificate is set up. Run init again with --name, --cert and --key.');
     return {instance: value.instance, revision: value.revision || 0, host: value.host, port: value.port, name: value.name, cert: value.cert, key: value.key, sources: list(value.sources),
@@ -74,7 +79,9 @@ function open(home = HOME) {
       // Vision, here and with Wikidata, or null.
       local: {enabled: local.enabled === true, preview: local.preview === true, program: local.program || null, analyzer: local.analyzer || null},
       // Filming locations from Wikidata, instead of the search above.
-      wikidata: {enabled: wikidata.enabled === true}};
+      wikidata: {enabled: wikidata.enabled === true},
+      // Compressed video of a paused moment, decoded here for either of the two.
+      video: {enabled: !!value.video && value.video.enabled === true, program: value.video && value.video.program || null}};
   }
 
   const hash = token => crypto.createHash('sha256').update(token).digest();

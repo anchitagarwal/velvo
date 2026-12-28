@@ -15,6 +15,7 @@ const {createTransport} = require('./transport');
 const {loadNotes} = require('./notes');
 const curate = require('./curate');
 const {createVision, build, trusted, programIn} = require('./vision');
+const video = require('./video');
 const {createWikidata} = require('./wikidata');
 const {createStill, clean, TASK} = require('./still');
 
@@ -32,6 +33,8 @@ const HELP = `Usage: node cli.js <command>
   local preview on|off                  let serve show you a picture, needs local
   local qwen check                      check the files of Qwen3-VL on this Mac, and change nothing
   local qwen on|off                     let Qwen3-VL look at the picture instead of Apple Vision, with local or wikidata
+  video build                           compile the video decoder of this Mac from its source
+  video on|off                          let the TV send a paused moment of HEVC video to be decoded here, with local or wikidata
   still-task                            print a task for a picture you attach by hand
   brief [--clue <id>]                   print a research task to paste into a scratch thread you start
   add [--leads <file>]                  check a source yourself and save one timed note
@@ -54,6 +57,7 @@ function ask(prompt) {
 }
 
 const REBUILD = 'The program for local picture clues is missing or was changed. Run: node cli.js local build';
+const REBUILD_VIDEO = 'The program that decodes video is missing or was changed. Run: node cli.js video build, or: node cli.js video off';
 const BACK = ' To go back to Apple Vision: node cli.js local qwen off';
 
 // Whether the other analyzer is to look at pictures: it was chosen, and there is
@@ -90,12 +94,19 @@ function assemble(store, exchange = null, write = null, size = () => [0, 0], qwe
   // revision, a switch to Wikidata, from it or back again among them.
   // With the other analyzer every setting has to be the same.
   const current = () => { try { const now = store.settings(); return now.instance === settings.instance && now.revision === settings.revision && (!chosen || JSON.stringify(now) === JSON.stringify(settings)); } catch (_) { return false; } };
+  // Decodes video for a picture that is looked at here, and for nothing else.
+  const decoder = () => {
+    if (!settings.video.enabled) return null;
+    const file = video.programIn(store.home), sha = settings.video.program;
+    if (!sha || !trusted(file, sha)) throw new Error(REBUILD_VIDEO);
+    return video.createVideo({file, sha});
+  };
   if (settings.local.enabled) {
     const file = programIn(store.home), sha = settings.local.program;
     if (!sha || !trusted(file, sha)) throw new Error(REBUILD);
     // Without a terminal there is nobody to show a picture to.
     const vision = chosen ? qwen.vision : createVision({file, sha}), still = settings.local.preview ? createStill({vision, write: write || (() => {}), size, home: store.home}) : null;
-    return {settings, invalid, count: notes.length, still, service: createService({instance: settings.instance, revision: settings.revision, vision, still, current, notes: () => notes})};
+    return {settings, invalid, count: notes.length, still, service: createService({instance: settings.instance, revision: settings.revision, vision, still, video: decoder(), current, notes: () => notes})};
   }
   exchange = exchange || createTransport();
   if (settings.wikidata.enabled) {
@@ -104,7 +115,7 @@ function assemble(store, exchange = null, write = null, size = () => [0, 0], qwe
     const file = programIn(store.home), sha = settings.local.program;
     if (sha && !trusted(file, sha)) throw new Error(REBUILD);
     return {settings, invalid, count: notes.length, still: null, service: createService({instance: settings.instance, revision: settings.revision, wikidata: createWikidata({exchange}),
-      vision: chosen ? qwen.vision : sha ? createVision({file, sha}) : null, current, notes: () => notes, dailyCalls: settings.dailyCalls})};
+      vision: chosen ? qwen.vision : sha ? createVision({file, sha}) : null, video: chosen || sha ? decoder() : null, current, notes: () => notes, dailyCalls: settings.dailyCalls})};
   }
   const adapter = (part, all, name) => {
     if (!settings[part].enabled) return null;
@@ -188,6 +199,18 @@ async function main(args) {
     const {id, name} = (await openQwen(store, now)).analyzer;
     if (args[2] === 'check') say(name + ', ' + id + ': all files are the right ones. ' + (now.local.analyzer === id ? 'It is on.' : now.local.analyzer ? 'Another version was chosen. To choose this one: node cli.js local qwen on' : 'It is off.'));
     else say(store.choose(id, now) ? name + ' is on. ' + (another(store.settings()) ? '' : 'It has no effect until local or wikidata is on. ') + RESTART : name + ' was on already. Nothing was changed.');
+  } else if (command === 'video' && value === 'build' && args.length === 2) {
+    if (!store.settings()) throw new Error('Run init first.');
+    process.stderr.write('Compiling. This can take a minute or two.\n');
+    const program = await video.build(store.home), {enabled} = store.settings().video;
+    store.change(all => { all.video = {...all.video, program}; }, enabled);
+    say('Built and checked. ' + (enabled ? RESTART : 'Turn it on with: node cli.js video on'));
+  } else if (command === 'video' && turned !== null && args.length === 2) {
+    const now = store.settings();
+    if (!now) throw new Error('Run init first.');
+    if (turned && !(now.video.program && trusted(video.programIn(store.home), now.video.program))) throw new Error('Run this first: node cli.js video build');
+    if (turned !== now.video.enabled) store.change(all => { all.video = {...all.video, enabled: turned}; });
+    say('video is ' + value + '. ' + (turned && !(now.local.program && (now.local.enabled || now.wikidata.enabled)) ? 'It has no effect until this Mac looks at pictures, with local or wikidata. ' : '') + RESTART);
   } else if (command === 'still-task' && args.length === 1) {
     say(TASK);
     process.stderr.write('\nPaste this into a new, empty scratch thread that you start yourself, with the picture attached by hand. See README.md.\n');
@@ -209,7 +232,8 @@ async function main(args) {
     const {settings, service, still, count, invalid} = await ready(store, null, serving ? text => process.stdout.write(text) : null, () => [process.stdout.columns, process.stdout.rows]), tls = loadTls(settings), {local} = settings, {disclosure} = service;
     say(`Address ${settings.host}:${settings.port}\nCertificate for ${settings.name}, valid until ${tls.until}\nNotes: ${count} titles${invalid ? ', ' + invalid + ' unusable files' : ''}\nWeb research: ` +
       (local.enabled ? 'off, local is on' : disclosure ? disclosure.web || disclosure.search : 'off') + '\nPicture clues: ' + (disclosure && disclosure.analysis || 'off') + (disclosure && disclosure.web && disclosure.analysis ? ', on this Mac only' : '') + (local.enabled ? ', on this Mac only\nPreview of a picture: ' + (local.preview ? 'on' : 'off') : '') +
-      (another(settings) ? '\nPicture analyzer: ' + local.analyzer + ', all files checked' : local.analyzer ? '\nPicture analyzer: Qwen3-VL is chosen, without effect until local or wikidata is on' : '') + '\nPaired players: ' + store.clients().length);
+      (another(settings) ? '\nPicture analyzer: ' + local.analyzer + ', all files checked' : local.analyzer ? '\nPicture analyzer: Qwen3-VL is chosen, without effect until local or wikidata is on' : '') +
+      (settings.video.enabled ? '\nVideo from the TV: ' + (service.frame ? 'decoded on this Mac only' : 'on, without effect until this Mac looks at pictures') : '') + '\nPaired players: ' + store.clients().length);
     if (command === 'status') return;
     const pairing = createPairing();
     const server = createServer({...settings, tls, store, service, pairing, log: text => (still ? still.say : say)(new Date().toISOString().slice(11, 19) + ' ' + text)});

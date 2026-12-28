@@ -1983,6 +1983,6 @@ test('only the player asks for it, never browsing, and none of it stores, sends 
   assert.equal(read('js/player.js').match(/relayFrame\.arm\(/g).length, 2);
   const client = fs.readFileSync('app/js/relay-frame.js', 'utf8');
   assert.doesNotMatch(client, /localStorage|sessionStorage|indexedDB|XMLHttpRequest|fetch\(|sendBeacon|console|A\.log|querySelector|<video|captureStream/);
-  for (const name of ['avc-track', 'avc-mkv', 'frame-capture', 'frame-session', 'mp4-late-index']) assert.doesNotMatch(fs.readFileSync(`service/${name}.js`, 'utf8'), /console|require\('(?:node:)?(?:https?|fs|net|child_process)'\)|speech-capture/);
+  for (const name of ['avc-track', 'hevc-params', 'hevc-track', 'avc-mkv', 'frame-capture', 'frame-session', 'mp4-late-index']) assert.doesNotMatch(fs.readFileSync(`service/${name}.js`, 'utf8'), /console|require\('(?:node:)?(?:https?|fs|net|child_process)'\)|speech-capture/);
   assert.doesNotMatch(fs.readFileSync('service/index.js', 'utf8'), /speech/i);
 });

@@ -12,9 +12,10 @@ const { Node, loadApp } = require('./fake-dom.cjs');
 const { JPEG } = require('./scene-facts-fixture.cjs');
 const { movie, numberOf, FPS } = require('./relay-frame-fixture.cjs');
 const { mkv } = require('./mkv-video-fixture.cjs');
+const { hevc } = require('./hevc-fixture.cjs');
 const { loadService } = require('./luna-fixture.cjs');
 const { parseRequest } = require('../companion/scene-facts/contract.js');
-const { NAME } = require('./scene-facts-tls.cjs');
+const { NAME, ADDRESS, CA, LEAF, loopback } = require('./scene-facts-tls.cjs');
 
 const UP = 38, OK = 13, BACK = 461, STOP = 413;
 const SCRIPTS = ['i18n', 'subtitle-overlay', 'external-subtitles', 'mkv-subtitles', 'scrub', 'subtitle-sync', 'subtitle-timing', 'subtitle-picker', 'vod-relay', 'scene-facts', 'player', 'discovery'];
@@ -86,9 +87,9 @@ function play({ kind = 'mp4', front = true, able = true, hold = false, refuse = 
   let position = 0;
   const o = app({ clock, ...options, before(o) {
     const { A } = o;
-    if (able !== null) A.relayFrame = { supported: () => able, arm(source, isCurrent, onEnd, before, quiet) {
+    if (able !== null) A.relayFrame = { supported: () => able, arm(source, isCurrent, onEnd, before, quiet, remote) {
       if (!isCurrent()) return null;
-      const one = { source, isCurrent, quiet: quiet === true, end: onEnd, stopped: 0, src: o.video.src, asks: [], at: position,
+      const one = { source, isCurrent, remote, quiet: quiet === true, end: onEnd, stopped: 0, src: o.video.src, asks: [], at: position,
         session: { stop() { one.stopped++; }, capture(seconds, still, done) {
           const ask = { seconds, still, done, canceled: 0, status: o.checks.length, sent: o.sent.length };
           one.asks.push(ask);
@@ -707,7 +708,7 @@ function pictures(counts) {
 }
 const numberIn = url => { const jpeg = Buffer.from(url.split(',')[1], 'base64'); return jpeg[4] * 256 + jpeg[5]; };
 
-async function whole(t, film, { tag = '"film"', decoder = true, consent, item, warm = false } = {}) {
+async function whole(t, film, { tag = '"film"', decoder = true, consent, item, warm = false, mac } = {}) {
   const ranges = [], server = http.createServer((req, res) => {
     if (req.url === '/movie') { res.writeHead(302, { Location: '/media' }).end(); return; }
     const [, a, b] = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range), end = b ? +b : film.file.length - 1;
@@ -718,7 +719,7 @@ async function whole(t, film, { tag = '"film"', decoder = true, consent, item, w
   const service = loadService(), counts = { open: 0 }, calls = [], url = 'http://127.0.0.1:' + server.address().port + '/movie';
   const window = decoder ? pictures(counts) : {};
   const o = app({ item, url, timers: { setTimeout, clearTimeout, setInterval: (fn, ms) => { const id = setInterval(fn, ms); id.unref(); return id; }, clearInterval }, scripts: SCRIPTS.flatMap(name => name === 'scene-facts' ? ['relay-frame', name] : [name]),
-    ...(consent ? { consent } : {}), window, bus(options, W) {
+    ...(consent ? { consent } : {}), ...(mac ? { mac } : {}), window, bus(options, W) {
       const payload = { ...options.parameters, ...(options.subscribe ? { subscribe: true } : {}) }, one = { method: options.method, payload, src: o && o.video && o.video.src, canceled: false, call: null };
       calls.push(one);
       setImmediate(() => { one.call = service.call(options.method, payload, reply => setImmediate(() => { if (!one.canceled) (reply.returnValue === false ? options.onFailure : options.onSuccess)(reply); })); if (one.canceled) one.call.cancel(); });
@@ -859,4 +860,127 @@ test('an MP4 with its index at the end: the right pictures after the start and a
   await s.read(film.samples[24].offset, film.samples[60].offset);
   assert.equal('frame' in await s.askAt(31.4 / FPS), false);
   assert.equal(s.ranges.length, asked + 2);
+});
+
+// ---- HEVC, which this TV cannot decode and the Mac may (scene-video.test.cjs)
+
+const VISION = { id: INSTANCE + ':vision:video1', search: null, analysis: 'Apple Vision', local: true, video: 1 }, OWN = { local: true, research: false, frame: true }, ALL = { ...OWN, keep: true, video: 1 };
+
+test('sending video is a permission of its own, off at first, below the one to keep it, and ends with it', () => {
+  const s = play({ mac: paired(VISION), consent: null, kind: 'mkv', item: { ext: 'mkv' } }), S = s.A.sceneFacts, press = name => { s.wait(800); s.press(name); }, on = () => ['facts-frame', 'facts-keep', 'facts-video'].map(name => s.node(name).classList.contains('hidden') ? null : s.node(name).getAttribute('aria-checked'));
+  s.facts();
+  assert.equal(s.state, 'consent');
+  assert.deepEqual(on(), ['false', null, null]);
+  press('facts-frame');
+  assert.deepEqual(on(), ['true', 'false', null]);
+  press('facts-keep');
+  assert.deepEqual(on(), ['true', 'true', 'false'], 'never chosen before');
+  assert.match(s.panel.textContent, /8 MiB, 360 frames and 10 seconds/);
+  press('facts-video');
+  assert.deepEqual(on(), ['true', 'true', 'true']);
+  press('facts-keep');
+  press('facts-keep');
+  assert.deepEqual(on(), ['true', 'true', 'false'], 'it has to be chosen again');
+  press('facts-video');
+  press('facts-allow');
+  assert.equal(s.A.prefs.sceneFacts.video, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(S.videoTo())), { host: '192.168.1.20', port: 8765, name: NAME, ca: '', token: 'T'.repeat(43), binding: VISION.id, video: 1 });
+  const mac = S.companion();
+  for (const [name, change] of Object.entries({ 'the video': () => S.saveConsent(mac, { research: true, frame: true, keep: true }), 'the memory': () => S.saveConsent(mac, { research: true, frame: true, keep: false, video: true }), 'the picture': () => S.saveConsent(mac, { research: true, frame: false, keep: true, video: true }),
+    'another version': () => { s.A.prefs.sceneFacts.video = 2; }, 'an unclear value': () => { s.A.prefs.sceneFacts.video = true; }, 'the pairing': () => S.unpair() })) {
+    S.saveConsent(mac, { research: true, frame: true, keep: true, video: true });
+    assert.ok(S.videoTo(), name);
+    change();
+    assert.equal(S.videoTo(), null, name);
+  }
+});
+
+test('a Mac without the switch, or that says it in another way, is offered nothing and gets nothing', () => {
+  for (const disclosure of [{ ...VISION, video: undefined }, { ...VISION, video: 2 }, { ...VISION, video: true }, BOTH]) {
+    const s = play({ mac: paired(JSON.parse(JSON.stringify(disclosure))), consent: disclosure === BOTH ? { ...ALL, local: undefined, research: true } : ALL, kind: 'mkv', item: { ext: 'mkv' } });
+    assert.equal(s.A.sceneFacts.videoTo(), null);
+    assert.equal(s.opens[0].keep, true, 'without the wish for HEVC');
+  }
+  for (const [ext, consent, keep] of [['mkv', ALL, 'hevc'], ['mp4', ALL, true], ['mkv', { ...OWN, keep: true }, true], ['mkv', { ...OWN, video: 1 }, false]]) {
+    const s = play({ mac: paired(VISION), consent, kind: ext, item: { ext } });
+    assert.equal(s.opens[0].keep || false, keep, ext);
+  }
+});
+
+test('the settings show it below the memory in both languages, and changing it starts the memory anew', () => {
+  for (const lang of ['tr', 'en']) {
+    const s = app({ mac: paired(VISION), consent: OWN, clock: { now: 1e12 }, before(o) { o.A.relayFrame = { supported: () => true }; o.A.prefs.uiLang = lang; o.A.applyLang(); } }), { A } = s, press = name => { s.F.set(s.node(name)); s.node(name).onok(); };
+    s.R.go('settings');
+    press('tab-facts');
+    assert.equal(s.node('facts-video'), undefined);
+    press('facts-keep');
+    assert.deepEqual([s.key(), s.node('facts-video').getAttribute('aria-checked'), s.node('facts-video').getAttribute('role')], ['facts-keep', 'false', 'switch']);
+    const panel = s.body.querySelector('.panel');
+    A.translateTree(panel);
+    assert.match(panel.textContent, /HEVC[^]*8 MiB[^]*360[^]*10/);
+    assert.equal(turkish.test(panel.textContent), lang === 'tr');
+    press('facts-video');
+    assert.equal(A.prefs.sceneFacts.video, 1);
+    press('facts-keep');
+    assert.deepEqual([s.node('facts-video'), A.sceneFacts.videoTo(), A.prefs.sceneFacts.video], [undefined, null, undefined]);
+  }
+  const s = play({ mac: paired(VISION), consent: ALL, kind: 'mkv', item: { ext: 'mkv' } }), S = s.A.sceneFacts;
+  assert.equal(s.live, 1);
+  S.saveConsent(S.companion(), { research: true, frame: true, keep: true });
+  assert.equal(s.arms[0].stopped, 1);
+});
+
+// A Mac behind verified TLS whose program is a stand-in.
+async function mac(t, decode) {
+  const store = require('../companion/scene-facts/config.js').open(fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'scene-frames-')));
+  t.after(() => fs.rmSync(store.home, { recursive: true, force: true }));
+  store.init({ host: '127.0.0.1', port: 8765, name: NAME, cert: '/x', key: '/x' });
+  const { createService } = require('../companion/scene-facts/service.js'), { createServer, createPairing } = require('../companion/scene-facts/server.js');
+  const service = createService({ instance: INSTANCE, vision: { analyzer: { id: 'vision', name: 'Apple Vision' }, look: async () => [] }, video: { version: 1, decode } });
+  const server = createServer({ host: '127.0.0.1', port: 0, name: NAME, tls: LEAF, store, service, pairing: createPairing(), log() {} }), { port } = await server.listen(), bridge = require('../service/scene-facts');
+  t.after(() => server.close());
+  Object.assign(bridge, bridge.create(loopback()));
+  return { ...paired(service.disclosure), address: `${ADDRESS}:${port}`, ca: CA.base64, token: store.addClient() };
+}
+
+test('the whole way with HEVC: the Mac makes the picture of the paused moment, and only with the permission', async t => {
+  t.mock.method(process, 'hrtime', () => [0, 0]); // a busy computer would end it
+  const film = hevc({ gops: 5, gop: 24, delay: 5333333 }), { readVideo } = require('../companion/scene-facts/video.js'), decoded = [];
+  let hang = null;
+  // 320 x 133 and, in its last bytes, how many pictures it was made from.
+  const jpeg = Buffer.concat([Buffer.from('ffd8ffc00011080085014003012200021101031101ffda000c03010002110311003f00', 'hex'), Buffer.alloc(120, 1), Buffer.from('ffd9', 'hex')]);
+  const pair = await mac(t, ({ bytes, signal }) => { decoded.push(bytes.length); return hang ? new Promise((_, reject) => signal.addEventListener('abort', () => { hang.push(1); reject(new Error('gone')); })) : Promise.resolve({ width: 320, height: 133, stamp: readVideo(bytes).stamp, jpeg }); });
+  const s = await whole(t, film, { item: { ext: 'mkv' }, mac: pair, consent: ALL, tag: null });
+  assert.deepEqual([s.of('open')[0].payload.hevc, s.of('frames')[0].payload.hevc], [true, true]);
+  assert.ok((await s.read()).equals(film.file));
+  s.begin();
+  const asked = s.ranges.length;
+  for (const number of [30, 71]) {
+    const body = await s.askAt((number + 0.5) / FPS);
+    assert.equal(body.frame, 'data:image/jpeg;base64,' + jpeg.toString('base64'));
+    assert.deepEqual(Object.keys(body.consent).sort(), ['disclosure', 'dialogue', 'frame', 'local', 'research'].sort(), 'the question itself is as ever');
+    await s.close();
+  }
+  assert.deepEqual([decoded.length, s.counts.open, s.ranges.length, s.of('frame').every(one => one.payload.confirm)], [2, 0, asked, true]);
+  // Too close to a change: none, and nothing is sent.
+  assert.equal('frame' in await s.askAt(72 / FPS), false);
+  await s.close();
+  assert.equal(decoded.length, 2);
+  // Back while the Mac works: it stops, and no question follows.
+  hang = [];
+  const sent = s.sent.length;
+  const pending = s.askAt(50.5 / FPS).catch(() => null); // which waits for one
+  await until(() => decoded.length === 3, 'the Mac to begin');
+  s.tap(BACK);
+  await until(() => hang.length === 1, 'the Mac to stop');
+  await pending;
+  assert.equal(s.sent.length, sent);
+  // Withdrawn: the service lets go, and playback goes on.
+  hang = null;
+  const S = s.A.sceneFacts, before = decoded.length;
+  S.saveConsent(S.companion(), { research: true, frame: true, keep: true });
+  assert.equal(s.of('frames')[0].canceled, true);
+  assert.ok((await s.read()).equals(film.file));
+  assert.equal('frame' in await s.askAt(30.5 / FPS), false);
+  assert.equal(decoded.length, before);
 });

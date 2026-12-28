@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The private API: POST /v1/pair, /v1/status and /v1/facts, over TLS only, on
-// one address of the home network. Logs hold event names, counts and times only.
+// one address of the home network. And /v1/still, for video, if that is on. Logs
+// hold event names, counts and times only.
 'use strict';
 
 const crypto = require('node:crypto');
 const https = require('node:https');
-const {LIMITS, VERSION, ContractError, parseRequest, only} = require('./contract');
+const {LIMITS, VERSION, SCENE, ContractError, parseRequest, only} = require('./contract');
 const {privateAddress} = require('./config');
+const {VERSION: VIDEO, BYTES} = require('./video');
+const {VisionError} = require('./vision');
 
 class Revoked extends Error {}
 class Changed extends Error {}
@@ -38,16 +41,18 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
   // A player that sent "Expect: 100-continue" holds its body back until here,
   // so one without a valid token, or that was permitted something else, never
   // gets to send a title or a picture.
-  function read(request, response) {
+  // raw: for video, as it is and of a size that was stated.
+  function read(request, response, raw = false) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
       const tooLarge = () => { const error = new ContractError(); error.status = 413; reject(error); };
-      if (+request.headers['content-length'] > LIMITS.body) { tooLarge(); return; }
+      const most = raw ? BYTES : LIMITS.body;
+      if (+request.headers['content-length'] > most) { tooLarge(); return; }
       if (/^100-continue$/i.test(request.headers.expect || '')) response.writeContinue();
-      request.on('data', chunk => { size += chunk.length; if (size > LIMITS.body) { request.pause(); tooLarge(); } else chunks.push(chunk); });
+      request.on('data', chunk => { size += chunk.length; if (size > most) { request.pause(); tooLarge(); } else chunks.push(chunk); });
       request.on('error', reject);
-      request.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (_) { reject(new ContractError()); } });
+      request.on('end', () => { if (raw) { resolve(Buffer.concat(chunks)); return; } try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (_) { reject(new ContractError()); } });
     });
   }
 
@@ -73,9 +78,11 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
     if (!privateAddress(String(request.socket.remoteAddress).replace(/^::ffff:/, ''))) { refuse(403, 'address'); return; }
     // Players are apps. A page in a browser has no business here.
     if (request.headers.origin !== undefined) { refuse(403, 'origin'); return; }
-    if (!['/v1/pair', '/v1/status', '/v1/facts'].includes(request.url)) { refuse(404, 'path'); return; }
+    // Without the switch there is no such path.
+    const still = request.url === '/v1/still' && !!service.frame;
+    if (!still && !['/v1/pair', '/v1/status', '/v1/facts'].includes(request.url)) { refuse(404, 'path'); return; }
     if (request.method !== 'POST') { refuse(405, 'method'); return; }
-    if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] || '')) { refuse(415, 'type'); return; }
+    if (!(still ? /^application\/octet-stream$/ : /^application\/json(?:;|$)/i).test(request.headers['content-type'] || '')) { refuse(415, 'type'); return; }
     try {
       if (request.url === '/v1/pair') {
         if (busy('pair')) { refuse(429, 'busy'); return; }
@@ -95,7 +102,8 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
       // with an answer it remembers, a question for permission, or Back. So from
       // either request on a picture of an earlier press is over, of any player
       // and also if this press turns out to be of no use.
-      const turn = service.arrive ? service.arrive() : undefined;
+      // Video is a part of a press that a status began.
+      const turn = service.arrive && !still ? service.arrive() : undefined;
       if (busy(client + request.url)) { refuse(429, 'busy'); return; }
       // Read anew each time, so a player that is revoked meanwhile causes no
       // further call and gets no answer.
@@ -107,33 +115,40 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
         if (only(await read(request, response), ['v']).v !== VERSION) throw new ContractError();
         check();
         log('status');
-        send(200, {v: VERSION, instance: service.instance, binding: service.binding, disclosure: service.disclosure});
+        send(200, {v: VERSION, instance: service.instance, binding: service.binding, disclosure: service.disclosure, scene: SCENE});
         return;
       }
       // The providers may have changed since the player asked. Then its body is
       // not even received.
       if (request.headers['x-scene-binding'] !== service.binding) { refuse(412, 'binding'); return; }
+      // And that the viewer permitted to send video, of this very kind.
+      if (still && request.headers['x-scene-video'] !== String(VIDEO)) { refuse(412, 'video'); return; }
       // One request per player: a new one ends the one before. So does the
       // player hanging up.
       const cancel = new AbortController();
       response.on('close', () => { if (!response.writableFinished) cancel.abort(); });
-      const wanted = parseRequest(await read(request, response));
+      const wanted = still ? await read(request, response, true) : parseRequest(await read(request, response));
       if (cancel.signal.aborted) return;
       check();
       if (active.has(client)) active.get(client).abort();
       active.set(client, cancel);
       try {
-        const answer = await service.facts(wanted, cancel.signal, check, turn);
+        const answer = await (still ? service.frame(wanted, cancel.signal, check) : service.facts(wanted, cancel.signal, check, turn));
         if (cancel.signal.aborted) throw new Error('canceled');
         check();
+        if (still) { log(`still, ${wanted.length >> 10} KiB, ${now() - started} ms`); send(200, answer); return; }
         log(`facts ${answer.research}, ${answer.cards.length} cards, ${now() - started} ms`);
         send(200, answer);
-      } finally { if (active.get(client) === cancel) active.delete(client); }
+      } finally {
+        if (still) wanted.fill(0);
+        if (active.get(client) === cancel) active.delete(client);
+      }
     } catch (error) {
       if (error instanceof Revoked) refuse(401, 'token');
       else if (error instanceof Changed) refuse(412, 'binding');
       else if (error instanceof ContractError) refuse(error.status || 400, 'request');
       else if (response.destroyed) log('canceled');
+      else if (still && error instanceof VisionError && error.code !== 'canceled') refuse(error.code === 'busy' ? 409 : 422, error.code);
       else refuse(error.message === 'canceled' || error.code === 'canceled' ? 409 : 500, error.message === 'canceled' || error.code === 'canceled' ? 'replaced' : 'internal');
     }
   }

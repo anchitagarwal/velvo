@@ -43,7 +43,8 @@
     // own ready result, so a timed-out or replaced attempt never contributes.
     var request, canceled = false, ready = false, requested = startupStamp();
     var parameters = {url: url, container: container, userAgent: navigator.userAgent, fastStart: !!fastStart, warmSeconds: warmSeconds};
-    if (keepFrames === true) parameters.frames = true;
+    if (keepFrames === true || keepFrames === 'hevc') parameters.frames = true;
+    if (keepFrames === 'hevc') parameters.hevc = true;
     var deadline = setTimeout(function () { fail(null, true); }, 6000);
     if (onMilestone) onMilestone('attempt', requested);
     function close() {
@@ -236,7 +237,8 @@
   // keepFrames: true only for a viewer who opted in to video being kept in
   // memory for A.relayFrame (docs/relay-frame.md). The service then begins
   // before the player can read. A relay prepared while browsing never has that
-  // wish, so there keeping starts with arm().
+  // wish, so there keeping starts with arm(). 'hevc': the same for one who also
+  // lets the Mac decode that (docs/relay-frame.md).
   A.openVodRelay = function (url, container, onReady, fastStart, resumeAt, onInvalidResume, keepFrames) {
     var record = currentStartup(), claimed = !!(warm && warm.url === url && warm.resumeAt === resumeTarget(resumeAt));
     var close, canceled = false, retried = false, account = A.creds, profile = A.profileId;

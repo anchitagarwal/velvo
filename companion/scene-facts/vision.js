@@ -33,7 +33,8 @@ function trusted(file, sha) {
 
 // Reads the size in the header, so that nothing but a small ordinary JPEG is
 // ever handed to the program. That one checks again, and the whole of it.
-function smallJpeg(bytes) {
+// sides: the only size that is right, if there is one.
+function smallJpeg(bytes, sides = null) {
   const end = bytes.length;
   if (end < 100 || end > BYTES || bytes.readUInt16BE(0) !== 0xffd8 || bytes.readUInt16BE(end - 2) !== 0xffd9) return false;
   let sized = false;
@@ -43,7 +44,8 @@ function smallJpeg(bytes) {
     if (marker === 0xda) return sized;
     if (marker === 0xc0) {
       if (sized || length < 8 || bytes[at + 4] !== 8) return false;
-      if ([bytes.readUInt16BE(at + 5), bytes.readUInt16BE(at + 7)].some(side => side < SIDE[0] || side > SIDE[1])) return false;
+      const height = bytes.readUInt16BE(at + 5), width = bytes.readUInt16BE(at + 7);
+      if ([height, width].some(side => side < SIDE[0] || side > SIDE[1]) || sides && (width !== sides[0] || height !== sides[1])) return false;
       sized = true;
     } else if (![0xc4, 0xdb, 0xdd, 0xfe].includes(marker) && (marker < 0xe0 || marker > 0xef)) return false;
     at += 2 + length;
@@ -130,26 +132,30 @@ function createVision({file, sha, timeout = TIMEOUT}) {
 
 const command = (file, args, options) => new Promise((resolve, reject) => execFile(file, args, {shell: false, maxBuffer: 1024 * 1024, ...options}, (error, out) => error ? reject(error) : resolve(out)));
 
-// Compiles the program from the source in this folder, with Apple's compiler,
-// into the settings folder. Returns the hash it is known by from then on.
-async function build(home) {
+// Compiles a program from its source in this folder, with Apple's compiler,
+// into a folder of the settings. Returns the hash it is known by from then on.
+// check(file, hash) throws if it is of no use here.
+async function compile({home, folder: name, program, source, check}) {
   if (process.platform !== 'darwin') throw new Error('Local picture clues need a Mac.');
-  const env = {PATH: '/usr/bin:/bin'}, folder = path.join(home, 'vision');
+  const env = {PATH: '/usr/bin:/bin'}, folder = path.join(home, name);
   // Asked first: without the tools, swiftc would open an install window.
   try { await command('/usr/bin/xcode-select', ['-p'], {env}); } catch (_) { throw new Error('Apple\'s command line tools are missing. Install them with: xcode-select --install'); }
   fs.mkdirSync(folder, {recursive: true, mode: 0o700});
-  const work = fs.mkdtempSync(path.join(folder, 'build-')), made = path.join(work, PROGRAM);
+  const work = fs.mkdtempSync(path.join(folder, 'build-')), made = path.join(work, program);
   try {
-    try { await command('/usr/bin/swiftc', ['-O', '-module-cache-path', path.join(work, 'cache'), '-o', made, SOURCE], {env: {...env, TMPDIR: work}, cwd: work, timeout: 600000}); }
-    catch (_) { throw new Error('The program could not be compiled. Its source is ' + SOURCE); }
+    try { await command('/usr/bin/swiftc', ['-O', '-module-cache-path', path.join(work, 'cache'), '-o', made, source], {env: {...env, TMPDIR: work}, cwd: work, timeout: 600000}); }
+    catch (_) { throw new Error('The program could not be compiled. Its source is ' + source); }
     fs.chmodSync(made, 0o700);
-    let answer = null;
-    try { answer = readAnswer(Buffer.from(await command(made, ['check'], {env: {}, cwd: '/', timeout: 60000, killSignal: 'SIGKILL'}))); } catch (_) { /* below */ }
-    if (!answer) throw new Error('Apple\'s classifier does not run on this Mac.');
     const sha = digest(made);
-    fs.renameSync(made, programIn(home));
+    await check(made, sha);
+    fs.renameSync(made, path.join(folder, program));
     return sha;
   } finally { fs.rmSync(work, {recursive: true, force: true}); }
 }
+const build = home => compile({home, folder: 'vision', program: PROGRAM, source: SOURCE, async check(made) {
+  let answer = null;
+  try { answer = readAnswer(Buffer.from(await command(made, ['check'], {env: {}, cwd: '/', timeout: 60000, killSignal: 'SIGKILL'}))); } catch (_) { /* below */ }
+  if (!answer) throw new Error('Apple\'s classifier does not run on this Mac.');
+}});
 
-module.exports = {createVision, build, trusted, programIn, smallJpeg, readAnswer, readStill, once, VisionError, APPLE, ANSWER};
+module.exports = {createVision, build, command, compile, trusted, programIn, smallJpeg, readAnswer, readStill, once, VisionError, APPLE, ANSWER};

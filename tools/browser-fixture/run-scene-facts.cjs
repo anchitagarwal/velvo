@@ -192,16 +192,43 @@ const helpers = `window.__fx = {
       assert.equal(await c.evaluate('document.querySelector(".fp-body").scrollTop'), 0);
       // The fixture's video holds no picture: the canvas stays as it was.
       assert.ok(net.calls.every(call => call.host === 'api.search.brave.com'));
+      // The scene: the one note with a time, and the way to the rest.
       const text = await fx('text()');
+      assert.match(text, lang === 'en' ? /^Scene facts10:00Scene facts for this moment: 1Prop/ : /^Sahne bilgisi10:00Bu anın sahne bilgileri: 1Aksesuar/);
       assert.match(text, lang === 'en' ? /The picture couldn't be read/ : /Görüntü okunamadı/);
-      assert.match(text, /Barra Point, Portugal/);
-      assert.match(text, lang === 'en' ? /does not say which scene it means/ : /hangi sahne olduğunu belirtmiyor/);
       assert.match(text, lang === 'en' ? /working ship lantern/ : /gemi feneri/);
+      assert.doesNotMatch(text, /Aveiro|Barra Point|Ortqvist/);
       assert.deepEqual(await fx('overflow()'), []);
       await shot(lang + '-results');
+      await c.sleep(750);
+      await c.key(DOWN);
+      assert.deepEqual([await fx('key()'), await active()], ['facts-title', 'facts-title']);
+      await shot(lang + '-results-row');
+      await c.key(OK);
+      await state('title');
+      assert.deepEqual([await fx('key()'), await active(), await fx('overflow()')], ['facts-card-0', 'facts-card-0', []]);
+      const general = await fx('text()');
+      assert.match(general, lang === 'en' ? /^Movie facts10:00\d · About the whole movie, not this moment\./ : /^Film bilgileri10:00\d · Filmin geneli içindir, bu an için değil\./);
+      assert.match(general, /Barra Point, Portugal/);
+      assert.match(general, lang === 'en' ? /does not say which scene it means/ : /hangi sahne olduğunu belirtmiyor/);
+      assert.doesNotMatch(general, /working ship lantern|gemi feneri/);
+      await shot(lang + '-title');
       for (let i = 0; i < 6; i++) await c.key(DOWN);
-      await shot(lang + '-results-end');
+      await shot(lang + '-title-end');
       assert.match(await fx('key()'), /facts-more/);
+      await c.key(DOWN);
+      assert.match(await fx('key()'), /facts-(?:back|close)/);
+
+      // Back leads to the scene, by key, and by pointer on its own button.
+      await c.key(BACK);
+      assert.deepEqual([await fx('panel()'), await active(), await calls()], ['results', 'facts-title', 'pause']);
+      for (const key of ['facts-title', 'facts-back']) {
+        await c.sleep(750);
+        const at = await fx(`box("${key}")`);
+        await c.click(at.x, at.y);
+      }
+      assert.equal(await fx('panel()'), 'results'); // the pointer now points at what is there instead
+      await c.move(400, 300);
 
       // One press of Back returns to the same playback.
       await c.key(BACK);

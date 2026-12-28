@@ -148,7 +148,7 @@ async function viewing({name, file, vlm, home, lang = 'en', keep = true, web = n
     for (const [i, time] of times.entries()) {
       const runs = spawned.length, had = facts.length, requests = await press(time);
       await page.waitFor('/^(?:none|results)$/.test(__state().panel)', keep ? 50000 : 20000);
-      const now = await state(), body = facts[had], seen = await page.evaluate('(function () { var n = document.querySelector(".fp-seen"); return n && n.textContent; }())'), cards = await page.evaluate('Array.prototype.map.call(document.querySelectorAll(".fp-card"), function (n) { return n.querySelector(".fp-value").textContent + (n.classList.contains("related") ? " related" : " title"); })');
+      const now = await state(), body = facts[had], seen = await page.evaluate('(function () { var n = document.querySelector(".fp-seen"); return n && n.textContent; }())'), cards = [], landed = await focus();
       assert.equal(facts.length, had + 1, 'one request');
       assert.equal(now.paused, true);
       parseRequest(body);
@@ -161,13 +161,23 @@ async function viewing({name, file, vlm, home, lang = 'en', keep = true, web = n
       } else assert.equal(seen, null, `${name} ${time}: nothing is claimed`);
       if (keep) assert.ok(now.text.includes(QWEN) && !/Apple/.test(now.text), 'names what looked');
       else assert.match(now.text, /picture couldn't be read/);
+      // None of it is a fact of the scene. What there is lies behind a row each.
+      assert.deepEqual([now.panel, await page.evaluate('document.querySelectorAll(".fp-card").length')], ['none', 0]);
+      for (const view of ['possible', 'title']) {
+        if (!await page.evaluate(`!!document.querySelector('[data-key="facts-${view}"]')`)) continue;
+        await sleep(750);
+        await page.evaluate(`App.focus.set(document.querySelector('[data-key="facts-${view}"]'))`);
+        await page.key(OK);
+        cards.push(...await page.evaluate('Array.prototype.map.call(document.querySelectorAll(".fp-card"), function (n) { return n.querySelector(".fp-value").textContent + (n.classList.contains("related") ? " related" : " title"); })'));
+        await page.key(BACK);
+      }
       const related = cards.filter(card => / related$/.test(card)), twins = web && web.some(one => one.labels.en.value === 'Old Bridge');
       if (!web) assert.deepEqual(cards, []); else {
         assert.equal(cards.length, twins ? 4 : 3);
         assert.equal(related.length, want && !(twins && want === 'bridge') ? 1 : 0, `${name} ${time}: ${related}`);
         if (related.length) assert.match(related[0], want === 'bridge' ? /^Verrin/ : /^Barra/);
       }
-      assert.equal(await focus(), cards.length ? 'facts-card-0' : 'facts-close');
+      assert.equal(landed, related.length ? 'facts-possible' : cards.length ? 'facts-title' : 'facts-close');
       assert.deepEqual(await page.evaluate('Array.prototype.filter.call(document.querySelectorAll(".facts-panel *"), function (n) { var r = n.getBoundingClientRect(); return r.width && !n.closest("svg") && (r.left < 1140 || r.right > 1920); }).length'), 0, 'nothing runs out of the panel');
       await shot(page, `${name}-${i + 1}`);
       assert.equal(origin.log.requests, requests, 'no question causes an origin request');

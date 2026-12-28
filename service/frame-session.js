@@ -21,6 +21,11 @@
 // canceled with no other after it, or ends for good, the index goes as well.
 // After a break the app may take a moment to arm again (lapse).
 //
+// HEVC, which the app cannot decode, is kept only if the app says that the
+// viewer permits to send it to the Mac for that. Then the app never gets it:
+// still() hands it to scene-facts.js, and the picture that comes back needs the
+// same {confirm}. gone() tells at once if it counts no more.
+//
 // The relay ends the capture with 'conflict' as soon as a read contradicts what
 // was read of the file's structure before. Like every end, that takes the arm
 // and its answer along at once, so {confirm} fails from then on, and the relay
@@ -41,9 +46,13 @@ function tell(message, response) {
 // vod-relay.js). With what the app is told when it arms, for diagnosis.
 function proof({relay}) { return relay.proof ? {proof:relay.proof()} : {}; }
 
-function install(session) {
-  const holder = {capture:null, reason:null, onEnd:null};
+// Whether the pictures of a capture are for the Mac to decode.
+function remote({capture}) { return !!capture.remote && capture.remote(); }
+
+function install(session, hevc) {
+  const holder = {capture:null, reason:null, onEnd:null, hevc};
   holder.capture = session.relay.watch(source => createFrameCapture(Object.assign({}, source, {
+    hevc,
     onEnd(reason) { holder.reason = reason; if (holder.onEnd) holder.onEnd(reason); }
   })));
   if (!holder.capture && !holder.reason) holder.reason = 'busy';
@@ -68,9 +77,9 @@ function lapse(session, token) {
 
 // Starts keeping video before the app, and so the player, knows the relay's
 // address. Only for a session opened with that wish. Unclaimed, it ends.
-function attach(session) {
+function attach(session, hevc = false) {
   if (session.early || session.frames) return;
-  const holder = session.early = install(session);
+  const holder = session.early = install(session, hevc);
   if (holder.reason) { forgetIndex(session); return; }
   const timer = setTimeout(() => holder.capture.stop(), CLAIM_MS);
   if (timer.unref) timer.unref();
@@ -90,8 +99,10 @@ function expired({until}) { const left = until - now(); return !(left > 0 && lef
 
 function release(frames) {
   if (!frames.answer) return;
-  clearTimeout(frames.answer.timer);
+  const {timer, gone} = frames.answer;
+  clearTimeout(timer);
   frames.answer = null;
+  if (gone) gone();
 }
 
 function arm(session, message) {
@@ -101,9 +112,12 @@ function arm(session, message) {
   }
   endLapse(session);
   let holder = session.early;
+  const hevc = !!message.payload && message.payload.hevc === true;
   session.early = null;
+  // Begun under another permission: it starts over with nothing.
+  if (holder && holder.hevc !== hevc) { if (!holder.reason) { holder.claim(); holder.capture.stop(); } holder = null; }
   if (holder && !holder.reason) holder.claim();
-  else if (!holder || holder.reason === 'stopped' || holder.reason === 'reset') holder = install(session);
+  else if (!holder || holder.reason === 'stopped' || holder.reason === 'reset') holder = install(session, hevc);
   if (holder.reason) {
     forgetIndex(session);
     tell(message, Object.assign({returnValue:false, errorText:'Frames unavailable', reason:holder.reason}, proof(session)));
@@ -116,7 +130,7 @@ function arm(session, message) {
     if (reason === 'reset') lapse(session, frames.token); else if (!frames.replaced) forgetIndex(session);
     if (!frames.canceled) tell(message, {event:'end', reason});
   };
-  tell(message, Object.assign({event:'armed', arm:frames.id}, proof(session)));
+  tell(message, Object.assign({event:'armed', arm:frames.id}, remote(holder) ? {remote:true} : {}, proof(session)));
 }
 
 // The subscription with this token is over.
@@ -133,6 +147,39 @@ function sendPart(message, frames, fields) {
   const data = answer.data.toString('base64', from, Math.min(answer.data.length, from + PART));
   if (answer.next === answer.parts) answer.data = null;
   tell(message, Object.assign({status:'hit', id:answer.id, part, data}, fields));
+}
+
+// A new question. The answer before it is over, whatever comes of this one.
+function find(frames, seconds, wanted) {
+  release(frames);
+  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 1e6) return {reason:'range'};
+  if (remote(frames.holder) !== wanted) return {reason:'codec'};
+  try { return frames.holder.capture.take(seconds); } catch (_) { return {reason:'error'}; }
+}
+function hold(frames, fields) {
+  const answer = frames.answer = Object.assign({next:0, timer:null, until:now() + ANSWER_MS, gone:null}, fields);
+  // The timer is there to let go of the video if nobody asks again.
+  answer.timer = setTimeout(() => { if (frames.answer === answer) release(frames); }, ANSWER_MS);
+  if (answer.timer.unref) answer.timer.unref();
+  return answer;
+}
+
+// The same question for HEVC, from scene-facts.js on behalf of the app: {arm, id,
+// seconds}. Gives {reason} or what the capture found, and ready(), which says
+// whether the arm and the question still count once the picture is back. gone()
+// is called at once if they end before that.
+function still(session, {arm:id, id:request, seconds}, gone) {
+  const frames = session && session.frames;
+  if (!frames || id !== frames.id) return {reason:'stale'};
+  const found = find(frames, seconds, true);
+  if (found.reason) return found;
+  const answer = hold(frames, {id:request, data:null, parts:1, gone});
+  return Object.assign(found, {ready() {
+    answer.gone = null;
+    if (frames.answer !== answer || expired(answer)) return false;
+    answer.next = 1;
+    return true;
+  }});
 }
 
 // Always answers, once. {seconds} asks for the picture at that time and gets
@@ -158,22 +205,16 @@ function frame(session, message) {
       if (collected) tell(message, {status:'confirmed', id:request}); else miss('stale');
       return;
     }
-    if (part !== answer.next || part === answer.parts) { release(frames); miss('stale'); return; }
+    if (!answer.data || part !== answer.next || part === answer.parts) { release(frames); miss('stale'); return; }
     sendPart(message, frames);
     return;
   }
-  release(frames);
-  if (!Number.isFinite(seconds) || seconds < 0 || seconds > 1e6) { miss('range'); return; }
-  let found;
-  try { found = frames.holder.capture.take(seconds); } catch (_) { found = {reason:'error'}; }
+  const found = find(frames, seconds, false);
   if (found.reason) { miss(found.reason); return; }
-  const answer = frames.answer = {id:request, data:found.data, parts:Math.ceil(found.data.length / PART), next:0, timer:null, until:now() + ANSWER_MS};
-  // The timer is there to let go of the video if nobody asks again.
-  answer.timer = setTimeout(() => { if (frames.answer === answer) release(frames); }, ANSWER_MS);
-  if (answer.timer.unref) answer.timer.unref();
+  const answer = hold(frames, {id:request, data:found.data, parts:Math.ceil(found.data.length / PART)});
   sendPart(message, frames, {codec:found.codec, description:found.description.toString('base64'), width:found.width, height:found.height,
     sizes:found.units.map(unit => unit.size), stamps:found.units.map(unit => unit.stamp), target:found.target, seconds:found.seconds,
     bytes:found.data.length, parts:answer.parts, partBytes:PART});
 }
 
-module.exports = {attach, arm, disarm, frame};
+module.exports = {attach, arm, disarm, frame, still};

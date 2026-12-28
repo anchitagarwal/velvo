@@ -606,6 +606,14 @@ test('notes stay, with those for this moment first and no place twice', async ()
   assert.deepEqual([down.research, texts(down)], ['network', alone]);
 });
 
+test('a note of a place that ends at the paused second gives way to that place from Wikidata once the moment is past it', async () => {
+  const source = { title: 'Own notes', url: 'https://example.org/notes' };
+  const notes = [readNote({ work: { kind: 'movie', title: 'Glass Harbor', year: 2031, duration: 7200 }, facts: [{ template: 'scene_filmed_at', values: { place: 'Barra Point Light, Portugal' }, clue: 'lighthouse', from: 590, to: 600, source }] })];
+  const m = mac([film()], { notes: () => notes }), texts = answer => answer.cards.map(card => card.values.place + ' ' + card.match + ' ' + card.origin);
+  assert.deepEqual(texts(await m.ask({}, { scene: { time: 600, duration: 7200 } })), ['Barra Point Light, Portugal scene notes', 'Verrin Bridge, Portugal related wikidata', 'Aveiro, Portugal title wikidata']);
+  assert.deepEqual(texts(await m.ask({}, { scene: { time: 600, duration: 7200, past: true } })), ['Verrin Bridge, Portugal related wikidata', 'Aveiro, Portugal title wikidata', 'Barra Point Light, Portugal title wikidata']);
+});
+
 test('one call at a time, all of them within a limit, and quiet for longer and longer after a refusal', async () => {
   let open = 0, most = 0;
   const world = wikidata([film(), film({ P345: 'tt9900009' }, 'Q990000109', 'Quiet Bay')]), net = fakeRequest(call => ({ ...world.answer(call), delay: 5 })), exchange = createTransport(net.request);
@@ -864,6 +872,7 @@ function tv({ mac: says = OPEN, known = says, consent, lang = 'en', answer = () 
     press(name) { F.set(node(name)); node(name).onok(); clock.now += 800; },
     get state() { const panel = body.querySelector('.facts-panel'); return panel && panel.getAttribute('data-state'); },
     get text() { return body.querySelector('.facts-panel').textContent; },
+    get rows() { return ['possible', 'title'].filter(name => node('facts-' + name)); },
     get focus() { return s.document.activeElement.getAttribute('data-key'); },
     get toggles() { return ['frame', 'keep', 'preview', 'dialogue'].filter(name => node('facts-' + name)).map(name => name + (node('facts-' + name).classList.contains('hidden') ? ' hidden' : ' ' + node('facts-' + name).getAttribute('aria-checked'))); },
     get saved() { return json(A.prefs.sceneFacts || null); }
@@ -886,14 +895,21 @@ test('the TV names Wikidata and what goes there before anything is sent, with ev
     s.press('facts-allow');
     assert.deepEqual(s.saved, { grant: 'g1', id: ID, web: 'Wikidata', research: true, dialogue: false, frame: true, keep: false });
     assert.deepEqual(s.requests[0].body.consent, allow());
-    assert.deepEqual([s.state, s.focus], ['results', 'facts-card-0']);
+    assert.deepEqual([s.state, s.rows, s.focus, /Verrin|Aveiro/.test(s.text)], ['none', ['possible', 'title'], 'facts-possible', false]);
+    const plain = () => { assert.doesNotMatch(s.text, /This scene|Bu sahne/); if (lang === 'en') assert.doesNotMatch(s.text, /[çğıöşüÇĞİÖŞÜ]/); };
+    plain();
+    s.press('facts-possible');
+    assert.deepEqual([s.state, s.focus, !!s.node('facts-card-1')], ['possible', 'facts-card-0', false]);
     assert.match(s.node('facts-card-0').textContent, doubt);
     assert.match(s.node('facts-card-0').textContent, new RegExp('www\\.wikidata\\.org/wiki/' + WORK + '#P915 · ' + AT.bridge));
     assert.match(s.node('facts-card-0').getAttribute('aria-label'), lang === 'en' ? /Possibly related/ : /Belki ilgili/);
-    assert.match(s.node('facts-card-1').textContent, lang === 'en' ? /The title in general/ : /Yapımın geneli/);
     assert.match(s.node('facts-more').textContent, whole);
-    assert.doesNotMatch(s.text, /This scene|Bu sahne/);
-    if (lang === 'en') assert.doesNotMatch(s.text, /[çğıöşüÇĞİÖŞÜ]/);
+    plain();
+    s.press('facts-back');
+    s.press('facts-title');
+    assert.match(s.node('facts-card-0').textContent, lang === 'en' ? /The title in general/ : /Yapımın geneli/);
+    assert.match(s.node('facts-more').textContent, whole);
+    plain();
     // The same moment again is remembered, but only after the Mac was checked.
     s.open();
     assert.deepEqual([s.requests.length, s.now.checks], [1, 3]);
@@ -912,15 +928,18 @@ test('without a picture program there is no picture to permit, and OK by mistake
   s.press('facts-local');
   assert.deepEqual([s.state, s.saved.research, s.now.frames, s.requests[0].body.consent.research], ['none', false, 0, false]);
   const yes = tv({ mac: BLIND, consent: {}, answer: () => ({ research: 'done', vision: 'off', clues: [], cards: [card('Aveiro')] }) }).open();
-  assert.deepEqual([yes.state, yes.now.frames, yes.node('facts-retry')], ['results', 0, undefined]);
+  assert.deepEqual([yes.state, yes.rows, yes.now.frames, yes.node('facts-retry')], ['none', ['title'], 0, undefined]);
 });
 
 test('for an episode the facts are those of the series', () => {
   for (const [lang, tag, whole, doubt] of [['en', /The series in general/, /about the series as a whole.*which episode or scene/, /of the series, not of any episode or scene/], ['tr', /Dizinin geneli/, /dizinin geneli içindir.*Hangi bölüm/, /dizinin çekim yeri.*hangi bölüm/]]) {
     const s = tv({ lang, kind: 'series', consent: { frame: true } }).open();
-    assert.equal(s.state, 'results');
+    assert.deepEqual([s.state, s.rows], ['none', ['possible', 'title']]);
+    s.press('facts-possible');
     assert.match(s.node('facts-card-0').textContent, doubt);
-    assert.match(s.node('facts-card-1').textContent, tag);
+    s.press('facts-back');
+    s.press('facts-title');
+    assert.match(s.node('facts-card-0').textContent, tag);
     assert.match(s.node('facts-more').textContent, whole);
   }
 });
@@ -952,14 +971,14 @@ test('an answer that claims more than was asked, seen or said is refused or left
   const bad = [{ match: 'scene', from: 590, to: 700 }, { match: 'related' }, { match: 'related', clue: 'boat' }, { clue: 'bridge' }, { from: 1, to: 2 }, { template: 'note', kind: 'prop' }, { values: { place: 'x\u202ey' } }, { values: { place: 'www.example.com' } },
     ...['http://www.wikidata.org/wiki/Q1#P915', 'https://www.wikidata.org.example.com/wiki/Q1#P915', 'https://www.wikidata.org/wiki/Q1', 'https://www.wikidata.org/wiki/Q1#P840', 'https://www.wikidata.org/wiki/Q1?x#P915', 'https://www.wikidata.org/wiki/Q01#P915'].map(url => ({ source: { ...SOURCE, url } })),
     { source: { ...SOURCE, title: 'Other' } }, { source: { ...SOURCE, place: undefined } }, { source: { ...SOURCE, place: 'https://example.org/wiki/Q1' } }];
-  bad.forEach(over => { const s = tv({ consent: { frame: true }, answer: () => ({ ...BRIDGED, cards: [card('Bad', over), card('Fine')] }) }).open(); assert.deepEqual([s.node('facts-card-0').textContent.includes('Fine'), s.node('facts-card-1')], [true, undefined], JSON.stringify(over)); });
+  bad.forEach(over => { const s = tv({ consent: { frame: true }, answer: () => ({ ...BRIDGED, cards: [card('Bad', over), card('Fine')] }) }).open(); assert.deepEqual([s.state, s.rows], ['none', ['title']], JSON.stringify(over)); s.press('facts-title'); assert.deepEqual([s.node('facts-card-0').textContent.includes('Fine'), s.node('facts-card-1')], [true, undefined], JSON.stringify(over)); });
 });
 
 test('a picture that is missing or late leaves the places, says so, and is tried again at the next press', () => {
   const facts = { research: 'done', clues: [], cards: [card('Aveiro')] };
   for (const [vision, text, kept] of [['missing', /couldn't be read, so the search went on without it/, false], ['late', /couldn't look at the picture, so/, false], ['busy', /couldn't look at the picture, so/, false], ['none', /recognized nothing it knows/, true]]) {
     const s = tv({ consent: { frame: true }, answer: () => ({ ...facts, vision }), ...(vision === 'missing' ? { frame: done => done(null) } : {}) }).open();
-    assert.deepEqual([s.state, !!s.node('facts-retry')], ['results', !kept], vision);
+    assert.deepEqual([s.state, s.rows, !!s.node('facts-retry')], ['none', ['title'], !kept], vision);
     assert.match(s.text, text);
     assert.doesNotMatch(s.text, /Possibly|guess/);
     s.open();

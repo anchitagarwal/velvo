@@ -18,6 +18,10 @@
  *
  * isCurrent has to cover the relay, the account and profile, the title, copy
  * and tracks and the load, and be false for good once any of them changed.
+ * remote, if given, says where a picture that this TV cannot decode may be made
+ * from the kept video, or null if nowhere. It is asked for each one, and it is
+ * the caller's permission for that. The video goes there from the service. It
+ * never comes here, and only the finished JPEG comes back.
  * done gets one answer, a picture or null, unless the question was canceled
  * or is out of date by then. It is never called before capture returned.
  * onEnd, if given, is told once if the service keeps nothing (any more):
@@ -43,6 +47,7 @@
 
   var SOURCE = /^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{48}$/;
   var ARM_MS = 4000, REPLY_MS = 3000, CONFIRM_MS = 1000, CAPTURE_MS = 8000;
+  var STILL_MS = 9500, REMOTE_MS = 11000;   // from a Mac, which the service gives 9 s
   var MAX_UNITS = 360, MAX_BYTES = 8388608, MAX_PART = 262144, MAX_CONFIG = 4096;
   var MAX_WIDTH = 4096, MAX_HEIGHT = 2304;
   var MAX_QUEUE = 8, FEED_MS = 4;           // chunks inside the decoder, and how soon to look again
@@ -277,7 +282,7 @@
   // Returns at once: playback never waits for the answer. Null when this can
   // not work here or is out of date already. quiet: only to let go of what the
   // service keeps, so no record of it.
-  function arm(source, isCurrent, onEnd, before, quiet) {
+  function arm(source, isCurrent, onEnd, before, quiet, remote) {
     var cancelBefore = before ? before.pass() : null;
     function letGo() {
       var cancel = cancelBefore;
@@ -288,6 +293,7 @@
     var account = A.creds, profile = A.profileId;
     var stopped = false;                    // by the caller, or out of date
     var closed = false;                     // the service keeps nothing for it (any more)
+    var elsewhere = false;                  // the pictures are for remote to make
     var token = null, ids = 0, active = null, cancelArm = null, log = null;
 
     function holds(guard) { try { return !!guard(); } catch (e) { return false; } }
@@ -315,13 +321,17 @@
       };
     }
 
+    function place() { try { return typeof remote === 'function' && remote() || null; } catch (e) { return null; } }
+    var wanted = {relay: source};
     if (!current()) return null;
+    if (place()) wanted.hevc = true;
     log = record(quiet === true);
-    cancelArm = ask('frames', {relay: source}, ARM_MS, true, function (result) {
+    cancelArm = ask('frames', wanted, ARM_MS, true, function (result) {
       letGo();
       if (closed) return;
       if (result && result.event === 'armed' && !token && /^[a-f0-9]{32}$/.test(result.arm || '')) {
         token = result.arm;
+        elsewhere = result.remote === true;
         noteState(log, 'armed', result);
         if (active) active.go();
         return;
@@ -447,15 +457,34 @@
           if (!over && part < job.parts - 1) collect({part: part + 1}, part + 1);
         });
       }
+      // The same picture, made by the Mac. The service checks who that is and
+      // that it is of this very moment.
+      function fromElsewhere() {
+        var to = place(), parameters = {arm: token, id: id, seconds: seconds}, reason = 'silent', end = null, got = false;
+        if (!to) { noteMiss(log, 'unpermitted'); fail(); return; }
+        ['host', 'port', 'name', 'ca', 'token', 'binding', 'video'].forEach(function (key) { parameters[key] = to[key]; });
+        end = ask('sceneStill', parameters, STILL_MS, true, function (reply) {
+          got = true;
+          cancelAsk = null;
+          if (end) end();
+          if (!working()) return;
+          var still = reply && reply.still, jpeg = still && bytesOf(still.jpeg, MAX_JPEG), n = jpeg ? jpeg.length : 0;
+          if (!jpeg || !fits(n) || jpeg[0] !== 255 || jpeg[1] !== 216 || jpeg[n - 2] !== 255 || jpeg[n - 1] !== 217 || !whole(still.width, WIDTH) || !whole(still.height, HEIGHT) ||
+              !still.width || !still.height || typeof still.seconds !== 'number' || !(still.seconds >= 0 && still.seconds <= seconds)) { noteMiss(log, reply ? 'jpeg' : reason); fail(); return; }
+          confirm(picture(jpeg, still.width, still.height, still.seconds));
+        }, function (reply) { reason = reply && reply.reason; });
+        if (got) end(); else if (!over) cancelAsk = end;
+      }
       function go() {
         if (asked || !working()) return;
         asked = true;
+        if (elsewhere) { fromElsewhere(); return; }
         collect({seconds: seconds}, 0);
       }
 
       var self = active = {go: go, fail: fail, end: end};
       if (typeof done !== 'function' || typeof stillPausedAtTarget !== 'function') { end(); return function () {}; }
-      timer = setTimeout(fail, CAPTURE_MS);
+      timer = setTimeout(fail, elsewhere ? REMOTE_MS : CAPTURE_MS);
       if (!valid()) return end;
       if (closed || typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0) fail();
       else if (token) go();

@@ -5,8 +5,8 @@
 // already holds, and follows its blocks from the first cluster on, for
 // frame-capture.js. Like avc-track.js it accepts one narrow, checkable case
 // (clear, progressive H.264 with square pixels, on a timeline that starts at
-// zero) and names the first reason to refuse anything else. It requests
-// nothing.
+// zero) and names the first reason to refuse anything else. HEVC only if the
+// caller asks for it (hevc-track.js). It requests nothing.
 //
 // There is no list of samples here. What a picture is, and when it is shown,
 // is known only from the elements in between. So they are followed one by one,
@@ -16,6 +16,7 @@
 
 const {head, vint, ID, mkv} = require('./aac-track');
 const {readConfig} = require('./avc-track');
+const {readHevcConfig} = require('./hevc-track');
 const {need, uint, float} = mkv;
 
 const V = {
@@ -40,12 +41,16 @@ const VIDEO = 1, SOUND = 2, OTHERS = [SOUND, 17, 33]; // subtitles and metadata,
 // What a block group may say about a picture without changing it, or how the
 // next ones have to be decoded: duration, references, priority.
 const ABOUT = [0x9b, 0xfb, 0xfa, ID.VOID, ID.CRC];
-const AVC = Buffer.from('V_MPEG4/ISO/AVC', 'latin1'), MATROSKA = Buffer.from('matroska', 'latin1');
+const AVC = Buffer.from('V_MPEG4/ISO/AVC', 'latin1'), HEVC = Buffer.from('V_MPEGH/ISO/HEVC', 'latin1'), MATROSKA = Buffer.from('matroska', 'latin1');
 const BEFORE = [ID.SEEK_HEAD, ID.INFO, ID.TRACKS, ID.TAGS, ID.CHAPTERS, ID.ATTACHMENTS, ID.CUES, ID.VOID, ID.CRC];
 // A further seek head could lead to chapters or tracks no one looked at.
 const AFTER = [ID.CLUSTER, ID.CUES, ID.TAGS, ID.ATTACHMENTS, ID.VOID, ID.CRC];
 const SOUGHT = [ID.INFO, ID.TRACKS, ID.CHAPTERS, ID.CLUSTER, ID.CUES, ID.TAGS, ID.ATTACHMENTS]; // the same for what a seek head may name
 const MAX_TICK = 1000000;              // ns. Coarser ones cannot tell pictures apart
+// Seconds that the sound may be late by its own account, with HEVC. Players
+// differ in what they make of that. frame-capture.js takes a picture only if it
+// is the right one either way, which half a picture at 24 a second rules out.
+const MAX_DELAY = 0.02;
 const HEADER = 32;                     // more than the header of any element and block takes
 
 // ---- the header
@@ -83,15 +88,15 @@ function number(bytes, list, id, missing, reason) {
   return item && item.end > item.start ? uint(bytes, item, reason) : missing;
 }
 
-function readVideo(bytes, entry, step) {
+function readVideo(bytes, entry, step, hevc) {
   need(!one(entry, ID.ENCODINGS, 'encoding'), 'encoding');
-  need(same(bytes, one(entry, ID.CODEC, 'codec'), AVC), 'codec');
+  need(hevc || same(bytes, one(entry, ID.CODEC, 'codec'), AVC), 'codec');
   need(number(bytes, entry, V.ENABLED, 1, 'layout') === 1, 'video-tracks');
   need(entry.every(item => ENTRY.includes(item.id)) && !number(bytes, entry, V.ADDITIONS, 0, 'codec'), 'codec');
   need(!number(bytes, entry, V.PREROLL, 0, 'edits'), 'edits');
   const setup = one(entry, ID.PRIVATE, 'config'), shape = one(entry, V.VIDEO, 'config');
   need(setup && shape, 'config');
-  const config = readConfig(bytes, setup), list = elements(bytes, shape.start, shape.end, 'config', step);
+  const config = (hevc ? readHevcConfig : readConfig)(bytes, setup), list = elements(bytes, shape.start, shape.end, 'config', step);
   const field = (id, missing) => number(bytes, list, id, missing, 'config');
   need(list.every(item => PICTURE.includes(item.id)), 'rotation'); // a projection turns it, and what is unknown might
   need([0, 2].includes(field(V.INTERLACED, 0)) && [0, 2].includes(field(V.FIELD_ORDER, 2)), 'interlaced');
@@ -106,7 +111,7 @@ function readVideo(bytes, entry, step) {
   return config;
 }
 
-function readTracks(bytes, item, step) {
+function readTracks(bytes, item, step, wanted) {
   const list = elements(bytes, item.start, item.end, 'layout', step);
   need(list.every(one => [ID.ENTRY, ID.VOID, ID.CRC].includes(one.id)), 'layout');
   const entries = list.filter(one => one.id === ID.ENTRY).map(one => elements(bytes, one.start, one.end, 'layout', step));
@@ -115,19 +120,23 @@ function readTracks(bytes, item, step) {
   const own = new Set(numbers);
   need(own.size === numbers.length && !own.has(0), 'layout');
   need(types.filter(type => type === VIDEO).length === 1 && types.every(type => type === VIDEO || OTHERS.includes(type)), 'video-tracks');
+  const video = types.indexOf(VIDEO), hevc = wanted && same(bytes, one(entries[video], ID.CODEC, 'codec'), HEVC);
   // A delay, offset or scale of any track may move the zero of the player's
-  // clock, and players differ in whether it does.
-  for (const entry of entries) {
+  // clock, and players differ in whether it does. Only a small delay of sound
+  // is allowed for, and only with HEVC: the longest one there is.
+  let delay = 0;
+  for (const [i, entry] of entries.entries()) {
     step();
-    need(!one(entry, ID.TRACK_OFFSET, 'edits') && !number(bytes, entry, ID.DELAY, 0, 'edits'), 'edits');
+    const own = number(bytes, entry, ID.DELAY, 0, 'edits') / 1e9;
+    need(!one(entry, ID.TRACK_OFFSET, 'edits') && (!own || hevc && types[i] === SOUND && own <= MAX_DELAY), 'edits');
+    delay = Math.max(delay, own);
     const scale = one(entry, ID.TRACK_SCALE, 'timing');
     need(!scale || float(bytes, scale, 'timing') === 1, 'timing');
   }
-  const video = types.indexOf(VIDEO);
-  return {config:readVideo(bytes, entries[video], step), number:numbers[video], numbers:own, sounds:numbers.filter((_, i) => types[i] === SOUND)};
+  return {config:readVideo(bytes, entries[video], step, hevc), delay, number:numbers[video], numbers:own, sounds:numbers.filter((_, i) => types[i] === SOUND)};
 }
 
-function readHeader(bytes, total, step) {
+function readHeader(bytes, total, step, hevc) {
   step();
   const ebml = head(bytes, 0, bytes.length);
   need(ebml && ebml.id === ID.EBML && !ebml.unknown && ebml.length + ebml.size < bytes.length, 'layout');
@@ -163,7 +172,7 @@ function readHeader(bytes, total, step) {
       need(to <= bytes.length, 'no-index');
       need(h.id === ID.SEEK_HEAD || !places.has(h.id), 'layout');
       places.set(h.id, offset);
-      if (h.id === ID.TRACKS) tracks = readTracks(bytes, {start:from, end:to}, step);
+      if (h.id === ID.TRACKS) tracks = readTracks(bytes, {start:from, end:to}, step, hevc);
       else {
         const list = elements(bytes, from, to, 'layout', step);
         if (h.id === ID.INFO) {
@@ -198,11 +207,12 @@ function readHeader(bytes, total, step) {
 // {track} or {reason}: no-index (the header the relay holds does not reach the
 // first cluster), layout, unknown-size, encoding, video-tracks, codec, config,
 // dimensions, interlaced, anamorphic, rotation, timing, edits or load.
-// exhausted(), asked once for each element, may stop it.
-function readMkvVideo(header, total, exhausted = () => false) {
+// exhausted(), asked once for each element, may stop it. hevc: whether that is
+// accepted as well. track.delay: how late the sound says it is, in seconds.
+function readMkvVideo(header, total, exhausted = () => false, hevc = false) {
   try {
     need(Buffer.isBuffer(header) && header.length > 16 && Number.isSafeInteger(total) && total >= header.length, 'no-index'); // a tiny file is all header
-    return {track:readHeader(header, total, () => need(!exhausted(), 'load'))};
+    return {track:readHeader(header, total, () => need(!exhausted(), 'load'), hevc === true)};
   } catch (error) {
     return {reason:error.reason || 'layout'};
   }

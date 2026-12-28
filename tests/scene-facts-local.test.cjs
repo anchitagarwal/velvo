@@ -699,7 +699,7 @@ test('a mere status of another paired TV ends a picture that waits, is worked on
   await strangers();
   assert.match(said(), /is waiting[^\n]*\n$/, 'someone who is not paired ends nothing');
   const { reply } = await status(other);
-  assert.deepEqual(reply, { v: 1, instance: service.instance, binding: service.binding, disclosure: service.disclosure }, 'the answer is what it always was');
+  assert.deepEqual(reply, { v: 1, instance: service.instance, binding: service.binding, disclosure: service.disclosure, scene: ['past'] }, 'the answer is what it always was');
   assert.match(said(), /The earlier picture was discarded\.\n/);
   await ended('waiting');
 
@@ -790,6 +790,7 @@ function tv({ mac = LOCAL, known = mac, consent, lang = 'en', answer = () => GUE
     press(name) { F.set(node(name)); node(name).onok(); clock.now += 800; },
     get state() { const panel = body.querySelector('.facts-panel'); return panel && panel.getAttribute('data-state'); },
     get text() { return body.querySelector('.facts-panel').textContent; },
+    get rows() { return ['possible', 'title'].filter(name => node('facts-' + name)); },
     get toggles() { return ['frame', 'keep', 'preview', 'dialogue'].filter(name => node('facts-' + name)).map(name => name + (node('facts-' + name).classList.contains('hidden') ? ' hidden' : ' ' + node('facts-' + name).getAttribute('aria-checked'))); },
     get saved() { return JSON.parse(JSON.stringify(A.prefs.sceneFacts || null)); }
   };
@@ -813,15 +814,19 @@ test('the TV asks once, with nothing chosen before, and then sends one picture p
     s.press('facts-frame');
     s.press('facts-allow');
     assert.deepEqual(s.saved, { grant: 'g1', id: LOCAL.id, local: true, research: false, frame: true, dialogue: false, keep: false, preview: false });
-    assert.deepEqual([s.state, s.requests.length, s.requests[0].body.frame], ['results', 1, URL_FRAME]);
+    assert.deepEqual([s.state, s.rows, s.requests.length, s.requests[0].body.frame], ['none', ['possible'], 1, URL_FRAME]);
     assert.deepEqual(JSON.parse(JSON.stringify(s.requests[0].body.consent)), { disclosure: LOCAL.id, research: null, frame: true, dialogue: false, local: true });
     parseRequest(JSON.parse(JSON.stringify(s.requests[0].body)));
     assert.match(s.text, guess);
-    assert.match(s.text, maybe);
     assert.match(s.text, /Apple Vision/);
+    assert.doesNotMatch(s.text, /Any bridge/, 'a guess makes no fact of the scene');
+    s.press('facts-possible');
+    assert.equal(s.state, 'possible');
+    assert.match(s.text, lang === 'en' ? /^Possible matches10:001 · Not confirmed for this moment\./ : /^Olası eşleşmeler10:001 · Bu ana ait olduğu doğrulanmadı\./);
+    assert.match(s.text, maybe);
     assert.match(s.node('facts-card-0').getAttribute('aria-label'), maybe);
     s.open(700);
-    assert.deepEqual([s.state, s.requests.length, s.now.frames], ['results', 2, 2], 'no question at the next press');
+    assert.deepEqual([s.state, s.rows, s.requests.length, s.now.frames], ['none', ['possible'], 2, 2], 'no question at the next press');
     // The same moment again comes from memory, after the Mac was checked.
     const asked = s.checks.length;
     s.open(700);
@@ -833,7 +838,7 @@ test('the TV asks once, with nothing chosen before, and then sends one picture p
 test('only the notes: no picture is taken or sent', () => {
   const s = tv({ answer: () => ({ vision: 'declined', cards: [card('Plain.')] }) }).open();
   s.press('facts-local');
-  assert.deepEqual([s.state, s.now.frames, s.requests[0].body.frame, s.saved.frame], ['results', 0, undefined, false]);
+  assert.deepEqual([s.state, s.rows, s.now.frames, s.requests[0].body.frame, s.saved.frame], ['none', ['title'], 0, undefined, false]);
   s.press('facts-consent');
   assert.deepEqual([s.state, s.toggles], ['consent', ['frame false']]);
 });
@@ -856,7 +861,7 @@ test('a Mac that changed to local or back is noticed before a picture, a line or
     assert.ok(s.toggles.every(one => !/true/.test(one)));
   }
   const s = tv({ consent: { frame: true } }).open();
-  assert.equal(s.state, 'results');
+  assert.deepEqual([s.state, s.rows], ['none', ['possible']]);
   s.now.mac = CLOUD;
   s.open();
   assert.deepEqual([s.state, s.now.frames, s.requests.length], ['consent', 1, 1]);
@@ -915,10 +920,38 @@ test('an answer that does not fit the picture that was sent is refused, and no c
   assert.equal(unsent.state, 'failed', 'a guess about a picture that never left');
   const cards = [card('No clue.', { match: 'related' }), card('Another clue.', { match: 'related', clue: 'boat' }), card('Not now.', { match: 'scene', from: 700, to: 800, clue: 'bridge' }), card('With a time.', { match: 'related', from: 590, to: 700, clue: 'bridge' }), card('Fine.', { match: 'related', clue: 'bridge' })];
   const s = tv({ consent: { frame: true }, answer: () => ({ ...GUESS, cards }) }).open();
+  assert.deepEqual([s.state, s.rows, !!s.node('facts-card-0')], ['none', ['possible'], false]);
+  s.press('facts-possible');
   assert.deepEqual([!!s.node('facts-card-0'), !!s.node('facts-card-1'), /Fine\./.test(s.text)], [true, false, true]);
   assert.match(s.text, /only matches what the Mac guessed from the picture, and the guess may be wrong/);
   // The same word from the web analysis is no word of this Mac.
-  assert.equal(tv({ consent: { frame: true }, answer: () => ({ ...GUESS, clues: [{ id: 'bridge', from: 'analysis' }] }) }).open().node('facts-card-0'), undefined);
+  assert.equal(tv({ consent: { frame: true }, answer: () => ({ ...GUESS, clues: [{ id: 'bridge', from: 'analysis' }] }) }).open().node('facts-possible'), undefined);
+});
+
+test('a fact of the scene, a possible match, a fact about the film and a guess each have a place of their own', () => {
+  const mixed = { ...GUESS, cards: [card('Timed.', { match: 'scene', from: 590, to: 610 }), card('Any bridge.', { match: 'related', clue: 'bridge' }), card('Plain.'), card('Plainer.')] };
+  for (const [lang, count, seen] of [['en', /Scene facts for this moment: 1(?!\d)/, 'Possible visual clue'], ['tr', /Bu anın sahne bilgileri: 1(?!\d)/, 'Olası görsel ipucu']]) {
+    const s = tv({ lang, consent: { frame: true }, answer: () => mixed }).open(), order = () => s.body.querySelector('.vtrack').children.map(one => one.getAttribute('data-key') || one.getAttribute('id'));
+    assert.equal(s.state, 'results');
+    assert.match(s.text, count);
+    assert.deepEqual(order(), ['facts-card-0', 'facts-seen', 'facts-possible', 'facts-title', 'facts-more']);
+    assert.ok(s.text.includes(seen));
+    assert.doesNotMatch(s.text, /Any bridge|Plain/);
+    s.press('facts-possible');
+    assert.deepEqual([order(), /Any bridge/.test(s.text), /Timed|Plain/.test(s.text), s.panel.back(), s.document.activeElement.getAttribute('data-key')], [['facts-card-0'], true, false, true, 'facts-possible']);
+    s.wait(800);
+    s.press('facts-title');
+    assert.deepEqual([order(), /Plain\..*Plainer\./.test(s.text), /Timed|Any bridge/.test(s.text)], [['facts-card-0', 'facts-card-1'], true, false]);
+    assert.deepEqual([s.panel.back(), s.panel.back(), s.document.activeElement.getAttribute('data-key')], [true, false, 'facts-title'], 'and from the first view Back closes');
+    // From memory it is all the same.
+    s.open();
+    assert.deepEqual([s.requests.length, order()], [1, ['facts-card-0', 'facts-seen', 'facts-possible', 'facts-title', 'facts-more']]);
+  }
+  // Playback that went on in silence is noticed by Back as well.
+  const gone = tv({ consent: { frame: true }, answer: () => mixed }).open();
+  gone.press('facts-title');
+  gone.now.live = false;
+  assert.equal(gone.panel.back(), false);
 });
 
 test('showing the picture on the Mac is asked separately, tells of T3 Code, and then sends one each time', () => {

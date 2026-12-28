@@ -113,9 +113,25 @@ const helpers = `window.__fx = {
         if (await fx('key()') === null || await fx('key()') !== 'p-facts') await c.key(UP);
         const from = Date.now();
         await select('p-facts');
-        await state('results');
+        await state('none'); // no place here has a time, so none is a fact of the scene
         took.push(Date.now() - from);
-        return fx('cards()');
+        return behind();
+      };
+      // What the views behind the first one hold. Ends in the first one.
+      const behind = async () => {
+        const all = [], first = await fx('cards()');
+        assert.deepEqual([first, await fx('overflow()')], [[], []]);
+        for (const view of ['possible', 'title']) {
+          if (!await c.evaluate(`!!document.querySelector('[data-key="facts-${view}"]')`)) continue;
+          await c.sleep(750);
+          await select('facts-' + view);
+          await state(view);
+          assert.deepEqual([await fx('active()'), await fx('overflow()')], ['facts-card-0', []]);
+          all.push(...await fx('cards()'));
+          await c.key(BACK);
+          assert.deepEqual([await fx('panel()'), await fx('active()')], ['none', 'facts-' + view]);
+        }
+        return all;
       };
       await load('');
 
@@ -173,12 +189,18 @@ const helpers = `window.__fx = {
       assert.deepEqual(sent.consent, {disclosure: service.disclosure.id, research: true, frame: true, dialogue: false, wikidata: true});
       assert.match(sent.frame, /^data:image\/jpeg;base64,/);
       assert.equal(sent.dialogue, undefined);
-      assert.deepEqual([await fx('active()'), await fx('overflow()')], ['facts-card-0', []]);
+      await shot(lang + '-scene');
+      await c.sleep(750);
+      await select('facts-possible');
       assert.match(await fx('text()'), en ? /not of any scene\. It only matches what the Mac guessed.*may be wrong/ : /hangi sahne olduğunu belirtmez\. Yalnızca Mac'in görüntü tahminiyle.*yanlış olabilir/);
       assert.doesNotMatch(await fx('text()'), /This scene|Bu sahne/);
       await shot(lang + '-bridge');
-      for (const key of ['facts-card-1', 'facts-card-2', 'facts-more']) { await c.key(DOWN); await c.sleep(300); assert.deepEqual([await fx('active()'), await fx('seen()')], [key, true]); }
+      await c.key(BACK);
+      await c.sleep(750);
+      await select('facts-title');
+      for (const key of ['facts-card-1', 'facts-more']) { await c.key(DOWN); await c.sleep(300); assert.deepEqual([await fx('active()'), await fx('seen()')], [key, true]); }
       await shot(lang + '-more');
+      await c.key(BACK);
       await c.key(BACK);
       const calls = net.calls.length;
       assert.deepEqual(await press(5000.5, 'lighthouse'), [`${NAMES.lighthouse} ${maybe}`, `${NAMES.town} ${whole}`, `${NAMES.bridge} ${whole}`]);
@@ -235,11 +257,14 @@ const helpers = `window.__fx = {
       await c.sleep(750);
       await c.key(OK);
       await point('facts-allow');
-      await state('results');
-      assert.deepEqual(await fx('cards()'), [`${NAMES.bridge} ${maybe}`, ...[NAMES.town, NAMES.lighthouse].map(name => name + (en ? ' The series in general' : ' Dizinin geneli'))]);
-      assert.match(await fx('text()'), en ? /which episode or scene/ : /Hangi bölüm ya da sahne/);
+      await state('none');
+      assert.deepEqual(await behind(), [`${NAMES.bridge} ${maybe}`, ...[NAMES.town, NAMES.lighthouse].map(name => name + (en ? ' The series in general' : ' Dizinin geneli'))]);
+      await c.sleep(750);
+      await select('facts-title');
+      assert.match(await fx('text()'), en ? /^Series and episode facts.*which episode or scene/ : /^Dizi ve bölüm bilgileri.*Hangi bölüm ya da sahne/);
       assert.deepEqual(await fx('overflow()'), []);
       await shot(lang + '-episode');
+      await c.key(BACK);
       await c.key(BACK);
       assert.ok(net.calls.every(call => !/2031|season|episode|bridge|lighthouse|600|5000/i.test(call.path)));
       await server.close();
