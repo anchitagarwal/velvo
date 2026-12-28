@@ -9,6 +9,7 @@ const {LIMITS, VERSION, ContractError, parseRequest, only} = require('./contract
 const {privateAddress} = require('./config');
 
 class Revoked extends Error {}
+class Changed extends Error {}
 const PAIR_FOR = 300000, PAIR_TRIES = 5, PER_MINUTE = 20;
 
 // A one-time code, shown on this Mac only. It ends after five minutes, five
@@ -30,6 +31,7 @@ function createPairing(now = Date.now) {
 // to run without it.
 function createServer({host, port, name, tls, store, service, pairing, log = () => {}, now = Date.now}) {
   if (!privateAddress(host)) throw new Error('Only a private address can be used.');
+  if (service && service.offline && !/^127\./.test(host)) throw new Error('This service is for checks on this Mac alone.');
   if (!name || !tls || !tls.cert || !tls.key) throw new Error('A certificate is needed.');
   const active = new Map(), recent = new Map();
 
@@ -79,6 +81,9 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
         if (busy('pair')) { refuse(429, 'busy'); return; }
         const body = only(await read(request, response), ['v', 'code']);
         if (body.v !== VERSION) throw new ContractError();
+        // A change while the code was on screen ends pairing too. Check before
+        // using it or making room for a new player by removing an older one.
+        if (service.current && !service.current()) throw new Changed();
         if (!pairing.use(body.code)) { refuse(403, 'code'); return; }
         log('paired');
         send(200, {v: VERSION, instance: service.instance, token: store.addClient(), binding: service.binding, disclosure: service.disclosure});
@@ -94,7 +99,10 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
       if (busy(client + request.url)) { refuse(429, 'busy'); return; }
       // Read anew each time, so a player that is revoked meanwhile causes no
       // further call and gets no answer.
-      const check = () => { if (store.clientOf(token[1]) !== client) throw new Revoked(); };
+      // The same if the settings are no longer those the service runs with,
+      // where it can tell. Its permissions ended with them.
+      const check = () => { if (store.clientOf(token[1]) !== client) throw new Revoked(); if (service.current && !service.current()) throw new Changed(); };
+      check();
       if (request.url === '/v1/status') {
         if (only(await read(request, response), ['v']).v !== VERSION) throw new ContractError();
         check();
@@ -123,6 +131,7 @@ function createServer({host, port, name, tls, store, service, pairing, log = () 
       } finally { if (active.get(client) === cancel) active.delete(client); }
     } catch (error) {
       if (error instanceof Revoked) refuse(401, 'token');
+      else if (error instanceof Changed) refuse(412, 'binding');
       else if (error instanceof ContractError) refuse(error.status || 400, 'request');
       else if (response.destroyed) log('canceled');
       else refuse(error.message === 'canceled' || error.code === 'canceled' ? 409 : 500, error.message === 'canceled' || error.code === 'canceled' ? 'replaced' : 'internal');

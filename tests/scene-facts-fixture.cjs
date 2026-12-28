@@ -4,7 +4,7 @@
 const { EventEmitter } = require('node:events');
 const zlib = require('node:zlib');
 
-// answer(call) gives {status, json, raw, headers, gzip, hang, error}. call has
+// answer(call) gives {status, json, raw, headers, gzip, hang, delay, error}. call has
 // what was sent: {host, path, method, headers, body}.
 function fakeRequest(answer) {
   const calls = [];
@@ -16,7 +16,7 @@ function fakeRequest(answer) {
       calls.push(call);
       const reply = answer(call) || {};
       if (reply.hang) return;
-      setImmediate(() => {
+      (reply.delay ? run => setTimeout(run, reply.delay) : setImmediate)(() => {
         if (reply.error) { outgoing.emit('error', new Error('secret detail')); return; }
         const response = new EventEmitter();
         response.statusCode = reply.status || 200;

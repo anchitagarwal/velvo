@@ -61,6 +61,7 @@ window.FIXTURE = {
   'use strict';
   var A = App, episode = {id: 11, ext: 'mp4', season: 1, num: 1, title: 'One'};
   var item = {kind: 'movie', id: 1, title: 'Glass Harbor', year: '2031', imdbId: 'tt9900001', ext: 'mp4'};
+  if (/series/.test(location.search)) item = {kind: 'series', id: 1, title: 'Night Quay', year: '2031', season: 1, epNum: 2, epTitle: 'The Lamp', ext: 'mp4'};
   function stamp(s) { return new Date(s * 1000).toISOString().slice(11, 19) + ',000'; }
   A.externalSubtitle.save(item, {language: 'en', release: 'fixture'}, '1\n' + stamp(596) + ' --> ' + stamp(605) + '\nWe can see the old lighthouse from here,\nwhere the water turns.');
   A.luna = function (uri, params, cb) { if (cb) cb(null, {}); };

@@ -10,6 +10,8 @@ const path = require('node:path');
 const {execFile, spawn} = require('node:child_process');
 const {CLUES, LIMITS} = require('./contract');
 
+// What players are told looks at the picture, and what their permission names.
+const APPLE = {id: 'vision', name: 'Apple Vision'};
 const SOURCE = path.join(__dirname, 'vision', 'main.swift'), PROGRAM = 'velvo-vision';
 // The same bounds as in main.swift. At most two run at a time. A third is told
 // so at once, since a viewer who waits is better off with the notes.
@@ -63,50 +65,56 @@ function readStill(bytes) {
   return {width, height, pixels: bytes.subarray(4, at), jpeg: bytes.subarray(at)};
 }
 
+// One run of a program: bytes go in, and what read() makes of up to limit bytes
+// that come out is the answer. start() gives the child. check() throws once the
+// player may no longer ask. It is asked throughout, and the program is killed at
+// once then, or when the player hangs up. gone() is told when it really is.
+function once({start, bytes, limit, read, timeout, signal, check, gone}) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0, settled = false, counted = true, timer = null, poll = null, child;
+    const left = () => { if (counted) { counted = false; gone(); } };
+    const settle = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); clearInterval(poll);
+      if (signal) signal.removeEventListener('abort', aborted);
+      if (error) { child.kill('SIGKILL'); reject(error); } else resolve(value);
+    };
+    const aborted = () => settle(new VisionError('canceled'));
+    try { child = start(); } catch (_) { left(); reject(new VisionError('failed')); return; }
+    child.once('error', () => { if (child.pid === undefined) left(); settle(new VisionError('failed')); });
+    child.once('close', code => {
+      left();
+      const value = code === 0 ? read(Buffer.concat(chunks)) : null;
+      settle(value ? null : new VisionError('failed'), value);
+    });
+    child.stdout.on('error', () => {});
+    child.stdout.on('data', chunk => { size += chunk.length; if (size > limit) settle(new VisionError('failed')); else chunks.push(chunk); });
+    child.stdin.on('error', () => {}); // it may end before it has read all
+    child.stdin.end(bytes);
+    timer = setTimeout(() => settle(new VisionError('late')), timeout);
+    if (check) poll = setInterval(() => { try { check(); } catch (error) { settle(error); } }, EVERY);
+    if (signal) signal.addEventListener('abort', aborted);
+  });
+}
+
 // program: {file, sha}. timeout is only replaced in tests.
 function createVision({file, sha, timeout = TIMEOUT}) {
   let running = 0;
 
-  // check() throws once the player may no longer ask. It is asked throughout,
-  // and the program is killed at once then, or when the player hangs up.
-  function run(task, frame, limit, read, signal, check) {
-    return new Promise((resolve, reject) => {
-      const bytes = Buffer.from(frame, 'base64'), chunks = [];
-      if (signal && signal.aborted) { reject(new VisionError('canceled')); return; }
-      if (!smallJpeg(bytes) || !trusted(file, sha)) { reject(new VisionError('failed')); return; }
-      if (running >= AT_ONCE) { reject(new VisionError('busy')); return; }
-      let size = 0, settled = false, timer = null, poll = null, child;
-      const settle = (error, value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer); clearInterval(poll);
-        if (signal) signal.removeEventListener('abort', aborted);
-        if (error) { child.kill('SIGKILL'); reject(error); } else resolve(value);
-      };
-      const aborted = () => settle(new VisionError('canceled'));
-      running++;
-      try { child = spawn(file, [task], {stdio: ['pipe', 'pipe', 'ignore'], env: {}, cwd: '/', shell: false}); }
-      catch (_) { running--; reject(new VisionError('failed')); return; }
-      // The place is free again when the program is really gone.
-      let counted = true;
-      const gone = () => { if (counted) { counted = false; running--; } };
-      child.once('error', () => { if (child.pid === undefined) gone(); settle(new VisionError('failed')); });
-      child.once('close', code => {
-        gone();
-        const value = code === 0 ? read(Buffer.concat(chunks)) : null;
-        settle(value ? null : new VisionError('failed'), value);
-      });
-      child.stdout.on('error', () => {});
-      child.stdout.on('data', chunk => { size += chunk.length; if (size > limit) settle(new VisionError('failed')); else chunks.push(chunk); });
-      child.stdin.on('error', () => {}); // it may end before it has read all
-      child.stdin.end(bytes);
-      timer = setTimeout(() => settle(new VisionError('late')), timeout);
-      if (check) poll = setInterval(() => { try { check(); } catch (error) { settle(error); } }, EVERY);
-      if (signal) signal.addEventListener('abort', aborted);
-    });
+  async function run(task, frame, limit, read, signal, check) {
+    const bytes = Buffer.from(frame, 'base64');
+    if (signal && signal.aborted) throw new VisionError('canceled');
+    if (!smallJpeg(bytes) || !trusted(file, sha)) throw new VisionError('failed');
+    if (running >= AT_ONCE) throw new VisionError('busy');
+    running++;
+    // The place is free again when the program is really gone.
+    return once({start: () => spawn(file, [task], {stdio: ['pipe', 'pipe', 'ignore'], env: {}, cwd: '/', shell: false}), bytes, limit, read, timeout, signal, check, gone: () => { running--; }});
   }
 
   return {
+    analyzer: APPLE,
     look: ({frame, signal, check}) => run('classify', frame, ANSWER, readAnswer, signal, check),
     still: ({frame, signal, check}) => run('still', frame, STILL, readStill, signal, check)
   };
@@ -136,4 +144,4 @@ async function build(home) {
   } finally { fs.rmSync(work, {recursive: true, force: true}); }
 }
 
-module.exports = {createVision, build, trusted, programIn, smallJpeg, readAnswer, readStill};
+module.exports = {createVision, build, trusted, programIn, smallJpeg, readAnswer, readStill, once, VisionError, APPLE, ANSWER};

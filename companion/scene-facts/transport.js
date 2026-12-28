@@ -7,15 +7,23 @@
 const https = require('node:https');
 const zlib = require('node:zlib');
 
-const HOSTS = ['api.search.brave.com', 'api.anthropic.com'];
+const WIKIDATA = 'www.wikidata.org', HOSTS = ['api.search.brave.com', 'api.anthropic.com', WIKIDATA];
 
-class ProviderError extends Error {
-  constructor(code) { super(code); this.code = code; }
+// Retry-After is a number of seconds or a date.
+function wait(value) {
+  if (/^\d{1,9}$/.test(value)) return +value;
+  const at = /^[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT$/.test(value) ? Date.parse(value) : NaN;
+  return Number.isNaN(at) ? 0 : Math.max(0, Math.ceil((at - Date.now()) / 1000));
 }
 
-// request is https.request, or a stand-in for tests.
+// retry: the seconds after which a provider that refused wants to be asked again.
+class ProviderError extends Error {
+  constructor(code, retry = 0) { super(code); this.code = code; this.retry = retry; }
+}
+
+// request is https.request, or a stand-in for tests. live says which.
 function createTransport(request = https.request) {
-  return function exchange({host, path, method = 'GET', headers = {}, body = null, timeout = 8000, maxBytes = 512 * 1024, signal}) {
+  return Object.assign(function exchange({host, path, method = 'GET', headers = {}, body = null, timeout = 8000, maxBytes = 512 * 1024, signal}) {
     if (!HOSTS.includes(host) || !path.startsWith('/')) return Promise.reject(new ProviderError('response'));
     return new Promise((resolve, reject) => {
       let settled = false, outgoing = null;
@@ -27,7 +35,7 @@ function createTransport(request = https.request) {
         if (error && outgoing) outgoing.destroy();
         if (error) reject(error); else resolve(value);
       };
-      const fail = code => finish(new ProviderError(code)), cancel = () => fail('canceled');
+      const fail = (code, retry) => finish(new ProviderError(code, retry)), cancel = () => fail('canceled');
       const timer = setTimeout(() => fail('timeout'), timeout);
       if (signal && signal.aborted) { cancel(); return; }
       if (signal) signal.addEventListener('abort', cancel);
@@ -42,7 +50,12 @@ function createTransport(request = https.request) {
         response.on('error', () => fail('network'));
         response.on('aborted', () => fail('network'));
         // Any other status, a redirect included, ends here.
-        if (status !== 200) { response.resume(); fail(status === 401 || status === 403 ? 'auth' : status === 429 || status === 529 ? 'limit' : 'response'); return; }
+        if (status !== 200) {
+          response.resume();
+          // Wikimedia also says with 503 that it wants to be asked less.
+          fail(status === 401 || status === 403 ? 'auth' : status === 429 || status === 529 || status === 503 && host === WIKIDATA ? 'limit' : 'response', wait(response.headers['retry-after']));
+          return;
+        }
         const chunks = [];
         let size = 0;
         response.on('data', chunk => {
@@ -58,7 +71,7 @@ function createTransport(request = https.request) {
       });
       outgoing.end(data);
     });
-  };
+  }, {live: request === https.request});
 }
 
 module.exports = {createTransport, ProviderError, HOSTS};

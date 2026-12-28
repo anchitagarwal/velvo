@@ -114,7 +114,7 @@ function createStill({vision, write, size, home, keep = KEEP, every = 1000, now 
   function over(it) {
     if (!(now() >= it.from && now() < it.from + keep)) return 'after five minutes';
     if (it.signal && it.signal.aborted) return 'as its press was canceled';
-    try { it.check(); } catch (_) { return 'as its player was removed'; }
+    try { it.check(); } catch (_) { return 'as its player was removed or the settings changed'; }
     return it.screen && !fits(it.screen) ? 'as the window became too small' : null;
   }
   // Lets go of the picture in memory, on the screen and in the program.
