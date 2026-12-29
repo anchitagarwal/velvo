@@ -361,15 +361,28 @@ test('a film that starts from a prepared range or at a saved place has none, and
 
 test('what the app reads is no proof and does no harm, whatever answer and address it comes from', async t => {
   still(t);
-  for (const kind of ['mkv', 'mp4']) {
-    const one = film[kind]({gops:40, sizes:[60000, 9000]}), other = changed(kind, one, {gops:40, sizes:[60000, 9000]}), real = Date.now;
-    const on = await opened(t, one, {container:kind, body:n => n ? other.file : one.file, address:n => n ? '/other' : '/media'}), arm = on.arm(), reads = player(on.url, '0-');
+  // Until it is asked what is kept of the app's read, the player's answer stops
+  // a little after picture 330 (a part sent is under 48000 bytes). Picture 700
+  // can then only have come with the app's read, however far the player's
+  // socket reads ahead, which on Linux is much further than on macOS. The
+  // player that reads all it can (ahead) is the control for that.
+  for (const kind of ['mkv', 'mp4']) for (const ahead of [false, true]) {
+    const one = film[kind]({gops:40, sizes:[60000, 9000]}), other = changed(kind, one, {gops:40, sizes:[60000, 9000]}), real = Date.now, stop = one.samples[330].offset;
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const on = await opened(t, one, {container:kind, body:n => n ? other.file : one.file, address:n => n ? '/other' : '/media', gate:(n, at) => !n && at >= stop ? held : null}), arm = on.arm(), reads = player(on.url, '0-');
     await reads.to(one.samples[200].offset);
+    if (ahead) {
+      reads.to(Infinity).catch(() => {});
+      await until(() => reads.length() >= stop, 'all the player can read');
+    }
     await settle();
     Date.now = () => real() + 13000;       // the first address is forgotten
     try { assert.ok((await read(on.url, `${one.samples[300].offset}-`, APP)).equals(other.file.subarray(one.samples[300].offset))); } finally { Date.now = real; }
     assert.deepEqual([arm.number(frameTime(100)), arm.ends()], [100, []]);
+    assert.ok(on.source.answers[0].sent < stop + 48000, 'the player\'s answer waits');
     assert.ok(['missing', 'range'].includes(arm.number(frameTime(700))), 'nothing of the app\'s read is kept');
+    release();
     await reads.all();
     await settle();
     assert.equal(arm.number(frameTime(700)), 700, 'only of the player\'s');

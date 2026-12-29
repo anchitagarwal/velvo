@@ -36,7 +36,7 @@
 // to give the very same pictures still. Else the answer is let go.
 
 const {randomBytes} = require('crypto');
-const {createFrameCapture} = require('./frame-capture');
+const {createFrameCapture, createBudget} = require('./frame-capture');
 
 const PART = 256 * 1024;              // bytes of video in one message, before base64
 const ANSWER_MS = 10000;              // how long an answer waits to be collected and confirmed
@@ -67,10 +67,23 @@ function lapsed({holder}) {
   try { return holder.capture.lapsed ? holder.capture.lapsed() : null; } catch (_) { return 'error'; }
 }
 
+// The rolling second of the work on a Matroska film, with the extra allowed
+// as playback starts (createBudget() in frame-capture.js), is one for each
+// relay: every capture of it, early or armed, after a break, a seek or a new
+// permission, counts in it, and the first one that follows the film sets when
+// the extra ends. It is never made again for a relay that has it, and it goes
+// with that relay. Numbers only.
+const budgets = new WeakMap();
+function budgetOf({relay}) {
+  if (!budgets.has(relay)) budgets.set(relay, createBudget());
+  return budgets.get(relay);
+}
+
 function install(session, hevc) {
   const holder = {capture:null, reason:null, onEnd:null, hevc, work:null};
   holder.capture = session.relay.watch(source => createFrameCapture(Object.assign({}, source, {
     hevc,
+    budget:budgetOf(session),
     onEnd(reason, summary) { holder.reason = reason; holder.work = summary || null; if (holder.onEnd) holder.onEnd(reason); }
   })));
   if (!holder.capture && !holder.reason) holder.reason = 'busy';

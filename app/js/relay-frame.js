@@ -71,7 +71,7 @@
   // pictures counts those the service confirmed, not what the panel showed.
   var RECORDS = 8, REASONS = 24, WORD = /^[a-z][a-z-]{0,23}$/;
   var PROOF = ['basis', 'tag', 'index', 'resource', 'answer'];
-  var WORK = ['ageMs', 'calls', 'limited', 'slow', 'stepped', 'waited', 'deferred', 'setups', 'maxPending', 'kept', 'cpuMs', 'maxMs', 'setupMs', 'maxLagMs', 'lastMs', 'lastSteps', 'windowMs'];
+  var WORK = ['ageMs', 'calls', 'limited', 'slow', 'stepped', 'waited', 'deferred', 'setups', 'maxPending', 'kept', 'cpuMs', 'maxMs', 'setupMs', 'maxLagMs', 'lastMs', 'lastSteps', 'windowMs', 'extraMs'];
   var STAGE = /^(?:setup|follow|look)$/, LIMIT = /^(?:steps|time|budget|lag|pending|behind)$/;
   function word(value) { return typeof value === 'string' && WORD.test(value) ? value : null; }
   function one(value, kind) { return typeof value === 'string' && kind.test(value) ? value : null; }

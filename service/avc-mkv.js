@@ -14,7 +14,7 @@
 // are never searched for something that looks like a start, and a place that
 // was not seen is never skipped.
 
-const {head, vint, ID, mkv} = require('./aac-track');
+const {head, ID, mkv} = require('./aac-track');
 const {readConfig} = require('./avc-track');
 const {readHevcConfig} = require('./hevc-track');
 const {need, uint, float} = mkv;
@@ -52,6 +52,9 @@ const MAX_TICK = 1000000;              // ns. Coarser ones cannot tell pictures 
 // is the right one either way, which half a picture at 24 a second rules out.
 const MAX_DELAY = 0.02;
 const HEADER = 32;                     // more than the header of any element and block takes
+// The same lists as sets, for each element that is followed.
+const AFTER_SET = new Set(AFTER), ABOUT_SET = new Set(ABOUT), KNOWN = new Set([V.POSITION, V.PREVIOUS, ID.VOID, ID.CRC]);
+const ELSEWHERE = new Set([ID.BLOCK, ID.SIMPLE, ID.GROUP, V.ENCRYPTED, V.SILENT, ID.CLUSTER, ID.CUES, ID.SEEK_HEAD, ID.INFO, ID.TRACKS, ID.TAGS, ID.CHAPTERS, ID.ATTACHMENTS, ID.EBML, ID.SEGMENT]);
 
 // ---- the header
 //
@@ -220,9 +223,11 @@ function readMkvVideo(header, total, exhausted = () => false, hevc = false) {
 
 // ---- the blocks
 
-// Follows the file from its first cluster. feed(bytes) takes what lies at
-// next() and says whether it came to the end of it: on.exhausted(), asked once
-// for each element, may stop it. It throws where the structure is not plain.
+// Follows the file from its first cluster. feed(bytes, start) takes what lies
+// at next(), from bytes[start] on, and says whether it came to the end of it.
+// Nothing is copied or sliced for that but the bytes of a header cut in two.
+// on.exhausted(), asked once for each element, may stop it. It throws where
+// the structure is not plain.
 // settled() says whether a plain block of every sound track has come by: not
 // laced, with all of its bytes and at least one, and if it is in a group, with
 // all of that and nothing else in it. Until then one could still begin before
@@ -240,12 +245,15 @@ function readMkvVideo(header, total, exhausted = () => false, hevc = false) {
 // picture, or that says more than ABOUT, may change how all later ones have to
 // be decoded. The header would not tell, so that is an error.
 function followVideo(track, on) {
-  let next = track.first, carry = Buffer.alloc(0), over = false, opening = true;
+  let next = track.first, carry = null, over = false, opening = true;
   let skip = 0, left = 0;              // bytes to pass over, and of the picture being read
   const awaited = new Set(track.sounds);
   let heard = null;                    // the sound track whose block is passing by
   let cluster = null, time = null, group = null; // where they end, and the cluster's time
   let coming = null;
+  // What vint() and head() of aac-track.js say, without an object for each
+  // element: the header read last, and the number read last.
+  let id = 0, length = 0, size = 0, unknown = false, value = 0;
 
   function close() {
     if (group && next === group.end) {
@@ -264,45 +272,82 @@ function followVideo(track, on) {
     heard = null;
   }
 
-  // The length of the header at the start of bytes, or 0 if more is needed.
-  function element(bytes, position) {
-    const parent = group ? group.end : cluster === null ? track.end : cluster, room = parent - position, held = Math.min(bytes.length, room);
-    const h = head(bytes, 0, held);
-    need(h !== false && (h || held < room), 'layout');
-    if (!h) return 0;
-    need(!h.unknown, 'unknown-size');
-    need(h.size <= room - h.length, 'layout');
-    if (cluster === null) {
-      need(AFTER.includes(h.id), 'layout');
-      if (h.id === ID.CLUSTER) { cluster = position + h.length + h.size; time = null; } else skip = h.size;
-      return h.length;
+  // vint() for a size or a track: its width with value set, 0 if more is
+  // needed, -1 if it can never be valid.
+  function number(bytes, at, end) {
+    if (at >= end) return 0;
+    const first = bytes[at];
+    let marker = 128, width = 1;
+    while (marker && !(first & marker)) { marker >>= 1; width++; }
+    if (!marker) return -1;
+    if (at + width > end) return 0;
+    let n = first & (marker - 1), all = n === marker - 1;
+    for (let i = 1; i < width; i++) {
+      n = n * 256 + bytes[at + i];
+      all = all && bytes[at + i] === 255;
     }
-    if (h.id === (group ? ID.BLOCK : ID.SIMPLE)) return block(bytes, h, held);
-    need(![ID.BLOCK, ID.SIMPLE, ID.GROUP, V.ENCRYPTED, V.SILENT, ID.CLUSTER, ID.CUES, ID.SEEK_HEAD, ID.INFO, ID.TRACKS, ID.TAGS, ID.CHAPTERS, ID.ATTACHMENTS, ID.EBML, ID.SEGMENT].includes(h.id) || !group && h.id === ID.GROUP, 'layout');
-    if (group) { group.alone = false; if (!ABOUT.includes(h.id)) group.plain = false; skip = h.size; return h.length; }
-    if (h.id === ID.TIMESTAMP) {
-      need(time === null && h.size <= 8, 'layout');
-      if (held < h.length + h.size) return 0;
-      time = uint(bytes, {start:h.length, end:h.length + h.size}, 'timing');
-      need(!opening || time === 0, 'start');
-      opening = false;
-      return h.length + h.size;
-    }
-    if (h.id === ID.GROUP) { need(time !== null, 'layout'); group = {end:position + h.length + h.size, filled:false, video:false, heard:null, plain:true, alone:true}; return h.length; }
-    if (![V.POSITION, V.PREVIOUS, ID.VOID, ID.CRC].includes(h.id)) on.unsure();
-    skip = h.size;
-    return h.length;
+    value = n;
+    unknown = all;
+    return width;
+  }
+  // head(): 1 with id, length, size and unknown set, 0 or -1 as above.
+  function header(bytes, at, end) {
+    if (at >= end) return 0;
+    const first = bytes[at];
+    let marker = 128, width = 1;
+    while (marker && !(first & marker)) { marker >>= 1; width++; }
+    if (!marker || width > 4) return -1;
+    if (at + width > end) return 0;
+    let n = first;
+    for (let i = 1; i < width; i++) n = n * 256 + bytes[at + i];
+    const more = number(bytes, at + width, end);
+    if (more <= 0) return more;
+    id = n;
+    length = width + more;
+    size = value;
+    return 1;
   }
 
-  function block(bytes, h, held) {
+  // The length of the header of the element at bytes[o], of which held bytes
+  // are there, or 0 if more are needed.
+  function element(bytes, o, there, position) {
+    const parent = group ? group.end : cluster === null ? track.end : cluster, room = parent - position, held = Math.min(there, room);
+    const h = header(bytes, o, o + held);
+    need(h >= 0 && (h || held < room), 'layout');
+    if (!h) return 0;
+    need(!unknown, 'unknown-size');
+    need(size <= room - length, 'layout');
+    if (cluster === null) {
+      need(AFTER_SET.has(id), 'layout');
+      if (id === ID.CLUSTER) { cluster = position + length + size; time = null; } else skip = size;
+      return length;
+    }
+    if (id === (group ? ID.BLOCK : ID.SIMPLE)) return block(bytes, o, held);
+    need(!ELSEWHERE.has(id) || !group && id === ID.GROUP, 'layout');
+    if (group) { group.alone = false; if (!ABOUT_SET.has(id)) group.plain = false; skip = size; return length; }
+    if (id === ID.TIMESTAMP) {
+      need(time === null && size <= 8, 'layout');
+      if (held < length + size) return 0;
+      time = uint(bytes, {start:o + length, end:o + length + size}, 'timing');
+      need(!opening || time === 0, 'start');
+      opening = false;
+      return length + size;
+    }
+    if (id === ID.GROUP) { need(time !== null, 'layout'); group = {end:position + length + size, filled:false, video:false, heard:null, plain:true, alone:true}; return length; }
+    if (!KNOWN.has(id)) on.unsure();
+    skip = size;
+    return length;
+  }
+
+  function block(bytes, o, held) {
     need(time !== null && !(group && group.filled), 'layout');
-    const all = h.length + h.size, owner = vint(bytes, h.length, Math.min(held, all), false);
-    need(owner !== false && (owner || held < all), 'layout');
-    if (!owner) return 0;
-    const at = h.length + owner.width, size = all - at - 3, own = owner.value === track.number;
-    need(size >= 0 && track.numbers.has(owner.value), 'layout');
+    const all = length + size, width = number(bytes, o + length, o + Math.min(held, all)), owner = value;
+    need(width >= 0 && (width || held < all), 'layout');
+    if (!width) return 0;
+    const at = length + width, rest = all - at - 3, own = owner === track.number;
+    need(rest >= 0 && track.numbers.has(owner), 'layout');
     if (held < at + 2) { if (own) coming = {ticks:null, simple:!group}; return 0; }
-    const ticks = time + bytes.readInt16BE(at);
+    const ticks = time + bytes.readInt16BE(o + at);
     // Before zero, of whichever track: the player's clock may begin there.
     need(Number.isSafeInteger(ticks) && ticks >= 0, 'start');
     if (held < at + 3) {
@@ -310,22 +355,22 @@ function followVideo(track, on) {
       return 0;
     }
     coming = null;
-    const flags = bytes[at + 2];
+    const flags = bytes[o + at + 2];
     if (group) group.filled = true;
-    if (owner.value !== track.number) {
+    if (!own) {
       // Laced, not shown or with a reserved bit, it does not say that there is
       // sound in it. In a simple block the first bit marks a key and the last
       // one a block that may be dropped. In a block group both are reserved.
-      heard = size && !(flags & (group ? 0xff : 0x7e)) ? owner.value : null;
-      skip = size;
+      heard = rest && !(flags & (group ? 0xff : 0x7e)) ? owner : null;
+      skip = rest;
       return at + 3;
     }
     // Lacing, a picture that is not shown and reserved bits are refused. In a
     // block group, the first and the last bit are reserved as well.
-    need(size && !(flags & (group ? 0xff : 0x7e)), 'blocks');
+    need(rest && !(flags & (group ? 0xff : 0x7e)), 'blocks');
     if (group) group.video = true;
-    on.picture(ticks, !group && !!(flags & 0x80), size, !group);
-    left = size;
+    on.picture(ticks, !group && !!(flags & 0x80), rest, !group);
+    left = rest;
     return at + 3;
   }
 
@@ -334,9 +379,10 @@ function followVideo(track, on) {
     over:() => over,
     settled:() => !awaited.size,
     coming:() => coming,
-    feed(bytes) {
-      for (let at = 0;;) {
-        if (!skip && !left && !carry.length) close();
+    // From bytes[start] on, which lies at next().
+    feed(bytes, start = 0) {
+      for (let at = start;;) {
+        if (!skip && !left && carry === null) close();
         if (over || at === bytes.length) return true;
         if (skip || left) {
           const some = Math.min(skip || left, bytes.length - at);
@@ -346,16 +392,19 @@ function followVideo(track, on) {
           continue;
         }
         if (on.exhausted()) return false;
-        const some = Math.min(HEADER - carry.length, bytes.length - at), part = bytes.subarray(at, at + some);
-        const pending = carry.length ? Buffer.concat([carry, part]) : part, used = element(pending, next - carry.length);
+        // The header of an element, all of it in these bytes, or what came of
+        // it before and what follows here, copied together.
+        const held = carry === null ? 0 : carry.length, some = Math.min(HEADER - held, bytes.length - at);
+        const joined = held ? Buffer.concat([carry, bytes.subarray(at, at + some)]) : null;
+        const used = joined ? element(joined, 0, joined.length, next - held) : element(bytes, at, some, next);
         if (!used) {
-          need(pending.length < HEADER, 'layout');
-          carry = Buffer.from(pending);
+          need(held + some < HEADER, 'layout');
+          carry = joined || Buffer.from(bytes.subarray(at, at + some));
           next += some;
           return true;
         }
-        const rest = used - carry.length;
-        carry = Buffer.alloc(0);
+        const rest = used - held;
+        carry = null;
         at += rest; next += rest;
       }
     }
