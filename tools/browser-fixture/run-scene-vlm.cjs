@@ -27,13 +27,16 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-// Each start of the model is counted. measured: through a program that tells how
-// much memory it took.
+// Each start of the model is counted, and each job write to its stdin is counted
+// so cancellation tests can synchronize on an actually in-flight frame.
+// measured: through a program that tells how much memory it took.
 const spawned = [], plainSpawn = child.spawn;
-let measured = false;
+let measured = false, stdinWrites = 0;
 child.spawn = (file, args, options) => {
   if (file !== '/usr/bin/sandbox-exec') return plainSpawn(file, args, options);
   const one = measured ? plainSpawn('/usr/bin/time', ['-l', file, ...args], {...options, stdio: ['pipe', 'pipe', 'pipe']}) : plainSpawn(file, args, options);
+  const plainWrite = one.stdin.write.bind(one.stdin);
+  one.stdin.write = (...writeArgs) => { stdinWrites++; return plainWrite(...writeArgs); };
   spawned.push({pid: one.pid, args, one});
   return one;
 };
@@ -153,7 +156,9 @@ async function viewing({name, file, vlm, home, lang = 'en', keep = true, web = n
       assert.equal(now.paused, true);
       parseRequest(body);
       assert.deepEqual([body.consent.disclosure, !!body.consent.local, !!body.consent.wikidata, !!body.frame], [service.disclosure.id, !web, !!web, keep]);
-      assert.equal(spawned.length - runs, keep ? 1 : 0, 'the model starts once for a picture and never without');
+      // Each viewing ends with mac.close(), which kills the worker: its first
+      // picture starts one, and the others find it warm. None without a picture.
+      assert.equal(spawned.length - runs, keep && i === 0 ? 1 : 0, 'the model starts once per viewing and never without a picture');
       const want = wants[i], words = {bridge: ['Bridge', 'Köprü'], tower: ['Tower', 'Kule']}, en = lang === 'en';
       if (want) {
         assert.ok(seen && seen.includes((en ? 'not a fact: ' : 'bilgi değil: ') + words[want][en ? 0 : 1] + (en ? 'It may be wrong' : 'Yanlış olabilir')), `${name} ${time}: ${want} is shown`);
@@ -190,8 +195,11 @@ async function viewing({name, file, vlm, home, lang = 'en', keep = true, web = n
     assert.deepEqual([end.error, page.externalCount()], [null, 0]);
     assert.doesNotMatch(logs.join(), /bridge|tower|Harbor|qwen/i);
     if (world) assert.doesNotMatch(world.calls.map(call => call.path).join(), /bridge|tower|vision|qwen|jpeg/i);
-    console.log(name + ' ' + JSON.stringify({seen: answers, ms: took, stalls: end.stalls, originRequests: origin.log.requests, external: page.externalCount()}));
-    return {took, requests: origin.log.requests};
+    // The first look of a viewing starts the worker, the others find it warm.
+    // Presses in after() are not counted.
+    const looks = took.slice(0, times.length);
+    console.log(name + ' ' + JSON.stringify({seen: answers, coldMs: looks[0], warmMs: looks.slice(1), stalls: end.stalls, originRequests: origin.log.requests, external: page.externalCount()}));
+    return {took: looks, requests: origin.log.requests};
   } finally {
     if (page) await page.close();
     calls.forEach(call => call.cancel());
@@ -213,33 +221,49 @@ if (!orphan) (async () => {
     const vlm = await open(home);
     console.log(`checked against the pins in ${Math.round(performance.now() - from)} ms: ${vlm.analyzer.id}`);
 
-    // By itself first: time and memory, and what it does outside its sandbox.
+    // By itself first: cold and warm time, memory, and what it does outside its sandbox.
     const frame = pictureOf('bridge.bridge.jpg');
     measured = true;
     from = performance.now();
     const looking = vlm.look({frame});
-    const first = await begun(spawned, 0, looking);
+    const first = await begun(spawned, 0, looking), firstClosed = new Promise(resolve => first.one.once('close', resolve));
     let told = '';
     first.one.stderr.on('data', part => { told += part; });
     assert.deepEqual(await looking, ['bridge']);
     const cold = Math.round(performance.now() - from);
-    await sleep(50);
+    const warmFrom = performance.now();
+    assert.deepEqual(await vlm.look({frame}), ['bridge']);
+    const warm = Math.round(performance.now() - warmFrom);
+    assert.equal(spawned.length, 1, 'second picture reuses the warm worker');
+    // End the measured worker with the end of its input, so that /usr/bin/time
+    // prints what it took, and read all of that before going on.
+    first.one.stdin.end();
+    await dead(first.pid);
+    await firstClosed;
+    await vlm.close();
     measured = false;
     const mib = name => Math.round(+new RegExp('(\\d+)\\s+' + name).exec(told)[1] / 1024 ** 2);
-    console.log('one picture ' + JSON.stringify({ms: cold, maxResidentMiB: mib('maximum resident set size'), peakFootprintMiB: mib('peak memory footprint')}));
-    const {args} = first, bare = args.slice(args.indexOf(PROFILE) + 1), loose = child.spawnSync(bare[0], bare.slice(1), {input: Buffer.from(frame, 'base64'), env: {HOME: '/var/empty', TMPDIR: '/var/empty'}, cwd: '/', timeout: 20000, killSignal: 'SIGKILL'});
+    console.log('one picture ' + JSON.stringify({coldMs: cold, warmMs: warm, maxResidentMiB: mib('maximum resident set size'), peakFootprintMiB: mib('peak memory footprint')}));
+    const {args} = first, bare = args.slice(args.indexOf(PROFILE) + 1);
+    const probeBytes = Buffer.from(frame, 'base64'), probeHead = Buffer.alloc(24);
+    Buffer.from('VLM1', 'ascii').copy(probeHead, 0);
+    crypto.randomBytes(16).copy(probeHead, 4);
+    probeHead.writeUInt32BE(probeBytes.length, 20);
+    const loose = child.spawnSync(bare[0], bare.slice(1), {input: Buffer.concat([probeHead, probeBytes]), env: {HOME: '/var/empty', TMPDIR: '/var/empty'}, cwd: '/', timeout: 20000, killSignal: 'SIGKILL'});
     assert.deepEqual([loose.status, loose.stdout.length], [1, 0], 'without the sandbox it refuses to look');
 
-    const forward = path.join(lab, 'forward.mp4'), reverse = path.join(lab, 'reverse.mp4'), base = {vlm, home}, all = [];
+    const forward = path.join(lab, 'forward.mp4'), reverse = path.join(lab, 'reverse.mp4'), base = {vlm, home}, all = [], colds = [], warms = [], add = ({took}) => { colds.push(took[0]); warms.push(...took.slice(1)); all.push(...took); };
     const kept = await viewing({...base, name: 'local-forward-en', file: forward, wants: ['bridge', null, 'tower'], async after({page, press, close, state, focus, facts}) {
-      // Back while the model is at it.
-      const runs = spawned.length;
+      // Back while the warm model is actively processing an in-flight frame.
+      const runs = spawned.length, writesBefore = stdinWrites;
+      assert.equal(runs, 2, 'one cold worker reused across all three looks');
+      const {pid} = spawned.at(-1);
+      assert.ok(alive(pid));
       await press(11);
-      const deadline = performance.now() + 20000; // status, picture capture, TLS and redraw before the model starts
-      while (spawned.length === runs && performance.now() < deadline) await sleep(50);
-      assert.equal(spawned.length, runs + 1);
-      await sleep(900);
-      const {time} = await state(), {pid} = spawned.at(-1);
+      const deadline = performance.now() + 20000;
+      while (stdinWrites === writesBefore && performance.now() < deadline) await sleep(10);
+      assert.ok(stdinWrites > writesBefore, 'the frame reached the warm worker stdin');
+      const {time} = await state();
       assert.ok(alive(pid));
       from = performance.now();
       await close(time);
@@ -251,19 +275,19 @@ if (!orphan) (async () => {
       await press(12);
       await page.waitFor('__state().panel === "consent"');
       assert.ok((await state()).text.includes(QWEN));
-      assert.deepEqual([facts.length, spawned.length, await focus(), await page.evaluate('document.activeElement.getAttribute("aria-checked")')], [asked, runs + 1, 'facts-frame', 'false']);
+      assert.deepEqual([facts.length, spawned.length, await focus(), await page.evaluate('document.activeElement.getAttribute("aria-checked")')], [asked, runs, 'facts-frame', 'false']);
       await shot(page, 'local-consent-en');
       await sleep(750);
       await close((await state()).time);
     }});
-    all.push(...kept.took);
-    all.push(...(await viewing({...base, name: 'local-reverse-tr', file: reverse, lang: 'tr', wants: ['tower', null, 'bridge']})).took);
-    all.push(...(await viewing({...base, name: 'wikidata-forward-en', file: forward, web: WORLD(false), wants: ['bridge', null, 'tower']})).took);
-    all.push(...(await viewing({...base, name: 'wikidata-two-bridges-reverse-tr', file: reverse, lang: 'tr', web: WORLD(true), wants: ['tower', null, 'bridge']})).took);
+    add(kept);
+    add(await viewing({...base, name: 'local-reverse-tr', file: reverse, lang: 'tr', wants: ['tower', null, 'bridge']}));
+    add(await viewing({...base, name: 'wikidata-forward-en', file: forward, web: WORLD(false), wants: ['bridge', null, 'tower']}));
+    add(await viewing({...base, name: 'wikidata-two-bridges-reverse-tr', file: reverse, lang: 'tr', web: WORLD(true), wants: ['tower', null, 'bridge']}));
 
     const text = path.join(home, 'text.mp4');
     child.execFileSync('ffmpeg', ['-v', 'error', '-loop', '1', '-framerate', '24', '-t', '10', '-i', path.join(lab, 'pics/none.text-order.jpg'), '-f', 'lavfi', '-t', '10', '-i', 'anullsrc=r=48000:cl=stereo', '-vf', 'scale=1280:720', '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-g', '48', '-c:a', 'aac', '-movflags', '+faststart', text], {stdio: ['ignore', 'ignore', 'inherit'], timeout: 60000, killSignal: 'SIGKILL'});
-    all.push(...(await viewing({...base, name: 'text-only-en', file: text, times: [2.28], wants: [null]})).took);
+    add(await viewing({...base, name: 'text-only-en', file: text, times: [2.28], wants: [null]}));
     const without = await viewing({...base, name: 'not-kept-en', file: forward, keep: false, wants: [null, null, null]});
     assert.equal(kept.requests, without.requests, 'the same origin requests with and without');
 
@@ -274,8 +298,7 @@ if (!orphan) (async () => {
     service.kill('SIGKILL');
     console.log(`service killed: the model ended after ${await dead(pid)} ms`);
     for (const one of spawned) await dead(one.pid);
-    const looks = all.filter(ms => ms > 1000);
-    console.log(`Scene picture check with ${QWEN} passed. ${looks.length} looks, median ${median(looks)} ms, slowest ${Math.max(...looks)} ms from the request to the answer. ${shots ? 'Screenshots: ' + shots : 'No picture was kept.'}`);
+    console.log(`Scene picture check with ${QWEN} passed. ${all.length} looks, median ${median(all)} ms, slowest ${Math.max(...all)} ms from the request to the answer; cold median ${median(colds)} ms, warm median ${median(warms)} ms. ${shots ? 'Screenshots: ' + shots : 'No picture was kept.'}`);
   } finally {
     // Whatever went wrong, nothing that was started here goes on. A model whose
     // service is gone ends by itself.

@@ -113,7 +113,7 @@ async function viewing(file, keep, from = 0) {
       }
     }
     for (const time of [2.3, 5.1, 8.7]) await askClear(from + time);
-    const straight = {ranges:origin.log.ranges.length, answers:answers.slice()};
+    const straight = {ranges:origin.log.ranges.length, answers:answers.slice(), log:origin.log.ranges.slice()};
     // Beyond what Chrome has read ahead by now.
     const [seek, after] = from ? [50, 52.3] : [30, 35];
     await page.evaluate(`__v.currentTime = ${seek}`);
@@ -125,7 +125,7 @@ async function viewing(file, keep, from = 0) {
     assert.deepEqual([last.number, seen.frame], [null, asked]);
     const end = await state();
     assert.deepEqual([end.error, page.externalCount()], [null, 0]);
-    return {straight, answers, clear, end, seen, ranges:origin.log.ranges.length, bytes:origin.log.sent, app:origin.log.ranges.filter(([a, b]) => b - a === 15).length, player:page.loopbackTraffic(own[0]).requests, loaded:service.loaded.some(name => /frame/.test(name))};
+    return {straight, answers, clear, end, seen, log:origin.log.ranges, ranges:origin.log.ranges.length, bytes:origin.log.sent, app:origin.log.ranges.filter(([a, b]) => b - a === 15).length, player:page.loopbackTraffic(own[0]).requests, loaded:service.loaded.some(name => /frame/.test(name))};
   } finally {
     await page.close();
     calls.forEach(call => call.cancel());
@@ -133,6 +133,15 @@ async function viewing(file, keep, from = 0) {
     for (const server of [bus, origin.server]) { server.close(); server.closeAllConnections(); }
   }
 }
+
+// The app's own reads of the tracks of a file with its index at the end: box
+// headers of 16 bytes, and the box it then reads whole from such a header,
+// the index, as "start-end", in order. Chrome never begins one at a box.
+function appReads(log) {
+  const heads = new Set(log.filter(([a, b]) => b - a === 15 && a > 0).map(([a]) => a));
+  return log.filter(([a, b]) => b - a === 15 || heads.has(a)).map(([a, b]) => a + '-' + b).sort();
+}
+const playback = log => log.length - appReads(log).length;
 
 (async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'velvo-scene-frames-'));
@@ -155,7 +164,14 @@ async function viewing(file, keep, from = 0) {
     }
     all(kept);
     assert.deepEqual([without.seen.frames, without.seen.frame, without.loaded], [0, 0, false]);
-    assert.deepEqual([kept.straight.ranges, kept.app], [without.straight.ranges, without.app], 'the same origin requests with and without');
+    // The relay has one origin connection, so the app's reads may come before
+    // the seek or after it, behind playback: they are compared over the whole
+    // viewing, the final index included, as are all the counts. Chrome's own
+    // reads are counted before the seek too, but not compared byte for byte,
+    // as it may cancel and begin its media again at another byte.
+    const counts = one => ({ranges:one.ranges, player:one.player, app:appReads(one.log), playback:playback(one.log), before:playback(one.straight.log)});
+    assert.ok(appReads(kept.log).some(range => !range.endsWith('-' + (+range.split('-')[0] + 15))), 'the app read the index');
+    assert.deepEqual(counts(kept), counts(without), 'the same origin requests with and without');
     // Around the start at a saved place Chrome drops a picture now and then,
     // with and without.
     assert.ok(kept.end.stalls <= without.end.stalls && kept.end.dropped <= without.end.dropped + 1);

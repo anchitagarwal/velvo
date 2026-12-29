@@ -117,24 +117,28 @@ function createService({instance, revision = 0, search = null, analysis = null, 
 
   // Asks this Mac what the picture shows. Returns the ids, or as a word what
   // went wrong, which never keeps the rest of an answer back.
-  async function see(frame, signal, check) {
+  const killVision = () => { if (vision && typeof vision.close === 'function') vision.close().catch(() => {}); };
+  const dropOwned = owner => { if (vision && typeof vision.invalidateIfOwned === 'function') vision.invalidateIfOwned(owner).catch(() => {}); };
+  async function see(frame, signal, check, owner) {
     check();
     let ids;
-    try { ids = await vision.look({frame, signal, check}); }
+    try { ids = await vision.look({frame, signal, check, owner}); }
     catch (error) {
-      check();
-      if (signal.aborted || !['late', 'busy', 'failed'].includes(error.code)) throw error;
+      try { check(); } catch (err) { dropOwned(owner); throw err; }
+      if (signal.aborted || !['late', 'busy', 'failed'].includes(error.code)) { dropOwned(owner); throw error; }
       return error.code;
     }
-    check();
-    if (signal.aborted) throw new Error('canceled');
+    try {
+      check();
+      if (signal.aborted) throw new Error('canceled');
+    } catch (error) { dropOwned(owner); throw error; }
     return ids;
   }
 
   // Wikidata is asked by the title alone, while the picture is looked at here.
   // Only afterwards the two are put together. Without a picture, or a guess, the
   // same places are facts about the title in general.
-  async function discover(request, signal, check) {
+  async function discover(request, signal, check, owner) {
     const {work, scene, consent, frame, language} = request;
     const reply = (state, vision, ids = [], cards = []) => {
       const own = cardsAt(notes(), work, scene, language, ids), said = new Set(own.map(card => fold(card.values.place || ''))), rank = {scene: 0, related: 1, title: 2};
@@ -144,16 +148,19 @@ function createService({instance, revision = 0, search = null, analysis = null, 
     const without = !vision ? 'off' : !consent.frame ? 'declined' : !frame ? 'missing' : null;
     if (!granted(consent)) return reply('consent', without || 'declined');
     if (!consent.research) return reply('declined', without);
-    // Whichever of the two may not go on any more ends the other as well.
-    const halt = new AbortController(), stop = () => halt.abort(), fatal = error => { stop(); throw error; };
+    // Whichever of the two may not go on any more ends the other as well, and
+    // late cancellation after look() kills only if this request still owns the worker.
+    const halt = new AbortController(), stop = () => { halt.abort(); dropOwned(owner); }, fatal = error => { stop(); throw error; };
     if (signal.aborted) stop(); else signal.addEventListener('abort', stop);
     try {
       const [found, seen] = await Promise.all([
         wikidata.lookup({work, signal: halt.signal, check, spend}).catch(error => error instanceof ProviderError && error.code !== 'canceled' ? error.code : fatal(error)),
-        without ? without : see(frame, halt.signal, check).catch(fatal)
+        without ? without : see(frame, halt.signal, check, owner).catch(fatal)
       ]);
-      check();
-      if (signal.aborted) throw new Error('canceled');
+      try {
+        check();
+        if (signal.aborted) throw new Error('canceled');
+      } catch (error) { dropOwned(owner); throw error; }
       const ids = Array.isArray(seen) ? seen : [], state = Array.isArray(seen) ? ids.length ? 'done' : 'none' : seen;
       return typeof found === 'string' ? reply(found, state, ids) : reply('done', state, ids, cardsOf(found, ids, language));
     } finally { signal.removeEventListener('abort', stop); }
@@ -161,14 +168,14 @@ function createService({instance, revision = 0, search = null, analysis = null, 
 
   // What the picture shows is a guess. It orders the notes that belong here
   // anyway, and any trouble with it leaves them as they are.
-  async function look(request, signal, check, turn) {
+  async function look(request, signal, check, turn, owner) {
     const {work, scene, consent, frame} = request;
     const reply = (state, ids = []) => ({v: VERSION, instance, binding, cards: cardsAt(notes(), work, scene, request.language, ids).slice(0, LIMITS.cards),
       clues: ids.map(id => ({id, from: 'vision'})), research: 'local', vision: state, disclosure});
     if (!granted(consent)) return reply('consent');
     if (!consent.frame) return reply('declined');
     if (!frame) return reply('missing');
-    const ids = await see(frame, signal, check);
+    const ids = await see(frame, signal, check, owner);
     if (typeof ids === 'string') return reply(ids);
     if (still && consent.preview) still.offer(turn, frame, signal, check);
     return reply(ids.length ? 'done' : 'none', ids);
@@ -177,9 +184,9 @@ function createService({instance, revision = 0, search = null, analysis = null, 
   // A press has come in, before anything of it is read. Returns its turn.
   const arrive = () => still ? still.arrive() : 0;
 
-  async function facts(request, signal, check = () => {}, turn = arrive()) {
-    if (wikidata) return discover(request, signal, check);
-    if (vision) return look(request, signal, check, turn);
+  async function facts(request, signal, check = () => {}, turn = arrive(), owner = Symbol()) {
+    if (wikidata) return discover(request, signal, check, owner);
+    if (vision) return look(request, signal, check, turn, owner);
     const own = cardsAt(notes(), request.work, request.scene, request.language), {work, consent} = request;
     const reply = (state, cards = [], clues = []) => ({v: VERSION, instance, binding, cards: own.concat(cards).slice(0, LIMITS.cards), clues, research: state, disclosure});
     if (!search) return reply('off');
@@ -200,7 +207,11 @@ function createService({instance, revision = 0, search = null, analysis = null, 
     return {v: VERSION, instance, binding, still: {width: made.width, height: made.height, stamp: made.stamp, jpeg: made.jpeg.toString('base64')}};
   }
 
-  return {facts, frame: video ? frame : null, arrive, disclosure, instance, binding, current, offline};
+  const close = () => vision && typeof vision.close === 'function' ? vision.close() : Promise.resolve();
+  const invalidate = vision && typeof vision.close === 'function' ? killVision : null;
+  const invalidateIfOwned = vision && typeof vision.invalidateIfOwned === 'function' ? dropOwned : null;
+
+  return {facts, frame: video ? frame : null, arrive, disclosure, instance, binding, current, offline, invalidate, invalidateIfOwned, close};
 }
 
 module.exports = {createService, SOURCES};

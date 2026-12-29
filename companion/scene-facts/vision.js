@@ -72,6 +72,7 @@ function readStill(bytes) {
 // player may no longer ask. It is asked throughout, and the program is killed at
 // once then, or when the player hangs up. gone() is told when it really is.
 // remaining() optionally caps this run with the caller's ongoing deadline.
+// What came out is wiped once it was read, as it may be a picture.
 function once({start, bytes, limit, read, timeout, remaining, signal, check, gone}) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -80,32 +81,58 @@ function once({start, bytes, limit, read, timeout, remaining, signal, check, gon
     const settle = (error, value) => {
       if (settled) return;
       settled = true;
+      chunks.forEach(chunk => chunk.fill(0));
       clearTimeout(timer); clearInterval(poll);
       if (signal) signal.removeEventListener('abort', aborted);
-      if (error) { child.kill('SIGKILL'); reject(error); } else resolve(value);
+      if (error) {
+        try { child.kill('SIGKILL'); } catch (_) {}
+        reject(error);
+      } else resolve(value);
     };
     const aborted = () => settle(new VisionError('canceled'));
     const expired = () => remaining && remaining() <= 0;
+    // Whether it is over. Starting the program, giving it the bytes and making
+    // each timer can run code of others (async_hooks), which can end the request
+    // or take its time meanwhile, so this is asked after each.
+    const over = () => {
+      if (!settled && signal && signal.aborted) aborted();
+      if (!settled && expired()) settle(new VisionError('late'));
+      return settled;
+    };
+    if (signal && signal.aborted) { left(); reject(new VisionError('canceled')); return; }
     if (expired()) { left(); reject(new VisionError('late')); return; }
     try { child = start(); } catch (_) { left(); reject(new VisionError('failed')); return; }
     child.once('error', () => { if (child.pid === undefined) left(); settle(new VisionError('failed')); });
     child.once('close', code => {
       left();
+      if (settled) return;
       if (expired()) { settle(new VisionError('late')); return; }
-      const value = code === 0 ? read(Buffer.concat(chunks)) : null;
+      if (code !== 0) { settle(new VisionError('failed')); return; }
+      // A copy of what came out. What read() gives back is part of it and is the
+      // caller's; anything else of it is wiped here.
+      const all = Buffer.concat(chunks);
+      let value = null;
+      try { value = read(all); } catch (_) { value = null; }
+      if (!value) all.fill(0);
       settle(value ? null : new VisionError('failed'), value);
     });
     child.stdout.on('error', () => {});
-    child.stdout.on('data', chunk => { size += chunk.length; if (size > limit) settle(new VisionError('failed')); else chunks.push(chunk); });
+    child.stdout.on('data', chunk => { size += chunk.length; if (settled || size > limit) { chunk.fill(0); settle(new VisionError('failed')); } else chunks.push(chunk); });
     child.stdin.on('error', () => {}); // it may end before it has read all
-    if (remaining && signal && signal.aborted) { aborted(); return; }
-    if (expired()) { settle(new VisionError('late')); return; }
+    if (signal) signal.addEventListener('abort', aborted);
+    if (over()) return;
     child.stdin.end(bytes);
+    if (over()) return;
     const wait = remaining ? Math.min(timeout, Math.ceil(remaining())) : timeout;
     if (remaining && wait <= 0) { settle(new VisionError('late')); return; }
-    timer = setTimeout(() => settle(new VisionError('late')), wait);
-    if (check) poll = setInterval(() => { try { check(); } catch (error) { settle(error); } }, EVERY);
-    if (signal) signal.addEventListener('abort', aborted);
+    const made = setTimeout(() => settle(new VisionError('late')), wait);
+    if (settled) { clearTimeout(made); return; }
+    timer = made;
+    if (over() || !check) return;
+    const every = setInterval(() => { try { check(); } catch (error) { settle(error); } }, EVERY);
+    if (settled) { clearInterval(every); return; }
+    poll = every;
+    over();
   });
 }
 
@@ -114,13 +141,16 @@ function createVision({file, sha, timeout = TIMEOUT}) {
   let running = 0;
 
   async function run(task, frame, limit, read, signal, check, remaining) {
+    // The picture is wiped once it is over, whatever the outcome.
     const bytes = Buffer.from(frame, 'base64');
-    if (signal && signal.aborted) throw new VisionError('canceled');
-    if (!smallJpeg(bytes) || !trusted(file, sha)) throw new VisionError('failed');
-    if (running >= AT_ONCE) throw new VisionError('busy');
-    running++;
-    // The place is free again when the program is really gone.
-    return once({start: () => spawn(file, [task], {stdio: ['pipe', 'pipe', 'ignore'], env: {}, cwd: '/', shell: false}), bytes, limit, read, timeout, remaining, signal, check, gone: () => { running--; }});
+    try {
+      if (signal && signal.aborted) throw new VisionError('canceled');
+      if (!smallJpeg(bytes) || !trusted(file, sha)) throw new VisionError('failed');
+      if (running >= AT_ONCE) throw new VisionError('busy');
+      running++;
+      // The place is free again when the program is really gone.
+      return await once({start: () => spawn(file, [task], {stdio: ['pipe', 'pipe', 'ignore'], env: {}, cwd: '/', shell: false}), bytes, limit, read, timeout, remaining, signal, check, gone: () => { running--; }});
+    } finally { bytes.fill(0); }
   }
 
   return {

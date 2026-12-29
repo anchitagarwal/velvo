@@ -196,6 +196,7 @@ function newIndex(end, identity, owner, retained) {
     // Known when the bytes that completed the index went on that far. Only
     // speech-capture.js reads it.
     mediaData: retained ? retained.mediaData : null,
+    owned() { return owner === generation; },
     append(offset, chunk) {
       if (owner !== generation || !Number.isSafeInteger(offset) || offset < 0 || offset > index.next ||
           !Buffer.isBuffer(chunk) || offset + chunk.length <= index.next || index.next === end) return;

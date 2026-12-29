@@ -247,7 +247,8 @@ async function main(args) {
     if (left) say('A picture from an earlier run may be left, and what is there now is not what was written. Look at it and delete it yourself: ' + left);
     if (args.includes('--pair')) say('\nPairing code, for five minutes and one player: ' + pairing.start());
     say('\nRunning. Press Control-C to stop.');
-    const stop = () => { if (still) still.stop(); server.close().then(() => process.exit(0)); };
+    let stopping = false;
+    const stop = () => { if (stopping) return; stopping = true; if (still) still.stop(); server.close().then(() => process.exit(0)); };
     process.once('SIGINT', stop); process.once('SIGTERM', stop); process.once('SIGHUP', stop);
     if (still) {
       process.once('exit', () => still.stop());

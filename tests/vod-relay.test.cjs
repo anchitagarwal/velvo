@@ -288,12 +288,13 @@ async function exact(relay,range,expected) {
 test('a short native range keeps the rest of an already received index chunk instead of downloading it again',async t=>{
  const indexSize=300000,indexEnd=indexSize+24,data=movieFile(indexSize);
  for(let i=32;i<indexEnd;i++)data[i]=i%251;
- const o=await splitOrigin(t,data,30000), relay=await o.open();
+ const o=await splitOrigin(t,data,30000), relay=await o.open({indexBridgeIdleMs:40});
  assert.equal(relay.indexInitialBytes,65536);
  await exact(relay,'0-75535',data.subarray(0,75536));
+ // Let the parked index bridge expire so the fallback request proves the
+ // 20000-byte chunk surplus was retained in the index instead of re-fetched.
+ await new Promise(r=>setTimeout(r,80));
  await exact(relay,'75536-',data.subarray(75536));
- // Before this change the second native range restarted at 75536 and the
- // provider sent 20000 already received bytes twice (400000 in total).
  assert.deepEqual(o.reads,[[0,data.length-1],[95536,data.length-1]]);
  assert.equal(o.upstreamBytes,data.length);
  await marks(relay.milestones,['indexServeStart','indexDemand','indexFillStart','indexFilled','indexServed']);
