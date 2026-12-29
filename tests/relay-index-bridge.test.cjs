@@ -355,19 +355,30 @@ test('partial cache hit bounds a new bridgeable request strictly to index end an
 });
 
 test('does not background-pull a large index while parked', async t => {
+  // Measured at the relay: what it took from its connection to the origin.
+  // What the origin wrote may lie in the buffers of the connection, which on
+  // some computers hold all of it (Linux takes megabytes).
   const {data, indexEnd} = syntheticMovie(4 * 1024 * 1024, 200000);
-  let sentWhileOpen = 0;
+  const relaySockets = [];
+  const realConnect = http.Agent.prototype.createConnection;
+  t.mock.method(http.Agent.prototype, 'createConnection', function (...args) {
+    const socket = realConnect.apply(this, args);
+    relaySockets.push(socket);
+    return socket;
+  });
+  let sentWhileOpen = 0, waiting = false;
   const o = await createOrigin(t, data, {
     stream(res, entry) {
       let at = entry.start;
       const push = () => {
+        waiting = false;
         while (at <= entry.end && !res.destroyed) {
           const next = Math.min(entry.end + 1, at + 32768);
           const ok = res.write(data.subarray(at, next));
           sentWhileOpen += next - at;
           entry.sent = sentWhileOpen;
           at = next;
-          if (!ok) { res.once('drain', push); return; }
+          if (!ok) { waiting = true; res.once('drain', push); return; }
         }
         if (!res.destroyed) res.end();
       };
@@ -375,10 +386,19 @@ test('does not background-pull a large index while parked', async t => {
     }
   });
   const relay = await o.open();
+  const socket = relaySockets[relaySockets.length - 1];
   assert.ok((await fetchRange(relay, 0, 90000)).equals(data.subarray(0, 90001)));
+  // The origin waits for room, or wrote it all: where the relay still read,
+  // it would not wait long.
+  await until(() => waiting || sentWhileOpen === data.length, 'the origin waits for room or wrote all');
   await pause(120);
-  const duringPark = sentWhileOpen;
-  assert.ok(duringPark < 2 * 1024 * 1024, 'expected paused stream not to pull full 4 MiB index: ' + duringPark);
+  // The 90001 bytes it gave, and what Node holds of a paused response: a few
+  // reads of the socket of 64 KiB each (Node 24 takes 327680 bytes in all,
+  // Node 26 262144). Far from the 4 MiB index.
+  const taken = socket.bytesRead;
+  assert.ok(taken < 1024 * 1024, 'expected the parked response not to pull the 4 MiB index: took ' + taken + ', origin wrote ' + sentWhileOpen);
+  await pause(120);
+  assert.equal(socket.bytesRead, taken, 'the relay takes nothing more while parked');
   assert.ok((await fetchRange(relay, 90001, indexEnd - 1)).equals(data.subarray(90001, indexEnd)));
   assert.equal(o.reads.length, 1);
 });
@@ -667,6 +687,54 @@ test('sole-answer frame capture works across contiguous bridged short index read
   await until(() => broken.arm.replies.length > 1, 'sole interrupted while parked');
   assert.deepEqual(broken.arm.replies.slice(1).map(r => r.reason), ['interrupted']);
   broken.close();
+});
+
+test('an opening whose first chunk after the prefix already runs past the index still bridges contiguous index reads, and never past the index end', async t => {
+  // How far that chunk runs is the runtime's: Node 12 and 24 join all they
+  // hold. Here the opening sends 4000 bytes past the index and holds, and
+  // every one of them has reached the relay's socket before the first read,
+  // so the chunk the first read takes after the 64 KiB prefix runs past the
+  // index wherever it is run.
+  const {data, indexEnd} = syntheticMovie(71976);
+  assert.equal(indexEnd, 72000);
+  const sent = indexEnd + 4000;
+  const relaySockets = [];
+  const realConnect = http.Agent.prototype.createConnection;
+  t.mock.method(http.Agent.prototype, 'createConnection', function (...args) {
+    const socket = realConnect.apply(this, args);
+    relaySockets.push(socket);
+    return socket;
+  });
+  for (const second of [[70001, 71000], [70001, indexEnd - 1]]) {
+    const label = 'second read ' + second.join('-');
+    let release = null, written = null;
+    const o = await createOrigin(t, data, {stream(res, entry) {
+      if (entry.index > 0) { entry.sent = entry.end - entry.start + 1; res.end(data.subarray(entry.start, entry.end + 1)); return; }
+      res.write(data.subarray(0, sent), () => { written = res.socket.bytesWritten; });
+      release = () => { if (!res.destroyed) { entry.sent = data.length; res.end(data.subarray(sent)); } };
+    }});
+    const relay = await o.open();
+    const socket = relaySockets[relaySockets.length - 1];
+    await until(() => written !== null && socket.bytesRead === written, label + ': all the opening sent reached the relay');
+    assert.ok((await fetchRange(relay, 0, 70000)).equals(data.subarray(0, 70001)), label);
+    assert.ok((await fetchRange(relay, second[0], second[1])).equals(data.subarray(second[0], second[1] + 1)), label);
+    const rest = fetchRange(relay, second[1] + 1);
+    if (second[1] === indexEnd - 1) await until(() => o.logs[0].closed, label + ': the opening let go');
+    release();
+    assert.ok((await rest).equals(data.subarray(second[1] + 1)), label + ': the rest');
+    if (second[1] < indexEnd - 1) {
+      // Each read inside the index left the opening's answer to the next,
+      // also what it brought past the index: one answer for all of them.
+      assert.deepEqual(o.reads, [[0, data.length - 1]], label);
+      assert.equal(o.logs[0].canceled, false, label);
+    } else {
+      // A read that ends with the index leaves no bridge: the read after it
+      // asks for itself, and the opening is let go.
+      assert.deepEqual(o.reads, [[0, data.length - 1], [indexEnd, data.length - 1]], label);
+      assert.equal(o.logs[0].canceled, true, label);
+    }
+    relay.close();
+  }
 });
 
 test('overlapping demand prevents stale re-parking and preserves prime, resumeEarly, refill and resume integrity', async t => {
@@ -1264,8 +1332,10 @@ test('a newer read that the player stops reading hands the origin to the starved
 test('the bridge ends with the index: a read going on into the media keeps its answer when others come', {timeout: 20000}, async t => {
   // On the relay's one origin connection, another read that needs the origin
   // waits for that answer to end: it is never cut for it.
-  const {data} = syntheticMovie(500000, 3499976);
-  for (const other of ['0-10', '3000000-3100000']) {
+  // The first 120000 bytes may have filled all of the index before
+  // the second read adopts the response, or the second read may fill it.
+  for (const indexSize of [500000, 100000]) for (const other of ['0-10', '3000000-3100000']) {
+    const {data} = syntheticMovie(indexSize, 4000000 - indexSize - 24);
     const opening = steppedOpening(data, 120000);
     const o = await createOrigin(t, data, {stream: opening.stream});
     const relay = await o.open();

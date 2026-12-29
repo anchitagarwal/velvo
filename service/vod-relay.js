@@ -831,13 +831,13 @@ function dropBridge(media, state, intentional) {
 
 // Whether this read may leave its origin response to the next one, or ask
 // for more than its range for that: native, plain bytes, alone, the newest,
-// never retired and no turns being taken (see below), while this relay's index
-// is filled.
+// never retired and no turns being taken (see below), with this relay's own
+// index. Both uses below hold it to reads of the index.
 function bridging(media, state, writer, res) {
   const index = media.index;
   return media.frontIndex && !media.closed && !state.closed && !state.yielding && !media.retired.size && state.native &&
     writer === res && state.readGen === media.readGen && media.activeMedia.size === 1 && media.activeMedia.has(state) &&
-    (!media.filling || media.filling === state) && index.owned() && index.next < index.bytes.length;
+    (!media.filling || media.filling === state) && index.owned();
 }
 
 // The read that begins at next asks for the rest of the index: only of a
@@ -847,14 +847,14 @@ function canWiden(media, state, range, next, writer, res) {
     next === media.index.next && range.end + 1 < media.index.bytes.length;
 }
 
-// The read ends at nativeStart - 1. Its bridge would give the bytes from
-// offset on, a spare first if there is one, and its response has more after
-// upstream, the first byte not read from it yet. All of that is still missing
-// in the index.
+// The read ends at nativeStart - 1, inside the index. Its bridge would give
+// the bytes from offset on, a spare first if there is one, and its response
+// has more after upstream, the first byte not read from it yet. All of that is
+// still missing in the index, or lies past its end once it is whole.
 function canPark(media, state, part, request, range, nativeStart, offset, upstream, writer, res) {
   return !!request && bridging(media, state, writer, res) && nativeStart === range.end + 1 &&
-    nativeStart <= offset && offset === media.index.next && upstream <= part.last &&
-    !bridgeBroken(part.response);
+    nativeStart < media.index.bytes.length && nativeStart <= offset && offset === media.index.next &&
+    upstream <= part.last && !bridgeBroken(part.response);
 }
 
 // spare: the rest of a chunk, from offset on, kept only with this response.
@@ -1691,6 +1691,12 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
           if (!keep && bytes.length < chunk.length && next + bytes.length < index.bytes.length) spare = chunk.subarray(bytes.length);
           const before = index.next;
           index.append(next, spare ? bytes : chunk);
+          // What a kept chunk brings past the end of the index stays with its
+          // response too, where this read ends inside the index: whether the
+          // index is whole after the first chunks of an answer depends only on
+          // how the runtime cut them (Node 12 joins all it holds).
+          if (keep && next + bytes.length < index.bytes.length && next + chunk.length > index.bytes.length &&
+              index.next === index.bytes.length) spare = chunk.subarray(index.bytes.length - next);
           if (index.next > before) {
             if (part.answer !== index.answer) {
               index.answer = null;           // of more than one, for good
@@ -1720,8 +1726,9 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         next += bytes.length;
         if (reportResume && onResume) { onResume(); reportResume = false; }
         feed(media, state, part.answer, 'second-answer');
-        if (next > range.end && canPark(media, state, part, state.request, range, next, spare ? next : upstreamOffset, upstreamOffset, writer, res)) {
-          parkBridge(media, state, part, state.request, iter, next, spare ? next : upstreamOffset, spare);
+        const offset = spare ? upstreamOffset - spare.length : upstreamOffset;
+        if (next > range.end && canPark(media, state, part, state.request, range, next, offset, upstreamOffset, writer, res)) {
+          parkBridge(media, state, part, state.request, iter, next, offset, spare);
           parked = true;
           passedBy(media, from, bytes, state.native);
           finishing = true;
@@ -2064,7 +2071,9 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       if (wait) wait.then(done); else done();
     };
     state.bridge = takeBridge(media, state, range);
-    if (state.bridge) media.activeBridge = state;
+    // A chunk may already have filled the index before this handoff.
+    // The rest is media, so another read must not retire this response.
+    if (state.bridge && media.index.next < media.index.bytes.length) media.activeBridge = state;
     if (state.native && media.pendingReset) {
       const affected = media.pendingReset;
       media.pendingReset = null;

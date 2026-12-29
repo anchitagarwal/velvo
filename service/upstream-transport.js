@@ -375,11 +375,28 @@ function createTransport(options) {
     agent = new AgentCtor(agentOpts);
     agentOrigin = originKey;
     // Every socket counts from its creation, also one whose request was
-    // destroyed before the 'socket' event, so none is left unawaited.
-    agent.createConnection = function () {
-      const socket = AgentCtor.prototype.createConnection.apply(this, arguments);
-      if (socket) trackSocket(socket);
-      return socket;
+    // destroyed before the 'socket' event, so none is left unawaited. None
+    // opens before every other has closed, also where Node gives up the idle
+    // socket itself as it hands it to the request: Node 24 destroys one that
+    // has bytes waiting (the origin's close, say) and opens the next at once,
+    // after the last check here (sendWhenClear) found it live.
+    agent.createConnection = function (options, oncreate) {
+      const self = this, args = arguments;
+      function open() {
+        const socket = AgentCtor.prototype.createConnection.apply(self, args);
+        if (socket) trackSocket(socket);
+        return socket;
+      }
+      if (openSockets.size === 0 || typeof oncreate !== 'function') return open();
+      // Node creates one only when it uses none of those left.
+      openSockets.forEach(socket => { if (!socket.destroyed) socket.destroy(); });
+      waitForSocketsClosed().then(() => {
+        if (closed || agent !== self) { oncreate(new Error('Transfer closed')); return; }
+        let socket;
+        try { socket = open(); } catch (err) { oncreate(err); return; }
+        if (socket) oncreate(null, socket);
+      });
+      return undefined;
     };
   }
 
@@ -490,7 +507,10 @@ function createTransport(options) {
         if (!gotResponse) {
           if (settled) return;
           settled = true;
-          reject({error: err, reused: attemptReused});
+          // Node 24 fails a request given an idle socket that has bytes
+          // waiting before it says which socket it got: Node marked it reused
+          // as it handed it on, and never sent the request.
+          reject({error: err, reused: attemptReused || rawReq.reusedSocket === true});
           return;
         }
         // Post-headers error on this active request.

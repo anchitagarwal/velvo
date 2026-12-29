@@ -27,7 +27,7 @@ const still = t => t.mock.method(process, 'hrtime', () => [0, 0]);
 
 // tag: an ETag or null. body(n): the file that answer n is cut from. last(n):
 // where answer n ends at the latest. breakAt: where the answer to the opening
-// breaks off, once. gate(n, at): resolves when more may be sent.
+// breaks off, once. gate(n, at, res): wait until more may be sent or the response closes.
 async function origin(t, film, {tag = null, body = () => film.file, last = () => Infinity, breakAt = null, address = () => '/media', gate = null} = {}) {
   const answers = [], server = http.createServer((req, res) => {
     if (req.url === '/movie') { res.writeHead(302, {Location:address(answers.length)}).end(); return; }
@@ -40,7 +40,10 @@ async function origin(t, film, {tag = null, body = () => film.file, last = () =>
     (async () => {
       for (let at = +a; at <= end && !res.destroyed;) {
         if (at >= cut) { res.destroy(); return; }
-        if (gate) await gate(number, at);
+        if (gate) {
+          await gate(number, at, res);
+          if (res.destroyed) return;
+        }
         const next = Math.min(end + 1, cut, at + 1 + (at * 7919) % 48000), more = res.write(file.subarray(at, next));
         log.sent += next - at;
         at = next;
@@ -109,6 +112,15 @@ function same(film, reply, data, seconds) {
   assert.ok(seconds >= shown.pts / film.scale && seconds < shown.end / film.scale);
   return shown.number;
 }
+// The gate of an origin that sends the first answer no further ahead of what
+// the player got than a slow network would hold on the way. Without it the
+// buffers of loopback connections may take the rest of a film whatever the
+// player does (Linux takes megabytes), and the answer is over though the
+// player holds back. got(): what the player has, from the first byte on.
+const AHEAD = 2 * 1024 * 1024;
+const behind = got => async (n, at, res) => {
+  while (!n && !res.destroyed && at - got() >= AHEAD) await sleep(2);
+};
 const proof = ({first}) => first.proof;
 const front = (options = {}) => movie({gops:8, gop:24, pad:PAD, ...options});
 const film = {mkv:(options = {}) => mkv({gops:8, gop:24, ...options}), mp4:front};
@@ -146,7 +158,10 @@ test('what is ready counts while the answer goes on, and while the player holds 
   still(t);
   for (const kind of ['mkv', 'mp4']) {
     // Larger than all that the connections in between may hold.
-    const one = film[kind]({gops:80, sizes:[60000, 9000]}), on = await opened(t, one, {container:kind}), arm = on.arm(), reads = player(on.url, '0-');
+    let reads = null;
+    const one = film[kind]({gops:80, sizes:[60000, 9000]}), on = await opened(t, one, {container:kind, gate:behind(() => reads ? reads.length() : 0)}), arm = on.arm();
+    reads = player(on.url, '0-');
+    assert.ok(one.file.length > one.samples[200].offset + AHEAD + 48000);
     await reads.to(one.samples[200].offset);
     await settle();
     assert.equal(arm.number(frameTime(100)), 100);
@@ -272,7 +287,10 @@ test('a second read by the player: of what is in memory it does no harm, of anyt
   still(t);
   for (const kind of ['mkv', 'mp4']) {
     const one = film[kind]({gops:40, sizes:[60000, 9000]}), other = changed(kind, one, {gops:40, sizes:[60000, 9000]});
-    const on = await opened(t, one, {container:kind, body:n => n ? other.file : one.file}), arm = on.arm(), reads = player(on.url, '0-');
+    let reads = null;
+    const on = await opened(t, one, {container:kind, body:n => n ? other.file : one.file, gate:behind(() => reads ? reads.length() : 0)}), arm = on.arm();
+    reads = player(on.url, '0-');
+    assert.ok(one.file.length > one.samples[200].offset + AHEAD + 48000);
     await reads.to(one.samples[200].offset);
     await settle();
     assert.ok((await read(on.url, '0-4000')).equals(one.file.subarray(0, 4001)));
@@ -292,8 +310,13 @@ test('a second read by the player: of what is in memory it does no harm, of anyt
 test('what the player got before the arm counts as well', async t => {
   still(t);
   const one = front({gops:40, sizes:[60000, 9000]}), other = changed('mp4', one, {gops:40, sizes:[60000, 9000]}), body = n => n ? other.file : one.file;
+  // The group of picture 900, from 888 on, lies past all the relay may pass on
+  // before the arm.
+  assert.ok(one.samples[888].key && one.samples[888].offset > one.samples[200].offset + AHEAD + 48000);
   // One answer so far: later groups are there.
-  const good = await opened(t, one, {frames:false, body}), reads = player(good.url, '0-');
+  let reads = null, first = null;
+  const good = await opened(t, one, {frames:false, body, gate:behind(() => reads ? reads.length() : 0)});
+  reads = player(good.url, '0-');
   await reads.to(one.samples[200].offset);
   await settle();
   const arm = good.arm();
@@ -304,7 +327,8 @@ test('what the player got before the arm counts as well', async t => {
   assert.deepEqual([arm.number(frameTime(100)), arm.number(frameTime(900))], ['missing', 900]);
   // Another answer reached the player before anyone looked. With strict
   // single-socket serialization, the second read queues until the first drains.
-  const bad = await opened(t, one, {frames:false, body}), first = player(bad.url, '0-');
+  const bad = await opened(t, one, {frames:false, body, gate:behind(() => first ? first.length() : 0)});
+  first = player(bad.url, '0-');
   await first.to(one.samples[200].offset);
   const second = read(bad.url, `${one.samples[700].offset}-${one.samples[700].offset + 9}`);
   await settle();

@@ -79,11 +79,12 @@ const clientEnds = new Map();
 
 // Measures actual live client-side TCP/TLS sockets opened to any port in ports.
 function trackClientSockets(t, ports) {
-  const stats = {created: 0, open: 0, peak: 0, closedBeforeNext: true, events: []};
+  const stats = {created: 0, open: 0, peak: 0, closedBeforeNext: true, events: [], sockets: []};
   const seen = new WeakSet();
   function watch(socket, kind, port) {
     if (!socket || seen.has(socket)) return socket;
     seen.add(socket);
+    stats.sockets.push(socket);
     if (stats.open > 0) stats.closedBeforeNext = false;
     stats.created++;
     stats.open++;
@@ -701,9 +702,40 @@ function nativeReader(url, start) {
     async all() { await this.to(Infinity); assert.ok(!failed, 'the native read was not cut off'); return Buffer.concat(parts); },
     go() { wanted = Infinity; if (response) response.resume(); },    // reads on, without waiting
     ended: () => ended,
+    length: () => length,
     close() { request.destroy(); }
   };
 }
+
+// Answers a range as makeOrigin does, but sends no further ahead of what the
+// reader got (got(), from the range's first byte on) than a slow network
+// would hold on the way. Without it the buffers of loopback connections may
+// take megabytes of the answer whatever the reader does (Linux), and the
+// answer is over, and the connection free, though the reader holds back.
+const AHEAD = 1024 * 1024;
+function pacedAnswer(req, res, stats, data, got) {
+  const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range);
+  const start = Number(m[1]), end = Math.min(m[2] ? Number(m[2]) : data.length - 1, data.length - 1);
+  stats.reads.push([start, end, req.socket.__id]);
+  res.writeHead(206, {'Content-Range': `bytes ${start}-${end}/${data.length}`, 'Content-Length': String(end - start + 1), ETag: '"keepalive"'});
+  const room = () => new Promise(resolve => {
+    const go = () => { res.off('drain', go); res.off('close', go); resolve(); };
+    res.on('drain', go); res.on('close', go);
+  });
+  (async () => {
+    for (let at = start; at <= end && !res.destroyed;) {
+      if (at - start - got() >= AHEAD) { await pause(2); continue; }
+      const next = Math.min(end + 1, at + 32768), more = res.write(data.subarray(at, next));
+      at = next;
+      if (!more && !res.destroyed) await room();
+    }
+    if (!res.destroyed) res.end();
+  })();
+}
+
+// What the relay took from its connections to an origin, wherever the origin's
+// own count may stand: it counts what lies in the buffers of a connection.
+const taken = client => client.sockets.reduce((sum, socket) => sum + socket.bytesRead, 0);
 
 test('mismatched playback preempts stalled prepared ahead and MKV tail; partial open-ended reads never drain', async t => {
   // 1) Stalled prepared ahead preempted by mismatched playback.
@@ -777,21 +809,23 @@ test('mismatched playback preempts stalled prepared ahead and MKV tail; partial 
 
   // 3) Partial read of an open-ended 16 MiB upstream response destroys promptly without draining.
   const huge = syntheticMp4(120000, 16 * 1024 * 1024);
-  let bytesSent = 0;
+  let bytesSent = 0, waiting = false, finished = null;
   const openEndedOrigin = await makeOrigin(t, huge, {
     onRequest(req, res) {
       if (req.url === '/signed') {
         const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range);
         const start = +m[1], end = m[2] ? +m[2] : huge.length - 1;
         res.writeHead(206, {'Content-Range': `bytes ${start}-${end}/${huge.length}`, 'Content-Length': String(end - start + 1)});
+        res.once('close', () => { finished = res.writableFinished; });
         let at = start;
         function push() {
+          waiting = false;
           while (at <= end && !res.destroyed) {
             const next = Math.min(end + 1, at + 32768);
             bytesSent += next - at;
             const ok = res.write(huge.subarray(at, next));
             at = next;
-            if (!ok) { res.once('drain', push); return; }
+            if (!ok) { waiting = true; res.once('drain', push); return; }
           }
           if (!res.destroyed) res.end();
         }
@@ -801,12 +835,22 @@ test('mismatched playback preempts stalled prepared ahead and MKV tail; partial 
       return false;
     }
   });
+  const client4 = trackClientSockets(t, new Set([openEndedOrigin.port]));
   const relay4 = await openRelay(openEndedOrigin.url, 'video/mp4', null, 'Velvo', {fastStart: true});
   t.after(() => relay4.close());
   assert.ok((await readRange(relay4.url, 0, 79999)).equals(huge.subarray(0, 80000)));
+  // The origin waits for room: where the relay still read, it would not wait
+  // long. What the relay took then is the 80000 bytes it gave, and what Node
+  // holds of a paused response, a few reads of the socket of 64 KiB each.
+  await until(() => waiting, 'the origin waits for room');
   await pause(40);
-  assert.ok(bytesSent < 4 * 1024 * 1024, 'partial open-ended read did not drain 16 MiB body (sent ' + bytesSent + ')');
+  const took = taken(client4);
+  assert.ok(took < 1024 * 1024, 'partial open-ended read did not drain 16 MiB body (took ' + took + ', origin wrote ' + bytesSent + ')');
+  await pause(40);
+  assert.equal(taken(client4), took, 'the relay takes nothing more');
   relay4.close();
+  await until(() => client4.open === 0 && finished !== null, 'relay4 closed');
+  assert.equal(finished, false, 'the answer was given up, not drained');
 });
 
 // Client sockets as the transport's agents create them, in order. open and
@@ -1020,6 +1064,65 @@ test('an idle socket destroyed at any moment around the next request never overl
     assertSerial(sockets, label);
     t.mock.restoreAll();
   }
+});
+
+// Node 24 gives up an idle socket that has bytes waiting (the origin's close,
+// say) as it hands it to a request: in addRequest, where it opens the next one
+// at once, or just before the request learns of it, which then fails without
+// having been sent. Both are done here on purpose, whatever the runtime.
+test('an idle socket Node gives up as it hands it to the next request closes before its replacement opens', {timeout: 10000}, async t => {
+  const data = syntheticMp4(1000, 4000);
+  const origin = await rangeOrigin(t, data);
+  const sockets = agentSockets(t, {destroys: true});
+  const realAdd = http.Agent.prototype.addRequest;
+  let dropped = 0;
+  t.mock.method(http.Agent.prototype, 'addRequest', function () {
+    for (const name of Object.keys(this.freeSockets)) {
+      for (const socket of this.freeSockets[name].splice(0)) { dropped++; socket.destroy(); }
+      delete this.freeSockets[name];
+    }
+    return realAdd.apply(this, arguments);
+  });
+  const transport = createTransport({activeTimeoutMs: 5000, idleTimeoutMs: 5000});
+  t.after(() => transport.close());
+  const url = new URL(`http://127.0.0.1:${origin.port}/x`);
+  assert.ok((await body(await transport.request(url, 'bytes=0-9', {userAgent: 'Velvo'}))).equals(data.subarray(0, 10)));
+  await new Promise(setImmediate);             // its socket is free now
+  assert.ok((await body(await transport.request(url, 'bytes=10-19', {userAgent: 'Velvo'}))).equals(data.subarray(10, 20)));
+  assert.equal(dropped, 1);
+  assert.equal(origin.hits['/x'], 2, 'each request reached the origin once');
+  assert.deepEqual(sockets.events.slice(0, 4), ['open1', 'destroy1', 'close1', 'open2']);
+  transport.close();
+  await until(() => sockets.open === 0, 'sockets closed after close()');
+  assertSerial(sockets, 'given up in addRequest');
+});
+
+test('a request Node fails on a reused idle socket before it names the socket is sent once more, on a fresh socket', {timeout: 10000}, async t => {
+  const data = syntheticMp4(1000, 4000);
+  const origin = await rangeOrigin(t, data);
+  const sockets = agentSockets(t, {destroys: true});
+  const realOnSocket = http.ClientRequest.prototype.onSocket;
+  let failed = 0;
+  t.mock.method(http.ClientRequest.prototype, 'onSocket', function (socket, err) {
+    if (err || !this.reusedSocket || failed) return realOnSocket.apply(this, arguments);
+    failed++;
+    socket.on('error', () => {});
+    const reset = new Error('socket hang up');
+    reset.code = 'ECONNRESET';
+    return realOnSocket.call(this, socket, reset);
+  });
+  const transport = createTransport({activeTimeoutMs: 5000, idleTimeoutMs: 5000});
+  t.after(() => transport.close());
+  const url = new URL(`http://127.0.0.1:${origin.port}/x`);
+  assert.ok((await body(await transport.request(url, 'bytes=0-9', {userAgent: 'Velvo'}))).equals(data.subarray(0, 10)));
+  await new Promise(setImmediate);
+  assert.ok((await body(await transport.request(url, 'bytes=10-19', {userAgent: 'Velvo'}))).equals(data.subarray(10, 20)));
+  assert.equal(failed, 1);
+  assert.equal(origin.hits['/x'], 2, 'the failed attempt was never sent; the retry was, once');
+  transport.close();
+  await until(() => sockets.open === 0, 'sockets closed after close()');
+  assert.equal(sockets.created, 2);
+  assertSerial(sockets, 'failed before the request learned of it');
 });
 
 test('a lease canceled while it waits for a socket to close never touches the agent or socket of the next one', {timeout: 30000}, async t => {
@@ -1338,17 +1441,24 @@ test('a browser read outside stalled speculative work makes it yield, with exact
   await until(() => client2.open === 0, 'relay2 closed');
 
   // 3) Live native playback, held back by the player, never yields to the app.
+  // Its answer comes no further ahead of the player than a slow network holds.
   const data = syntheticMp4(120000, 3 * 1024 * 1024), indexEnd = 120024;
-  const liveOrigin = await makeOrigin(t, data);
+  let live = null;
+  const liveOrigin = await makeOrigin(t, data, {onRequest(req, res, stats) {
+    if (req.url !== '/signed' || !(req.headers.range || '').startsWith(`bytes=${indexEnd}-`)) return false;
+    pacedAnswer(req, res, stats, data, () => live ? live.length() : 0);
+    return true;
+  }});
   const client3 = trackClientSockets(t, new Set([liveOrigin.port]));
   let resumed = 0;
   const relay3 = await openRelay(liveOrigin.url, 'video/mp4', () => { resumed++; }, 'Velvo', {fastStart: true});
   t.after(() => relay3.close());
   assert.ok((await readRange(relay3.url, 0, indexEnd - 1)).equals(data.subarray(0, indexEnd)));
-  const live = nativeReader(relay3.url, indexEnd);
+  live = nativeReader(relay3.url, indexEnd);
   await live.to(200000);
   const requestsBefore = liveOrigin.stats.reads.length;
   const appStart = indexEnd + 2 * 1024 * 1024;
+  assert.ok(data.length > indexEnd + 200000 + AHEAD + 65536, 'the native answer cannot be over while the player holds back');
   let appDone = false;
   const appRead = readRange(relay3.url, appStart, appStart + 9999, {Origin: 'null'}).then(bytes => { appDone = true; return bytes; });
   await pause(150);
