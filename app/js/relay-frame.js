@@ -59,15 +59,30 @@
     return typeof value === 'number' && value >= 0 && value <= most && Math.floor(value) === value;
   }
 
-  // Every session: {state, reason, proof, pictures, misses}. state is asked,
-  // armed, refused, silent, ended or stopped, reason why the service refused or
-  // ended it, proof what the service says of the origin's answers (proofOf in
-  // service/vod-relay.js), and misses how often there was no picture, by reason.
+  // Every session: {state, reason, proof, pictures, misses, work, offered}.
+  // state is asked, armed, refused, silent, ended or stopped, reason why the
+  // service refused or ended it, proof what the service says of the origin's
+  // answers (proofOf in service/vod-relay.js), and misses how often there was
+  // no picture, by reason. work is what the service says of keeping the video
+  // of a Matroska file, as of the arm or of its end (summary() in
+  // service/frame-capture.js): where it ended (stage) and, for 'load', which
+  // limit, and counts and milliseconds. offered is how often the video of an
+  // HEVC picture began to leave for the Mac, whatever became of it there.
+  // pictures counts those the service confirmed, not what the panel showed.
   var RECORDS = 8, REASONS = 24, WORD = /^[a-z][a-z-]{0,23}$/;
   var PROOF = ['basis', 'tag', 'index', 'resource', 'answer'];
+  var WORK = ['ageMs', 'calls', 'limited', 'slow', 'stepped', 'waited', 'deferred', 'setups', 'maxPending', 'kept', 'cpuMs', 'maxMs', 'setupMs', 'maxLagMs', 'lastMs', 'lastSteps', 'windowMs'];
+  var STAGE = /^(?:setup|follow|look)$/, LIMIT = /^(?:steps|time|budget|lag|pending|behind)$/;
   function word(value) { return typeof value === 'string' && WORD.test(value) ? value : null; }
+  function one(value, kind) { return typeof value === 'string' && kind.test(value) ? value : null; }
+  function workOf(value) {
+    if (!value || typeof value !== 'object') return null;
+    var out = {stage: one(value.stage, STAGE), limit: one(value.limit, LIMIT)};
+    WORK.forEach(function (name) { out[name] = whole(value[name], 1e9) ? value[name] : null; });
+    return out;
+  }
   function record(quiet) {
-    var entry = {state: 'asked', reason: null, proof: null, pictures: 0, misses: {}};
+    var entry = {state: 'asked', reason: null, proof: null, pictures: 0, misses: {}, work: null, offered: 0};
     if (quiet) return entry;
     var list = window.__velvoFrames = Array.isArray(window.__velvoFrames) ? window.__velvoFrames : [];
     list.push(entry);
@@ -78,6 +93,7 @@
     entry.state = state;
     if (!result) return;
     entry.reason = word(result.reason);
+    entry.work = workOf(result.work);
     if (!result.proof || typeof result.proof !== 'object') return;
     entry.proof = {};
     PROOF.forEach(function (name) { entry.proof[name] = word(result.proof[name]); });
@@ -336,7 +352,7 @@
         if (active) active.go();
         return;
       }
-      if (result) { log.state = 'ended'; log.reason = word(result.reason); }
+      if (result) { log.state = 'ended'; log.reason = word(result.reason); log.work = workOf(result.work) || log.work; }
       else if (log.state === 'asked') log.state = 'silent';
       closed = true;
       token = null;
@@ -467,12 +483,16 @@
           got = true;
           cancelAsk = null;
           if (end) end();
+          if (reply && reply.still) log.offered++;
           if (!working()) return;
           var still = reply && reply.still, jpeg = still && bytesOf(still.jpeg, MAX_JPEG), n = jpeg ? jpeg.length : 0;
           if (!jpeg || !fits(n) || jpeg[0] !== 255 || jpeg[1] !== 216 || jpeg[n - 2] !== 255 || jpeg[n - 1] !== 217 || !whole(still.width, WIDTH) || !whole(still.height, HEIGHT) ||
               !still.width || !still.height || typeof still.seconds !== 'number' || !(still.seconds >= 0 && still.seconds <= seconds)) { noteMiss(log, reply ? 'jpeg' : reason); fail(); return; }
           confirm(picture(jpeg, still.width, still.height, still.seconds));
-        }, function (reply) { reason = reply && reply.reason; });
+        }, function (reply) {
+          reason = reply && reply.reason;
+          if (reply && reply.offered === true) log.offered++;
+        });
         if (got) end(); else if (!over) cancelAsk = end;
       }
       function go() {

@@ -962,10 +962,13 @@ test('the whole way with HEVC: the Mac makes the picture of the paused moment, a
     await s.close();
   }
   assert.deepEqual([decoded.length, s.counts.open, s.ranges.length, s.of('frame').every(one => one.payload.confirm)], [2, 0, asked, true]);
+  const record = () => JSON.parse(JSON.stringify(s.context.window.__velvoFrames.at(-1)));
+  assert.deepEqual([record().state, record().pictures, record().offered, record().work.stage, record().work.setups], ['armed', 2, 2, null, 1]);
   // Too close to a change: none, and nothing is sent.
   assert.equal('frame' in await s.askAt(72 / FPS), false);
   await s.close();
   assert.equal(decoded.length, 2);
+  assert.deepEqual([record().offered, record().misses], [2, { boundary: 1 }]);
   // Back while the Mac works: it stops, and no question follows.
   hang = [];
   const sent = s.sent.length;
@@ -975,6 +978,7 @@ test('the whole way with HEVC: the Mac makes the picture of the paused moment, a
   await until(() => hang.length === 1, 'the Mac to stop');
   await pending;
   assert.equal(s.sent.length, sent);
+  assert.equal(record().offered, 2, 'a question that ended first claims nothing');
   // Withdrawn: the service lets go, and playback goes on.
   hang = null;
   const S = s.A.sceneFacts, before = decoded.length;

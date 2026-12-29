@@ -344,11 +344,13 @@ test('hard 10-second presentation span rejects sparse clocks, reordered referenc
   assert.equal(runReord.capture.take(9.9).reason, 'limit', 'reordered reference at 11.4 s refused even when target pause is 9.9 s');
 });
 
-test('a busy TV ends it rather than playback', () => {
+test('a busy TV ends it rather than playback, once the rolling second has no room for what cannot wait', () => {
   let now = 0;
-  const film = hevc(), run = kept(film, { now: () => now += 3 });
+  const film = hevc(), run = kept(film, { now: () => now += 3, defer: () => ({}), undefer() {} });
   run.feed(0, undefined, 1000);
-  assert.equal(run.end, 'load');
+  const work = run.capture.summary();
+  assert.deepEqual([run.end, work.stage, work.limit], ['load', 'follow', 'budget']);
+  assert.ok(work.windowMs >= 40 && work.cpuMs <= 50 && now < 1000, JSON.stringify(work));
 });
 
 // ---- the Mac
@@ -525,6 +527,7 @@ test('nothing leaves the TV unless the Mac is the right one, has the switch on a
   assert.deepEqual(await ask({ name: 'other.home.arpa' }), [false, 'certificate']);
   assert.deepEqual(await ask({ binding: INSTANCE + ':vision' }), [false, 'changed']);
   assert.deepEqual(await ask({ token: 'T'.repeat(43) }), [false, 'unauthorized']);
+  assert.equal((await s.ask({ ...to, token: 'T'.repeat(43) }, 30).answer()).offered, undefined, 'nothing was offered to the Mac');
   state.current = false;
   assert.deepEqual(await ask({}), [false, 'changed']);
   state.current = true;
@@ -566,7 +569,7 @@ test('whatever ends the arm, the question or the press ends the program and the 
   assert.equal(pressed.replies.length, 0);
   await until(() => logs.filter(line => line === 'canceled').length === 1);
   const first = s.ask(to, 30), two = await started(first), second = s.ask(to, 40);
-  assert.equal((await first.answer()).reason, 'busy', 'a newer question');
+  assert.deepEqual([(await first.answer()).reason, (await first.answer()).offered], ['busy', true], 'a newer question, after the video began to leave');
   await until(() => gone(two));
   // A second program may be refused for a moment. Then it is a miss.
   if (second.replies.length) assert.equal(second.replies[0].reason, 'busy'); else second.cancel();
@@ -592,8 +595,8 @@ test('an answer that is not of this very moment, shape or Mac is refused', async
     still = over;
     assert.equal((await s.ask(to, 30).answer()).reason, 'failed', JSON.stringify(Object.keys(over)));
   }
-  const failing = await mac(t, { video: { version: 1, decode: async () => { throw new VisionError('late'); } } });
-  assert.equal((await s.ask(failing.to, 30).answer()).reason, 'failed');
+  const failing = await mac(t, { video: { version: 1, decode: async () => { throw new VisionError('late'); } } }), failed = await s.ask(failing.to, 30).answer();
+  assert.deepEqual([failed.reason, failed.offered], ['failed', true], 'offered, which says nothing of what the Mac made of it');
 });
 
 test('modified parameter sets and over-10s sparse clocks cause zero outgoing upload to the Mac', async t => {

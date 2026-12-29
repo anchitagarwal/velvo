@@ -21,7 +21,10 @@
 // Matroska (avc-mkv.js): it has no list of samples, so its blocks are followed
 // from the first cluster on, without a gap in the file. A byte that never came
 // by, or too much work, is the end of what can be known. How long a picture is
-// shown is certain only once the next IDR picture has arrived whole.
+// shown is certain only once the next IDR picture has arrived whole. Pictures
+// are looked at once they are in the ring, maybe later, and no answer is given
+// while one waits for that. What arrives after an answer may still tell that it
+// was wrong: lapsed() asks the same question again, without its bytes.
 //
 // HEVC in Matroska (hevc-track.js), only if the caller asks for it: what is
 // given out then is one body for the viewer's Mac, not samples for the app.
@@ -44,6 +47,19 @@ const SAMPLE_NALS = 128;              // and for one Matroska picture as it arri
 // rest of its bytes count as missing. The clock is read only now and then.
 const MAX_STEPS = 8192, MAX_CALL_MS = 8, CLOCK_EVERY = 64;
 const BUDGET_MS = 40, BUDGET_EVERY = 1000, REST_MS = 2000, MAX_RESTS = 3;
+// Matroska. All of its work shares BUDGET_MS in any second: what a call took is
+// counted in the part of SLOT_MS its end falls in, and a part is let go only
+// once its end is a whole second ago. Following the elements cannot wait
+// without holding on to bytes of sound or subtitles: at either limit of a
+// call, or of that second, it ends there. The clock is also read after each
+// COPY bytes of a picture. Looking at a picture that arrived can wait: it lies
+// in the ring, and only its number waits, at most MAX_PENDING of them, for
+// MAX_LAG_MS. That stops at the limits of its call or once LOOK_MS of the
+// second are spent, and goes on once no more than RESUME_MS are. The header
+// is read again, up to MAX_SETUPS times, when one try runs out of time or of
+// that second before any byte of the film came.
+const SLOT_MS = 50, SLOTS = BUDGET_EVERY / SLOT_MS + 1, LOOK_MS = 20, RESUME_MS = 10, COPY = 256 * 1024;
+const MAX_SETUPS = 3, MAX_PENDING = 4096, MAX_LAG_MS = 6000;
 const MAX_READ_MS = 10000;            // from the whole index to a usable track
 const MAX_ADRIFT = 8 * BLOCK;         // bytes passed over without finding the media data, or the next Matroska block
 const MAX_WHOLE = 1024;               // pictures of a whole Matroska group
@@ -51,6 +67,7 @@ const MAX_WHOLE = 1024;               // pictures of a whole Matroska group
 // the player's clock is rounded as well. This close to a change of picture, the
 // very start included, either one could be on screen. See GUARD in avc-track.js.
 const GUARD = 0.0005, TINY = 1e-9;
+const UNSURE = -1;                    // in place of a picture's number: an element no one knows came by here
 
 // options: container, header (of a Matroska file, as the relay holds it), single (every byte of this relay, the index included,
 // comes from the same address with the same strong ETag), sole() (asked if that is not so: whether the index and every byte that
@@ -58,14 +75,27 @@ const GUARD = 0.0005, TINY = 1e-9;
 // native playback has the file without a gap from its first byte on), index() ({state: 'none', 'partial' or
 // 'whole', bytes (all of its length in any state), mediaData}), total, held()
 // (pieces of the file in memory), detach() (called once, first, however this
-// ends), onEnd(reason), late() (the late index, if index() says 'none'), hevc (whether a Matroska file may hold that).
+// ends), onEnd(reason, summary()), late() (the late index, if index() says 'none'), hevc (whether a Matroska file may hold that).
+// Tests only: now(), capacity, defer(call, ms) and undefer(handle) in place of the timers.
 function createFrameCapture(options) {
   const clock = options.now || (() => { const t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; });
   const capacity = options.capacity || MAX_KEPT; // tests only
   const matroska = options.container === 'mkv';
+  const defer = options.defer || ((call, ms) => {
+    const handle = ms > 0 ? {timer:setTimeout(call, ms)} : {immediate:setImmediate(call)}, own = handle.timer || handle.immediate;
+    if (own.unref) own.unref();
+    return handle;
+  });
+  const undefer = options.undefer || (handle => { if (handle.timer) clearTimeout(handle.timer); else clearImmediate(handle.immediate); });
   // Numbers only: no address, position or content.
   const stats = {calls:0, bytes:0, kept:0, keptBytes:0, evicted:0, oversized:0, unsynced:0, resets:0,
-    limited:0, rests:0, cpuMs:0, maxMs:0, maxMemory:0, hits:0, misses:0};
+    limited:0, rests:0, cpuMs:0, maxMs:0, maxMemory:0, hits:0, misses:0,
+    // Matroska: calls over 8 ms, calls that used up their steps, times that
+    // work waited for the budget, calls that came later for that, tries to
+    // read the header and the longest one, the most pictures waiting and the
+    // longest wait, and of the last call what it took, its steps and the
+    // rolling second with it.
+    slow:0, stepped:0, waited:0, deferred:0, setups:0, setupMs:0, maxPending:0, maxLagMs:0, lastMs:0, lastSteps:0, windowMs:0};
   let alone = false;                  // one answer is all the proof there is
   let ended = false, reading = false, readBy = 0, track = null, late = null, adrift = 0;
   let follow = null, place = null, ready = false; // the way to the media data, where it is, and whether both fit
@@ -74,15 +104,35 @@ function createFrameCapture(options) {
   let film = null;                    // the Matroska file: {track, blocks, groups, open, latest, count, record}
   let steps = 0, began = 0, limited = false;
   let spent = 0, spentSince = 0, restUntil = 0;
+  // Matroska: what stopped a call ('steps', 'time' or 'budget'), where the
+  // work is ('setup', 'follow' or 'look'), whether a call is doing that, and
+  // where (null: between calls) and why it ended.
+  let stop = null, stage = 'setup', working = false, endStage = null, endLimit = null, born = null, seen = 0;
+  let closing = null;                 // the end that came in a call, told after it
+  let pending = [], since = [], turn = 0; // numbers of pictures not looked at yet (or UNSURE), when each arrived, and whose turn it is
+  let whenSet = null, setting = false; // told once the header is read, and whether this call read it
+  let copied = 0;                     // bytes of pictures since the clock was read
+  let resume = null;                  // what this call leaves to go on: 'now', or 'budget' once it returns
+  let waiting = null, waitingAt = 0, waitingNow = false; // the one call that is to come, when, and whether at once
+  let given = null;                   // what the last answer was made of: {seconds, group, records}
+  const rolling = new Float64Array(SLOTS); // the rolling second, in parts of SLOT_MS
+  let slot = -Infinity;               // the newest of them
 
   function end(reason) {
     if (ended) return;
     ended = true;
     ready = false;
+    if (matroska) { endStage = working ? stage : null; endLimit = reason === 'load' ? stop || 'time' : null; }
     track = follow = place = late = film = null;
     blocks = []; records = new Map();
+    pending = []; since = []; turn = 0; whenSet = null; given = null;
+    unwait();
+    // In a call, what it took is counted first.
+    if (working) closing = reason; else finish(reason);
+  }
+  function finish(reason) {
     try { if (options.detach) options.detach(); } catch (_) { /* it is over either way */ }
-    try { if (options.onEnd) options.onEnd(reason); } catch (_) { /* no one is left to tell */ }
+    try { if (options.onEnd) options.onEnd(reason, summary()); } catch (_) { /* no one is left to tell */ }
   }
 
   const memory = () => blocks.reduce((sum, block) => sum + (block ? block.length : 0), 0) + (track ? track.memory : 0) + (late ? late.memory() : 0);
@@ -132,12 +182,17 @@ function createFrameCapture(options) {
   // ---- bytes on their way to playback
 
   function exhausted() {
-    if (++steps >= MAX_STEPS || steps % CLOCK_EVERY === 0 && clock() - began > MAX_CALL_MS) limited = true;
+    if (++steps >= MAX_STEPS) { limited = true; stop = stop || 'steps'; }
+    else if (steps % CLOCK_EVERY === 0) spentAt(clock());
     return limited;
   }
-
-  // The units of a Matroska picture count as steps as well.
-  function walked(units) { while (units-- > 0) exhausted(); }
+  // Whether the time of this call is up, or for Matroska that of the rolling
+  // second, at now.
+  function spentAt(now) {
+    if (now - began > MAX_CALL_MS) { limited = true; stop = stop || 'time'; }
+    else if (matroska && rolled(now) + now - began >= BUDGET_MS) { limited = true; stop = stop || 'budget'; }
+    return limited;
+  }
 
   // Finds the media data behind the index, from the headers of the boxes in
   // between. Two numbers are kept of it. This goes on while the index is read,
@@ -180,27 +235,69 @@ function createFrameCapture(options) {
 
   // ---- Matroska
 
+  // Too much work of a kind that cannot wait, or waited too long: 'steps',
+  // 'time', 'budget', 'lag', 'pending' or 'behind'.
+  function overload(limit) { stop = limit; need(false, 'load'); }
+
+  // One try to read the header the relay holds, a call of its own. One that
+  // ran out of time is tried again by itself while the player has not come
+  // yet (the 15 s of an arm allow for that), at once, or once the rolling
+  // second has room again. When its first bytes come, it is the last try, at
+  // once: they cannot wait. Too many steps are too many on any try.
+  function setUp(forced) {
+    stage = 'setup';
+    if (rolled(began) >= BUDGET_MS) {
+      if (forced) overload('budget');
+      stats.waited++;
+      resume = 'budget';
+      return;
+    }
+    stats.setups++;
+    const {track:found, reason} = readMkvVideo(options.header, options.total, exhausted, options.hevc === true);
+    setting = true;
+    if (found) { openFilm(found); return; }
+    if (reason !== 'load' || stop === 'steps' || forced || stats.setups >= MAX_SETUPS) { if (reason === 'load') overload(stop || 'time'); need(false, reason); }
+    if (stop === 'budget') stats.waited++;
+    resume = stop === 'budget' ? 'budget' : 'now';
+  }
+
   // A group runs from one IDR picture up to the next. It is open until that
   // one has arrived whole. {first, count, base, until}: its first picture and
   // their number, in decoding order, and its times in ticks, until being null
-  // while it is open and for good if something in it was not plain.
-  function openFilm(header) {
-    const {track:found, reason} = readMkvVideo(header, options.total, exhausted, options.hevc === true);
-    if (!found) { end(reason); return; }
+  // while it is open and for good if something in it was not plain. Of HEVC,
+  // lost says the same: see endHevc().
+  function openFilm(found) {
     film = {track:found, groups:[], open:null, latest:-1, floor:-1, count:0, record:null, entry:null, before:null, blocks:followVideo(found, {
       exhausted, picture:beginPicture, part:(bytes, from, to) => {
         const {record} = film;
-        store(record.at + record.next, bytes, from, to);
-        record.next += to - from;
-      }, whole:endPicture,
-      unsure:() => { film.open = film.before = null; }
+        while (from < to) {
+          const until = Math.min(to, from + COPY - copied);
+          store(record.at + record.next, bytes, from, until);
+          record.next += until - from;
+          copied += until - from;
+          from = until;
+          if (copied === COPY) { copied = 0; if (spentAt(clock())) overload(stop); }
+        }
+      }, whole:arrived,
+      // The time of a picture, before the rest of the header of its block came.
+      timed:(ticks, simple) => { if (turn === pending.length) heading({ticks, simple}); },
+      // Where an element no one knows was, among the pictures.
+      unsure:() => wait(UNSURE)
     })};
     ready = true;
   }
 
   // Every picture is stored, since every one is looked at. It stays only as
-  // part of an open group.
+  // part of an open group. Its size and time are all that is known as it
+  // begins. The time is looked at once all before it were.
   function beginPicture(ticks, key, size, simple) {
+    if (turn === pending.length) heading({ticks, simple});
+    if (size > Math.min(MAX_SAMPLE, capacity)) stats.oversized++;
+    need(!stats.oversized, 'oversized');
+    film.record = Object.assign(reserve(film.count++, size), {ticks, key, simple});
+  }
+
+  function heading({ticks, simple}) {
     const {latest, floor, track:{length}} = film;
     need(latest >= 0 || ticks === 0, 'start');
     // A file that begins with another kind of block has mostly those.
@@ -209,26 +306,91 @@ function createFrameCapture(options) {
     // group since: a later one that is not could lie within a group that is
     // closed. And nothing begins after the end the file declares.
     need(ticks > floor && ticks <= length, 'timing');
-    if (size > Math.min(MAX_SAMPLE, capacity)) stats.oversized++;
-    need(!stats.oversized, 'oversized');
-    film.record = Object.assign(reserve(film.count++, size), {ticks, key, simple});
+  }
+
+  // All of a picture is in the ring. It is looked at when that is its turn.
+  function arrived() {
+    const {record} = film;
+    film.record = null;
+    stats.kept++;
+    stats.keptBytes += record.size;
+    wait(film.count - 1);
+  }
+
+  function wait(item) {
+    if (pending.length - turn >= MAX_PENDING) overload('pending');
+    pending.push(item);
+    since.push(began);
+    stats.maxPending = Math.max(stats.maxPending, pending.length - turn);
+  }
+
+  // Looks at the pictures that arrived, in that order, until this call has no
+  // steps or time left, or LOOK_MS of the rolling second are spent. Each one
+  // is a step, and its units are more. The clock is read before the first
+  // picture and then every 8 pictures or 64 steps: a picture takes far less
+  // than a millisecond. The one that waits longest is the first, and how long
+  // it did is checked at each call and each read.
+  function look() {
+    stage = 'look';
+    let now = 0, read = -Infinity, count = 0;
+    lagged(began);
+    while (turn < pending.length) {
+      if (steps + 1 + SAMPLE_NALS > MAX_STEPS) { limited = true; stop = stop || 'steps'; resume = 'now'; return; }
+      if (count++ % 8 === 0 || steps - read >= CLOCK_EVERY) {
+        now = clock();
+        read = steps;
+        lagged(now);
+        const over = now - began > MAX_CALL_MS, full = rolled(now) + now - began >= LOOK_MS;
+        if (over) { limited = true; stop = stop || 'time'; }
+        if (full) stats.waited++;
+        if (over || full) { resume = full ? 'budget' : 'now'; return; }
+      }
+      steps++;
+      const item = pending[turn];
+      if (++turn > 1024 && turn * 2 > pending.length) { pending = pending.slice(turn); since = since.slice(turn); turn = 0; }
+      if (item === UNSURE) { film.open = lost(film.open); film.before = lost(film.before); continue; }
+      const record = records.get(item);
+      if (!record) overload('behind');   // pushed out of the ring before its turn
+      settle(item, record);
+    }
+    pending = []; since = []; turn = 0;
+    const next = coming();
+    if (next && next.ticks !== null) heading(next);
+  }
+
+  // The picture on its way, as far as its block was read: {ticks, simple},
+  // ticks null while not even that is known. Or null.
+  const coming = () => film.record || film.blocks.coming();
+  // Whether one on its way may change what is shown up to until, in ticks, or
+  // have the time of one of list. Of HEVC, also one whose time is not known
+  // yet, and one in a block group while group is open or before (it may be
+  // lost by that, whatever its time: endHevc()). One of AVC cannot be in a
+  // group that is closed: its time is looked at as soon as it is known
+  // (heading), and is after it, or that ends it.
+  function unsettled(group, list, until) {
+    const next = coming(), hevc = film.track.config.hevc === true;
+    if (!next) return false;
+    if (hevc && (next.ticks === null || !next.simple && (group === film.open || group === film.before))) return true;
+    return next.ticks !== null && (next.ticks <= until || list.some(record => record.ticks === next.ticks));
+  }
+
+  function lagged(now) {
+    const lag = now - since[turn];
+    stats.maxLagMs = Math.max(stats.maxLagMs, lag);
+    if (lag > MAX_LAG_MS) overload('lag');
+  }
+
+  function settle(number, record) {
+    const {latest, track:{config}} = film, {ticks, key, simple} = record;
+    heading(record);
     // What was pushed out takes its group with it.
     const oldest = records.keys().next().value;
     while (film.groups.length && film.groups[0].first < oldest) if (film.groups.shift() === film.open) film.open = null;
-  }
-
-  function endPicture() {
-    const {record, latest, track:{config}} = film, {ticks, key, simple} = record, number = film.count - 1;
-    // No more units than this call has steps left. If that was too few, or the
-    // time is up, it ends here, even if no byte is left to look at.
-    const most = Math.min(SAMPLE_NALS, MAX_STEPS - steps), nals = {units:most}, kind = (config.hevc ? hevcPicture : pictureKind)(config, view(record), nals);
-    film.record = null;
-    record.units = most - nals.units;
-    walked(record.units);
-    need(!limited, 'load');
+    // There are always steps left for all units a picture may have.
+    const nals = {units:SAMPLE_NALS}, kind = (config.hevc ? hevcPicture : pictureKind)(config, view(record), nals);
+    record.units = SAMPLE_NALS - nals.units;
+    steps += record.units;
     film.latest = Math.max(latest, ticks);
-    stats.kept++;
-    stats.keptBytes += record.size;
     // One that is not a whole picture could hold anything, such as other
     // parameter sets. It is not searched for them.
     need(kind, 'malformed');
@@ -253,7 +415,17 @@ function createFrameCapture(options) {
   // before, so it is in none. Its time only says how long the pictures of the
   // group before are shown: until is the first time of all that follow it, and
   // whole says that no more of these can come.
-  //   {first, base, until, whole, items}: items are its pictures, by number
+  //   {first, base, until, whole, items, lost}: items are its pictures, by number
+  // A group is lost once a picture of it, or one shown before the next entry,
+  // could have been passed over. It gives no answer then, and the next entry
+  // in a simple block begins a group that may. That is so for the open group
+  // with a picture in a block group that is no entry and not leading, with the
+  // one after MAX_WHOLE of them, and with an element no one knows. And for the
+  // group before, while leading pictures of the entry after it may still come,
+  // with a leading picture in a block group, and with an element no one knows.
+  // An entry in a block group begins no group: the one before it ends there as
+  // usual, and what follows up to the next entry in a simple block is in none.
+  // A group that was whole before stays as it was.
   function endHevc(number, record, latest) {
     const {ticks, key, simple, entry, alone, leading} = record, {before} = film;
     need(film.entry !== null || entry, 'start');
@@ -273,6 +445,7 @@ function createFrameCapture(options) {
     if (leading) {
       need(ticks < film.entry && film.floor < film.entry, 'timing');
       if (before) before.until = Math.min(before.until, ticks);
+      if (!simple) film.before = lost(film.before);
       records.delete(number);
       return;
     }
@@ -280,12 +453,17 @@ function createFrameCapture(options) {
     film.floor = film.entry;
     if (before) before.whole = true;
     film.before = null;
-    if (!simple || film.open && film.open.items.length >= MAX_WHOLE) film.open = null;
+    if (!simple || film.open && film.open.items.length >= MAX_WHOLE) film.open = lost(film.open);
     if (film.open) film.open.items.push(number); else records.delete(number);
+  }
+  function lost(group) {
+    if (group && film.track.config.hevc) group.lost = true;
+    return null;
   }
 
   function followFilm(from, bytes) {
     const {blocks:walk} = film, to = from + bytes.length;
+    stage = 'follow';
     if (walk.over() || to <= walk.next()) return; // read again
     if (from > walk.next()) {
       // Elsewhere in the file, such as its cues. What lies between may still
@@ -296,8 +474,10 @@ function createFrameCapture(options) {
       return;
     }
     adrift = 0;
-    // What it leaves unread would be missing for ever.
-    if (!walk.feed(bytes.subarray(walk.next() - from))) end('load');
+    // What it leaves unread would be missing for ever: with no budget, or at
+    // a limit of this call, it ends.
+    if (rolled(began) >= BUDGET_MS) overload('budget');
+    if (!walk.feed(bytes.subarray(walk.next() - from))) overload(stop || 'steps');
   }
 
   // The same for HEVC. Without a next group the end of a picture is certain if
@@ -305,11 +485,12 @@ function createFrameCapture(options) {
   // come in between. The sound of the file may say that it is late, and a player
   // may start its clock with the sound, without that delay, or move the pictures
   // by it. So the picture has to be the same one all that time before and after.
-  function findHevc(seconds) {
+  // {group, records, pictures, begins}: what it is made of, or {reason}.
+  function pickHevc(seconds) {
     const {track} = film, second = 1e9 / track.tick, margin = GUARD + 1 / second + track.delay + TINY;
     let group = null;
     for (const one of film.groups) if (one.base / second <= seconds) group = one;
-    if (!group || !film.blocks.settled()) return {reason:'missing'};
+    if (!group || group.lost || !film.blocks.settled()) return {reason:'missing'};
     const list = group.items.map(number => records.get(number));
     if (list.some(record => !record || record.next !== record.size)) return {reason:'missing'};
     if (!countOrder(track.config, list)) return {reason:'timing'};
@@ -320,7 +501,8 @@ function createFrameCapture(options) {
     });
     if (!group.whole && !(after && after.count === list[chosen].count + 1)) return {reason:'missing'};
     if (group.until !== null && seconds >= group.until / second) return {reason:'leading'};
-    const begins = list[chosen].ticks / second, next = Math.min(after ? after.ticks : Infinity, group.until === null ? Infinity : group.until, track.length) / second;
+    const until = Math.min(after ? after.ticks : Infinity, group.until === null ? Infinity : group.until, track.length), begins = list[chosen].ticks / second, next = until / second;
+    if (unsettled(group, list, until)) return {reason:'behind'};
     if (seconds >= next) return {reason:'range'};
     if (seconds - begins <= margin || next - seconds <= margin) return {reason:'boundary'};
     if (seconds - group.base / second > MAX_SPAN) return {reason:'limit'};
@@ -331,11 +513,15 @@ function createFrameCapture(options) {
     const pictures = wanted.map(record => ({record, size:record.slices, stamp:Math.round((record.ticks - group.base) / second * 1e6)}));
     if (pictures.some(one => one.stamp > MAX_SPAN_US)) return {reason:'limit'};
     if (new Set(pictures.map(one => one.stamp)).size !== pictures.length) return {reason:'timing'};
-    const {width, height} = track.config;
-    return {body:packHevc(track.config, pictures, one => view(one.record)), pictures:pictures.length, width, height, stamp:pictures[pictures.length - 1].stamp, seconds:begins};
+    return {group, records:wanted, pictures, begins};
+  }
+  function packOf({pictures, begins}) {
+    const {config} = film.track;
+    return {body:packHevc(config, pictures, one => view(one.record)), pictures:pictures.length, width:config.width, height:config.height, stamp:pictures[pictures.length - 1].stamp, seconds:begins};
   }
 
-  function findInFilm(seconds) {
+  // The same for AVC: {group, records, total, stamps, target, begins}.
+  function pickInFilm(seconds) {
     const second = 1e9 / film.track.tick, margin = GUARD + 1 / second + TINY;
     let group = null;
     for (const one of film.groups) if (one.base / second <= seconds) group = one;
@@ -354,40 +540,42 @@ function createFrameCapture(options) {
     }
     // Nothing is shown beyond the end the file declares.
     next = Math.min(next, film.track.length);
+    if (unsettled(group, list, next)) return {reason:'behind'};
     if (seconds >= next / second) return {reason:'range'};
     const begins = list[chosen].ticks / second;
     if (seconds - begins <= margin || next / second - seconds <= margin) return {reason:'boundary'};
     const wanted = list.slice(0, chosen + 1);
     for (const record of wanted) { total += record.size; nals += record.units; }
     if (wanted.length > MAX_UNITS || total > MAX_GROUP || nals > MAX_NALS) return {reason:'limit'};
-    const data = Buffer.allocUnsafeSlow(total), units = [], stamp = record => Math.round(record.ticks / second * 1e6);
+    const stamp = record => Math.round(record.ticks / second * 1e6), stamps = wanted.map(stamp);
+    if (new Set(stamps).size !== stamps.length) return {reason:'timing'}; // finer than a microsecond
+    return {group, records:wanted, total, stamps, target:stamp(list[chosen]), begins};
+  }
+  function loadOf({records:wanted, total, stamps, target, begins}) {
+    const data = Buffer.allocUnsafeSlow(total), units = [];
     let at = 0;
-    for (const record of wanted) {
+    wanted.forEach((record, i) => {
       load(record, data, at);
-      units.push({size:record.size, stamp:stamp(record), key:!units.length});
+      units.push({size:record.size, stamp:stamps[i], key:!i});
       at += record.size;
-    }
-    if (new Set(units.map(unit => unit.stamp)).size !== units.length) return {reason:'timing'}; // finer than a microsecond
-    return answerWith(film.track.config, units, data, stamp(list[chosen]), begins);
+    });
+    return answerWith(film.track.config, units, data, target, begins);
   }
 
   // ---- limits
 
+  // MP4: what goes by while it rests is missing, and samples are found again
+  // by the index.
   function account(started) {
-    // For Matroska the limit of a call, and of reading the header at each arm,
-    // holds however few its steps were. There
-    // is no way back in, so a busy device loses pictures rather than time.
-    const now = clock(), took = now - started, slow = matroska && took > MAX_CALL_MS;
-    if (limited || slow) stats.limited++;
+    const now = seen = clock(), took = now - started;
+    if (limited) stats.limited++;
     limited = false;
     stats.cpuMs += took;
     stats.maxMs = Math.max(stats.maxMs, took);
     if (now - spentSince >= BUDGET_EVERY) { spentSince = now; spent = 0; }
     spent += took;
     measure();
-    if (slow) { end('load'); return; }
     if (spent <= BUDGET_MS || ended) return;
-    if (matroska) { end('load'); return; } // no way back in after a rest
     // Too much work for one second of playback: step aside for a while. The
     // samples that go by unseen are missing, never guessed.
     restUntil = now + REST_MS;
@@ -396,11 +584,112 @@ function createFrameCapture(options) {
   }
 
   function work(call) {
-    began = clock();
+    seen = began = clock();
+    if (born === null) born = began;
     if (began < restUntil) return;
     steps = 0;
     try { call(); } catch (error) { end(error.reason || 'error'); }
     account(began);
+  }
+
+  // Matroska: what was spent in the rolling second, without the call that is
+  // running. A part goes once its end is a second ago, never before.
+  const index = part => (part % SLOTS + SLOTS) % SLOTS;
+  function roll(now) {
+    const at = Math.floor(now / SLOT_MS);
+    if (!(at > slot)) return;           // a clock that went back keeps what it had
+    if (at - slot >= SLOTS) rolling.fill(0); else for (let i = slot + 1; i <= at; i++) rolling[index(i)] = 0;
+    slot = at;
+  }
+  function rolled(now) {
+    roll(now);
+    let sum = 0;
+    for (let i = 0; i < SLOTS; i++) sum += rolling[i];
+    return sum;
+  }
+  // In how many ms no more than RESUME_MS of it will be left, if nothing is
+  // added.
+  function untilRoom(now) {
+    let sum = rolled(now);
+    for (let part = slot - SLOTS + 1; sum > RESUME_MS && part <= slot; part++) {
+      sum -= rolling[index(part)];
+      if (sum <= RESUME_MS) return (part + SLOTS) * SLOT_MS - now;
+    }
+    return 0;
+  }
+
+  // One call of Matroska work: the header, following what arrived, or looking
+  // at pictures. Each has its own steps and 8 ms, and all of them share the
+  // rolling second. What it took is counted at its end, and only then is the
+  // end of the capture told, or that the header was read. A call that did all
+  // of its work and only then is found to be over 8 ms, or over the budget, is
+  // slow, not the end. Until the rolling second has room again, pictures wait
+  // to be looked at, and what cannot wait ends it.
+  function call(work) {
+    seen = began = clock();
+    if (born === null) born = began;
+    steps = 0;
+    limited = false;
+    stop = null;
+    resume = null;
+    copied = 0;
+    stage = null;
+    working = true;
+    try {
+      work();
+      if (!ended && film && turn < pending.length) look();
+    } catch (error) { end(error.reason || 'error'); }
+    working = false;
+    const now = seen = clock(), took = now - began;
+    if (setting) stats.setupMs = Math.max(stats.setupMs, took);
+    setting = false;
+    if (took > MAX_CALL_MS) stats.slow++;
+    if (limited || took > MAX_CALL_MS) stats.limited++;
+    if (stop === 'steps') stats.stepped++;
+    stats.cpuMs += took;
+    stats.maxMs = Math.max(stats.maxMs, took);
+    stats.lastMs = took;
+    stats.lastSteps = steps;
+    roll(now);
+    rolling[index(slot)] += took;
+    stats.windowMs = rolled(now);
+    measure();
+    if (closing !== null) { const reason = closing; closing = null; finish(reason); return; }
+    if (ended) return;
+    if (ready && whenSet) { const told = whenSet; whenSet = null; told(); }
+    later(now);
+  }
+
+  function unwait() {
+    if (!waiting) return;
+    const handle = waiting;
+    waiting = null;
+    try { undefer(handle); } catch (_) { /* gone either way */ }
+  }
+
+  // The one call to come: of the header, or for the pictures that wait. It is
+  // decided once what this call took is counted. At once if this one only ran
+  // out of steps or time, and the rolling second, with it, still has room for
+  // that work, else once no more than RESUME_MS of it are spent. One that is to
+  // come is kept if it comes then, or later, and replaced if it would come
+  // too soon. Nothing else is done in it, and it is canceled at the end, or
+  // once nothing is left for it.
+  function later(now) {
+    if (ended || (film ? turn === pending.length : resume === null)) { unwait(); return; }
+    if (resume === null) return;
+    const soon = resume === 'now' && rolled(now) < (film ? LOOK_MS : BUDGET_MS);
+    if (resume === 'now' && !soon) stats.waited++;
+    const ms = soon ? 0 : Math.max(1, Math.ceil(untilRoom(now))), at = now + ms;
+    if (waiting && (soon ? waitingNow : !waitingNow && waitingAt >= at)) return;
+    unwait();
+    waitingNow = soon;
+    waitingAt = at;
+    waiting = defer(() => {
+      waiting = null;
+      if (ended) return;
+      stats.deferred++;
+      call(film ? () => {} : () => setUp(false));
+    }, ms);
   }
 
   // Bytes [from, from + bytes.length) went to native playback. Never throws.
@@ -408,8 +697,16 @@ function createFrameCapture(options) {
     if (ended || !bytes.length) return;
     stats.calls++;
     stats.bytes += bytes.length;
+    if (matroska) {
+      call(() => {
+        // A header that ran out of time gets its last try now: these bytes
+        // cannot wait for it.
+        if (!film) { unwait(); setUp(true); }
+        if (film) followFilm(from, bytes);
+      });
+      return;
+    }
     work(() => {
-      if (film) { followFilm(from, bytes); return; }
       if (!ready) locate(from, bytes);
       if (ready) { keep(from, bytes); return; }
       pass(from, bytes);
@@ -420,7 +717,7 @@ function createFrameCapture(options) {
   // Bytes are on their way to native playback and will be observed once they
   // got there. The index may be whole by now. Never throws.
   function prepare() {
-    if (!ended && !ready && !reading) work(begin);
+    if (!ended && !ready && !reading && !matroska) work(begin);
   }
 
   // Reads the index as soon as the relay has all of it.
@@ -471,10 +768,42 @@ function createFrameCapture(options) {
   // up to the media data of an MP4, the header of that box included, and up to
   // the first cluster of a Matroska file.
   const undelivered = () => alone && !(options.through() >= (film ? film.track.first : place.start));
+  //
+  // Of a Matroska file, pictures that wait are looked at first, as far as the
+  // limits of one call allow. behind: some still wait, and any of them could
+  // tell that what came before is not what it seemed.
   function take(seconds) {
-    const answer = ended ? {reason:'ended'} : !ready ? {reason:'pending'} : undelivered() ? {reason:'undelivered'} : film ? film.track.config.hevc ? findHevc(seconds) : findInFilm(seconds) : find(seconds);
+    catchUp();
+    given = null;
+    const answer = ended ? {reason:'ended'} : !ready ? {reason:'pending'} : undelivered() ? {reason:'undelivered'} : film && turn < pending.length ? {reason:'behind'} :
+      film ? fromFilm(seconds) : find(seconds);
     if (answer.reason) stats.misses++; else stats.hits++;
     return answer;
+  }
+  function catchUp() { if (matroska && film && !ended && turn < pending.length) call(() => {}); }
+  const pick = seconds => (film.track.config.hevc ? pickHevc : pickInFilm)(seconds);
+  function fromFilm(seconds) {
+    const picked = pick(seconds);
+    if (picked.reason) return picked;
+    const answer = (film.track.config.hevc ? packOf : loadOf)(picked);
+    given = {seconds, group:picked.group, records:picked.records};
+    return answer;
+  }
+
+  // Why the last answer counts no more, or null: the end, pictures that wait
+  // (behind), or of Matroska what arrived after it, such as a picture of the
+  // same time, which makes the same question have another answer or none: the
+  // reason of that, or timing. It has to be made of the very same pictures,
+  // from the same group. Its bytes are not looked at again, nor put together.
+  function lapsed() {
+    catchUp();
+    if (ended) return 'ended';
+    if (!film) return null;
+    if (turn < pending.length) return 'behind';
+    if (!given) return null;
+    const {seconds, group, records:before} = given, again = pick(seconds);
+    if (again.reason) return again.reason;
+    return again.group === group && again.records.length === before.length && again.records.every((record, i) => record === before[i]) ? null : 'timing';
   }
 
   function find(seconds) {
@@ -517,9 +846,29 @@ function createFrameCapture(options) {
     return {codec, description, width, height, units, data, target, seconds};
   }
 
+  // What became of the work, for a look at it on a TV: fixed words and whole
+  // numbers, milliseconds rounded up, as of the end of the last call, the one
+  // that ended it included. Never an address, a time of the film or any of
+  // its bytes. Only of Matroska, and only once it began to work (null
+  // otherwise). stage and limit say where a Matroska capture ended (null if
+  // not in its own work, such as by a reset or a stop) and, for 'load', which
+  // limit it was: steps, time (of a call, or of the header after every try),
+  // budget (of the rolling second), lag, pending or behind (pictures that
+  // waited too long, too many, or were pushed out of the ring first).
+  function summary() {
+    if (!matroska || born === null) return null;
+    const ms = value => Math.min(1e7, Math.max(0, Math.ceil(value))), count = value => Math.min(1e9, value);
+    const out = {stage:endStage, limit:endLimit, ageMs:ms(seen - born)};
+    for (const name of ['calls', 'limited', 'slow', 'stepped', 'waited', 'deferred', 'setups', 'maxPending', 'kept']) out[name] = count(stats[name]);
+    for (const name of ['cpuMs', 'maxMs', 'setupMs', 'maxLagMs', 'lastMs']) out[name] = ms(stats[name]);
+    out.lastSteps = count(stats.lastSteps);
+    out.windowMs = ms(stats.windowMs);
+    return out;
+  }
+
   if (options.container !== 'mp4' && options.container !== 'mkv') end('container');
   else if (options.single !== true && !(alone = !!options.sole && options.sole() === true)) end('no-validator'); // two copies could not be told apart
-  else if (matroska) work(() => openFilm(options.header)); // its limits hold for this as well
+  else if (matroska) call(() => setUp(false)); // its limits hold for this as well
   else begin();
 
   return {
@@ -536,9 +885,17 @@ function createFrameCapture(options) {
       end(reason);
     },
     stop() { end('stopped'); },
-    // Whether pictures have to be decoded elsewhere. Known from the start.
+    // Whether what was given out last still counts, once all that waits was
+    // looked at as far as the limits allow, and why not. That may end it.
+    lapsed,
+    current:() => !lapsed(),
+    // Whether pictures have to be decoded elsewhere. Known once the header
+    // was read: set(told) calls told then, at once if it was, never if it ends
+    // first.
     remote:() => !!film && film.track.config.hevc === true,
-    stats:() => Object.assign({}, stats, {memory:memory(), samples:records.size, ready, active:!ended})
+    set(told) { if (ended) return; if (ready || !matroska) told(); else whenSet = told; },
+    stats:() => Object.assign({}, stats, {memory:memory(), samples:records.size, ready, active:!ended, pending:pending.length - turn}),
+    summary
   };
 }
 

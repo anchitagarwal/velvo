@@ -237,22 +237,38 @@ The relay also notes how far the player has the file without a gap from its firs
 `window.__velvoFrames` in the app holds the last eight sessions. A record is made only when the app arms, so never without the permission to keep video. An arm that only takes over and ends what was kept, since the permission was withdrawn while the relay opened, makes none. It stays in the app's memory after the session has stopped, and after the permission was withdrawn, until eight newer ones replace it or the app closes:
 
 ```js
-{state: 'ended', reason: 'second-answer', pictures: 2, misses: {missing: 1},
- proof: {basis: 'answer', tag: 'absent', index: 'fresh', resource: 'same', answer: 'one'}}
+{state: 'ended', reason: 'load', pictures: 2, misses: {missing: 1, behind: 1}, offered: 0,
+ proof: {basis: 'answer', tag: 'absent', index: 'fresh', resource: 'same', answer: 'one'},
+ work: {stage: 'follow', limit: 'budget', ageMs: 9120, calls: 412, limited: 1, slow: 1, stepped: 0, waited: 6, deferred: 5,
+        setups: 1, maxPending: 96, kept: 380, cpuMs: 171, maxMs: 11, setupMs: 1, maxLagMs: 1040, lastMs: 2, lastSteps: 0, windowMs: 41}}
 ```
 
 | | |
 |---|---|
 | `state` | `asked`, `armed`, `refused`, `silent`, `ended`, `stopped` |
 | `reason` | Why the service refused or ended it |
-| `misses` | How often there was no picture, by reason: those of the service, such as `undelivered`, and `silent` (also a confirmation that came too late), `unconfirmed`, `decoder`, `jpeg`, `unknown` |
+| `pictures` | Pictures the service confirmed and the app handed on. Not whether one is what the panel showed (see [the clock is not the screen](#in-chrome)), nor what was made of it |
+| `misses` | How often there was no picture, by reason: those of the service, such as `undelivered` or `behind`, and `silent` (also a confirmation that came too late), `unconfirmed`, `decoder`, `jpeg`, `unknown` |
 | `proof.basis` | What pictures rest on: `tag`, `answer` or `none` |
 | `proof.tag` | `strong`, `weak`, `malformed`, `absent` |
 | `proof.index` | `fresh`, `remembered`, or `late` if it is not at the front |
 | `proof.resource` | `same`, or what differed: `address`, `tag` |
 | `proof.answer` | `one`, or a word of the table above |
+| `work` | Of an MKV only, else `null`: the work of keeping its video, as of the arm, the refusal or the end. Fixed words and whole numbers, milliseconds rounded up |
+| `work.stage` | Where it ended: `setup` (reading the header), `follow` (passing bytes), `look` (looking at pictures that arrived), or `null` if not in its own work, such as after a reset or a stop, or while it goes on |
+| `work.limit` | Only with `reason` `load`, the [limit](#limits-on-work-and-memory) it reached: `steps` (8,192 in one call), `time` (8 ms in the middle of following a piece, or of the header at its last try), `budget` (the 40 ms of the rolling second spent, when bytes came that cannot wait), `lag`, `pending` or `behind` (pictures that waited too long, too many of them, or that the ring pushed out first). Any other `reason`, such as `timing`, `layout`, `edits` or `codec`, is a refusal of the file itself, with `limit` `null` |
+| `work.calls`, `kept` | Pieces of the file it saw, pictures it kept |
+| `work.limited`, `slow`, `stepped` | Calls cut short or over 8 ms, of which so many used up their steps |
+| `work.waited`, `deferred` | Times work waited for room in the rolling second (looking at pictures, or a try at the header), and calls made later for that or to go on |
+| `work.setups`, `setupMs` | Tries to read the header, and the longest call that did |
+| `work.maxPending`, `maxLagMs` | The most pictures that waited at once, and the longest wait of one |
+| `work.ageMs`, `cpuMs`, `maxMs` | Since it began, its own work in all and in its longest call. Time on the clock, so other work of the TV counts too |
+| `work.lastMs`, `lastSteps`, `windowMs` | Of the last call, the one that ended it included: what it took, its steps, and the rolling second with it |
+| `offered` | HEVC only ([below](#hevc)), else 0: how often the video of a picture began to leave for the Mac, since the Mac had accepted the request, the answer still counted then, and the service said so. Not whether it arrived, was decoded, or is what the panel showed. A question canceled first is not counted |
 
-`proof` is as it was when the session was armed or refused. What came later is in `reason`. These are fixed words and counts. No address, title, tag, time or picture is in it, and nothing stores, reads or sends it.
+`proof` is as it was when the session was armed or refused. What came later is in `reason`. A `refused` session ended before the arm: the capture that began at the opening was over by then, or a new one ended at once, or its header ran out of time at its last try. An `ended` one did so after it was armed. These are fixed words and counts. No address, title, tag, time or picture is in it, and nothing stores, reads or sends it.
+
+What the viewer sees is the same for all of these: without a picture the facts are looked up without one. Only this record tells a capture that ended for its work (`load`, with `work.limit`) from a file it refused (`timing`, `layout` and the like) or a picture that missed. A count of `pictures` or `offered`, or a clue of the facts that fits the scene, proves nothing about the timing: only a numbered clip compared with the clock and the screen does.
 
 ## Trust boundary
 
@@ -273,18 +289,22 @@ The relay also notes how far the player has the file without a gap from its firs
 | A late index | 16 MiB, one for a relay, in at most 64 separate parts. 64 boxes at the top of the file |
 | Comparing what is read again | Each byte of the index once each time it passes, and up to 65 headers for each piece. Nothing is copied |
 | One answer, a copy of its own | 8 MiB in the service, the same in the app |
-| One call during playback | 8,192 samples, stops when it finds 8 ms have passed. For an MKV a call that took longer ends the capture, also when all its work was done |
-| Work in a second | 40 ms, then it rests for 2 s. The third time ends it. For an MKV the first time does, and so does a call that is stopped |
-| Matroska header | The first 64 KiB, as held by the relay, read at once at each arm. That is work like a call during playback: 8,192 elements at any depth, 8 ms and its part of the 40 ms. A header that takes more ends the arm (`load`) before anything is kept. Of each element after it at most 32 bytes are held |
-| Matroska group | 1,024 pictures. Each one is stored and looked at when it arrives |
+| One call during playback | 8,192 samples, stops when it finds 8 ms have passed. For an MKV, see below |
+| Work in a second | 40 ms, then it rests for 2 s. The third time ends it. For an MKV, see below |
+| Matroska: following a piece | At once, as it comes, since bytes of sound or subtitles are never held to do it later. 8,192 elements, 8 ms and the 40 ms of the rolling second: the clock is read after each 64 elements and each 256 KiB of a picture copied, and at either limit it ends there (`load`, with `steps`, `time` or `budget`). So does a piece that comes while the rolling second is spent. Only the video of each picture is copied into the ring. A call that did all of its work and only then is found over 8 ms is counted (`slow`) and ends nothing |
+| Matroska: looking at a picture | Later, in turn: its units, its kind and its times. In the call that brought it, as far as that call's 8,192 steps (one for each picture, and its units) and 8 ms allow, while no more than 20 ms of the rolling second are spent. Otherwise in a call of its own. That is decided once what this call took is counted: at once if steps or time ran out and the rolling second, with this call, is below 20 ms, else once no more than 10 ms are spent, at the moment that is due, with nothing in between. One that was to come sooner gives way to that. So a TV on which every call is slow gets one or two of them a second, never one after the other. Only its number waits, at most 4,096 of them and 6 s, checked at each call, and its picture has to be in the ring still (`lag`, `pending`, `behind`). The time of a picture still on its way is looked at once all before it were |
+| Matroska: answers | Only once every picture that arrived was looked at. A question, a next part of an answer, a confirmation, the video leaving for the Mac and a picture back from it each look at what waits first, within the limits of one call. If any is left: `behind`, no part, no confirmation, no video leaves, and the picture from the Mac is not used. If one of them is wrong, that ends the capture, and the app hears of the end first. Then the same question is asked again, without its bytes: a picture that came since may change it, as one of HEVC at the same time as another, or between the answer and the next, does. Unless it gives the very same pictures of the same group, the answer counts no more: by the reason of the new one (`timing`, or `missing` once its pictures were pushed out of the ring), and the same as above. A picture on its way counts as soon as its block says that it is of the video, before the rest of it, even before its flags: of HEVC, until it is whole and looked at, one whose time is not known yet, not after the end of the picture that would be the answer, or that of another in its group is `behind`. One of AVC cannot be in a group that answers: its time is looked at as soon as it is known. A picture that was confirmed before is not called back |
+| Matroska: work in a second | 40 ms of all of its work, the header included, in the last second: each call counts in the part of 50 ms in which it ended, and a part is let go only once its end is a whole second ago. Looking stops at 20 ms. What cannot wait ends it once all 40 are spent (`budget`). There are no rests |
+| Matroska header | The first 64 KiB, as held by the relay, read at each arm. 8,192 elements at any depth (`load`, `steps`), 8 ms, and room in the rolling second. One that runs out of time or room is tried again in a call of its own, at most three times in all: at once, or once the rolling second has room. When the first piece comes first, the try is made at once, and is the last (`load`, `time` or `budget`). Nothing is kept before it was read. The app is told that it is armed, and whether for the Mac, only then, with what reading it took, and an end before that is a refusal. Of each element after it at most 32 bytes are held |
+| Matroska group | 1,024 pictures. Each one is stored when it arrives and looked at in turn. Of HEVC, a group that could hide one of its times gives no answer from then on (`missing`): the open group with the picture after 1,024 of them, with one in a block group that is neither an entry nor leading, or with an element no one knows. The group before the last entry, while leading pictures of that entry may still come, with a leading picture in a block group, or with an element no one knows. An entry in a block group begins no group: the group before ends there as usual, its time is after the end of that one (`leading`), and the pictures up to the next entry in a simple block marked as a key are in none. Groups that were whole before stay as they were, and the next such entry begins one that answers. While a picture in a block group is on its way, its kind is not known: the open group and the one before give no answer (`behind`), whatever its time, until it is whole and looked at. One of AVC never closes in such a case, as before |
 | Matroska bytes from elsewhere | 8 MiB in a row without the one byte that is next, then it ends (`no-anchor`) |
 | Reading an index | 10 s |
 | Chunks inside the decoder | 8 |
-| Units walked | 128 in a sample, 4,096 for an answer, in both containers. Those of a Matroska picture also count among the 8,192 steps of a call, which ends the capture also when the last picture of the call goes too far. Of a slice only its header is read, and its length |
+| Units walked | 128 in a sample, 4,096 for an answer, in both containers. Those of a Matroska picture also count among the 8,192 steps of the call that looks at it. A picture is looked at only while 129 of them are left, else in the next call. Of a slice only its header is read, and its length |
 | Tables of the other tracks | Read once, in the same slices of 8,192 steps, with 8 bytes for each video chunk while it lasts, 4 MB at most |
 | Configuration box | 4 KiB, checked before it is copied |
 
-Bytes are copied once from a network buffer, which is then free. Playback has its bytes before the capture sees them. Whatever is skipped is missing later, never guessed. Nothing is decoded until a question is asked.
+Bytes are copied once from a network buffer, which is then free. Playback has its bytes before the capture sees them. Whatever is skipped is missing later, never guessed. Nothing is decoded until a question is asked. Of an MKV, what waits to be looked at is the numbers of pictures whose video is in the ring already. No byte of sound, subtitles or anything else is held for it, and nothing waits for a piece that went by.
 
 **24 MiB is the ring, not the total.** On top of it come:
 
@@ -451,7 +471,7 @@ The same later that day for MKV, four times each, from two runs:
 | Speed at 40 Mbit/s | 2,156 to 2,462 MiB/s | 1,904 to 2,183 MiB/s |
 | Work of the capture, whole film at 4 and at 40 Mbit/s | | 9 to 13 ms, 15 to 18 ms |
 
-That is about twice the work of an MP4, since each picture is looked at when it arrives. The answer of 239 pictures took 0.2 ms, at most 1.0. A run just before these, with other work slowing the Mac to a third, reached the 40 ms in one of four MKV films, all 287 MiB of which went by in half a second. The capture ended with `load`, as intended, and playback went on. The limit counts time on the clock, so a busy TV reaches it sooner.
+That is about twice the work of an MP4, since each picture is looked at when it arrives. The answer of 239 pictures took 0.2 ms, at most 1.0. A run just before these, with other work slowing the Mac to a third, reached the 40 ms in one of four MKV films, all 287 MiB of which went by in half a second. The capture ended with `load`, as the rules of then intended, and playback went on. The limit counts time on the clock, so a busy TV reaches it sooner. See [below](#a-busy-tv-and-an-mkv) for what changed.
 
 Again on 28 December 2026 with an origin that sends no `ETag`, where one answer is the proof, before the same change. Two runs each way, on a Mac that was somewhat slower that day:
 
@@ -507,6 +527,43 @@ Two synthetic clips of 32 s, 720p at 24 fps with 2 s groups, for which 4 and 18 
 - The modeled rows give no pictures and do not count times too close to a change. The last two assume the service learns the player's clock only from hints that are on their way already, about every 240 ms, and never looks ahead. There are no such hints in this code, and none are planned: at 24 MiB they gain nothing.
 - So 24 MiB stay the experimental limit.
 
+### A busy TV and an MKV
+
+28 December 2026, `node tools/perf/scene-load.cjs --ref <before>` and the same with `--no-relay --real`, on a Mac, before and after the change to [the limits of an MKV](#limits-on-work-and-memory). All of it was measured before the refinements of groups of HEVC (a picture on its way, and groups that may have lost a picture, see [the limits](#limits-on-work-and-memory)), and not again since. Those films have no block groups, no elements no one knows and no group of more than 1,024 pictures. The simulated rows and those with `--real` are of the code just before those refinements. Those through the real relay are of the code before its last corrections besides (when a call for pictures that wait comes again, and an answer checked against what arrived after it). Synthetic films shaped as the one that ended with `load` on the C3: 1920 × 800, 23.976 pictures a second, open groups and the sound 5.333 ms late, in Main and Main 10, and the same as H.264. Each has 11 AC-3 tracks of 384 kbit/s besides, as a heavy case: what the other tracks of that film are is not known. Six paused moments each, at 8.100, 14.141, 14.311, 8.115, 14.158 and 14.328 s: #194, `boundary`, `boundary`, #194, #339, #343 for HEVC, #194, #339, #343, #194, #339, #343 for H.264. All moments right is 6 of 6.
+
+Simulated, with a clock only the tool moves (`tests/scene-load-fixture.cjs`), the same for each of the three films unless said:
+
+| | Before | Now |
+|---|---|---|
+| The clock stands still | 6 of 6 | 6 of 6 |
+| A step of 11 ms at the 2nd read of the clock, in the header | `load` | 6 of 6, the header read twice |
+| The same in the first piece of 64 KiB, where that read is the first after following it | `load` | 6 of 6, the pictures looked at in a call of their own |
+| The same with AC-3 of 128 kbit/s, where that read is in the middle of following the first 64 KiB | `load` | `load` (`follow`, `time`) |
+| A piece of 4 MiB, slow only before its last read of the clock (30 ms) | `load` | 6 of 6, pictures waited 1 s for the budget |
+| The same piece, 15 ms on each read, over 8 ms half way | `load` | `load` (`follow`, `time`) |
+| 0.32 ms on each read in a piece, all pieces at once | `load` | `load` (`follow`, `budget`), at 41 ms in the rolling second |
+| 3 ms on each read in pieces of 16 KiB, without end | `load` | `load` (`follow`, `budget`), within 0.1 s |
+| A busy clock (1% of reads 4 to 34 ms, the others up to 0.3 ms) as a player starts, 3 seeds a film | 6 of 6 in 1 of 9 | 6 of 6 in 6 of 9, `load` in 3 (`budget` 2, `time` 1) |
+| The same with uneven pieces | 6 of 6 in 0 of 9 | 6 of 6 in 3 of 9, `load` in 6 (`time` 4, `budget` 2) |
+
+No answer was wrong in any run, before or now: what was not 6 of 6 gave no picture at all. `tests/scene-load.test.cjs` asks after every piece, while no picture waits, and checks the same.
+
+Measured through the real relay, films of 20 s (21 MiB of HEVC, 20.3 of H.264), read by a player that takes the first 10 s at 100 Mbit/s and the rest as fast as it plays. A process of its own for each run, cold and then warm in it, with the capture's clock as it is and running 15 times slow inside its own calls, as on a TV that much slower. The three films, cold and warm:
+
+| | Before | Now |
+|---|---|---|
+| Origin requests and bytes, capture off and on | 1 and the whole file | the same |
+| The clock as it is | 6 of 6 in all 6 runs | 6 of 6 in all 6 runs |
+| Work of the capture, whole film, the clock as it is | 13 to 21.9 ms | 17.3 to 22.2 ms |
+| Longest call, first call, the clock as it is | 0.26 to 0.89 ms, 0.29 to 0.99 ms | 0.31 to 0.94 ms, 0.36 to 1.13 ms. The rolling second at the end of a run 1.3 ms at most. Its highest during a run was not recorded |
+| 15 times slow | `load` in all 6: before anything was kept in 4, after one piece in 2 | `load` in all 6 (`follow`, `budget`), after 38 to 62 pieces and 42 to 48 ms of work: the start of 10 s at 100 Mbit/s is more than 40 ms a second on that clock |
+| Peak memory of the process, off and on | 213 to 220, 220 to 232 MiB | 213 to 220, 209 to 228 MiB |
+| Longest pause of the event loop, off and on | 1.8 to 11.9, 1.7 to 13.2 ms | 1.8 to 11.9, 1.9 to 13.6 ms |
+
+The pauses of the event loop are as large without the capture, so they say little at this size. An MP4 of 23.2 MiB, whose rules did not change, was as before: 2 requests and the same bytes off and on, 1.4 to 4.9 ms of work, 14 to 50 ms 15 times slow, never ended. So the change keeps a film through a short slow moment at its start. A TV that is slow all through a fast start, or busy for long, still ends it, as before, only later.
+
+With `--real`: numbered x265 clips of 24 s from ffmpeg, 3 Mbit/s of video in Main and Main 10 with open groups and 11 AC-3 tracks of 384 kbit/s, kept under five of the clocks above (standing still, 11 ms once in the header, 11 ms once in the first piece, there too at the first read after following it, 0.32 ms on each read all at once, and the busy clock as a player starts), and each picture decoded by the real program of the Mac, built into a folder of its own. Of the six moments four are of a number, and two are right at a change of picture. Now the numbers read from the pictures were 194, 194, 339 and 343 for the four (at 8.100, 8.115, 14.158 and 14.328 s), with `boundary` for the two, under the first three clocks in both, 6 of 10 runs. The other 4 ended with `load` (`follow`, `budget`). Before, only the 2 runs with the clock standing still gave pictures, and the other 8 ended with `load`. None was wrong.
+
 ### Known from the C3
 
 Not measured with this code. In a separate check on the C3, WebCodecs decoded 120 of 120 supplied H.264 samples. The Mac supplied packets, configuration and times itself, and the TV returned the expected pictures at two paused times in 106 and 91 ms, JPEG included, on simple 720p patterns. That shows the decoder can do it. It shows nothing about relay traffic, memory, longer groups, 1080p or real films.
@@ -560,9 +617,9 @@ An MKV has no list of samples. What a picture is and when it is shown is known o
 | `malformed` | A video block that is not one whole picture by the rules above: damaged, two pictures, more than 128 units, parameter sets other than the declared ones |
 | `timing`, `start` | Times that contradict the order of IDR pictures or the declared duration, or lie before zero |
 | `layout`, `unknown-size` | A structure that contradicts itself |
-| `oversized`, `load`, `no-anchor` | A picture over 4 MiB, too much work, in the header as well, too many bytes from elsewhere |
+| `oversized`, `load`, `no-anchor` | A picture over 4 MiB, too much work (see [the limits](#limits-on-work-and-memory) and `work.limit` [on a TV](#looking-at-it-on-a-tv)), too many bytes from elsewhere |
 
-**A busy TV may lose the pictures of an MKV.** The 8 ms of a call are time on the clock, so a pause that has nothing to do with this code counts as well, and one is enough for the rest of that relay. That is on purpose: the limit on work during playback comes before the number of pictures. How often it happens on the C3 is unknown.
+**A busy TV may still lose the pictures of an MKV.** The limits are time on the clock, so a pause that has nothing to do with this code counts as well. Until 28 December 2026 one was enough anywhere: a call over 8 ms, a header that took longer, or 40 ms in one second ended it at once, and a step of 11 ms in the clock while the header or the first piece was read did. That was a likely cause of three ends with `load` on the C3 some 2 s after the player started, one before the arm and two 0.1 and 0.6 s after it. Now the header gets three tries, a call found slow only after all of its work ends nothing, and looking at pictures waits for room. Following a piece cannot wait, so a pause in the middle of it, over 8 ms, still ends it, and so does more of that work than 40 ms in a second, as in a burst of pieces on a slow TV. Whether a step of the clock in the first piece is in the middle depends on the film: with 11 AC-3 tracks of 384 kbit/s the first 64 KiB hold fewer than 64 elements, and the step comes after following them, with 128 kbit/s more, and it ends it. That is on purpose: the limit on work during playback comes before the number of pictures. While pictures wait, a pause gives `behind`, never a wrong picture. A burst that fills the ring before they were looked at ends it (`behind`). How often the C3 does any of this is unknown.
 
 It does not go on at the next IDR picture after any of these, since that one could no longer be trusted to match the codec record. Only harmless surprises cost no more than their group, and the one before it if they are where that one should end: a plain picture in a block group, an unknown element in a cluster, an IDR picture without its mark.
 
@@ -589,8 +646,8 @@ On the C3, WebCodecs said it could decode HEVC and gave no picture, with either 
 
 1. The app opens the relay and arms with `hevc: true`. For HEVC the service answers `remote: true`.
 2. At a press, after the Mac has confirmed itself and only if the answer is not remembered, the app calls `sceneStill` with the arm, its question, the time and the pairing.
-3. The service gathers what that picture needs into one body and opens a TLS connection to the Mac, verified as for the facts. The body leaves only after the Mac accepted the token, the binding and the length (`100-continue`).
-4. The Mac decodes it and returns one JPEG of at most 320 × 180 and 70 KiB with its size and the time of the picture. The service compares these with what it asked for, and whether the arm and the question still count. Then the app confirms it exactly like a picture of its own and uses it in the ordinary request for facts.
+3. The service gathers what that picture needs into one body and opens a TLS connection to the Mac, verified as for the facts. The body leaves only after the Mac accepted the token, the binding and the length (`100-continue`), and only if the arm, the question and the answer still count then ([answers](#limits-on-work-and-memory)): what arrived during the handshake may have shown it wrong. Else not a byte of it leaves, and the reason is the answer's, without `offered`.
+4. The Mac decodes it and returns one JPEG of at most 320 × 180 and 70 KiB with its size and the time of the picture. The service compares these with what it asked for, and whether the arm, the question and the answer still count. If not, the picture is not used, and the reason comes with `offered`. Then the app confirms it exactly like a picture of its own, which is checked the same way once more, and uses it in the ordinary request for facts.
 
 **What is sent.** The three kinds of parameter sets the header declares (VPS, SPS, PPS), and the slices of the pictures from the last place to start up to the wanted one, in decoding order. Pictures that nothing refers to are left out, except the wanted one. For each there is its size and its time after the first one. Notes in the video (SEI), delimiters, filler, sound, subtitles, names, addresses, the place in the film and everything else of the container are omitted. Parameter sets are parsed strictly through their RBSP trailing bits on both the TV and the Mac, rejecting trailing bytes, bad escapes and unsupported extensions. Slice payloads beyond their slice headers are not verified; damage or unexpected bytes inside a slice payload are left to the decoder, as with H.264 above. At most 8 MiB, 360 pictures and 10 seconds (from the first sent picture to any sent picture, reordered references included, and to the paused moment), else there is no picture (`limit`). Nothing more is read from the origin.
 
@@ -599,7 +656,7 @@ On the C3, WebCodecs said it could decode HEVC and gave no picture, with either 
 - Main or Main 10, 4:2:0, progressive, square pixels, up to 4096 × 2304, one VPS, one SPS and up to 8 PPS, each parsed strictly through its RBSP trailing bits with no extensions or trailing bytes, and identical wherever repeated.
 - One layer. Each sample is one whole picture whose slices belong together. Anything else ends the capture (`malformed`).
 
-**Groups may be open.** A group begins at any IRAP picture (IDR, CRA, BLA). Pictures that follow such a start but are shown before it (RASL, RADL) are never sent and never the answer (`leading`). Inside a group the order the slices state has to be the order of the times, or there is none (`timing`). The end of a picture is certain if the next one in the count is there, or the whole group.
+**Groups may be open.** A group begins at any IRAP picture (IDR, CRA, BLA). Pictures that follow such a start but are shown before it (RASL, RADL) are never sent and never the answer (`leading`). Inside a group the order the slices state has to be the order of the times, or there is none (`timing`). The end of a picture is certain if the next one in the count is there, or the whole group. All of the group's pictures have to be known for that: see the Matroska group in [the limits](#limits-on-work-and-memory).
 
 **A sound track that says it is late.** AC-3 and Opus from ffmpeg declare a codec delay, of 5.3 and 6.5 ms. Whether a player moves its clock by it is not known, nor in which direction. So up to 20 ms on a sound track is allowed for: the picture has to be the same with the clock moved forward, back and not at all. The margin at each change of picture grows from 1.5 ms by the longest delay, and within it there is no answer (`boundary`). At 24 pictures a second and 5.3 ms that is about a third of all moments, with 20 ms all of them. A delay of the video, of subtitles or beyond 20 ms, a track offset, ordered chapters and linked files are refused (`edits`).
 
@@ -609,7 +666,7 @@ On the C3, WebCodecs said it could decode HEVC and gave no picture, with either 
 
 **Measured offline.** `node tools/browser-fixture/run-scene-video.cjs` plays numbered clips of 1920 × 800 at 23.976 pictures a second, made by x265 with open groups and B pictures, in Chrome through the real app, service, TLS connection and decoder. The analysis is a stand-in. Of 33 questions in three clips (Main 10 with AC-3, Main with Opus, Main 10 without sound) 21 got a picture, all with the number of the clock. The others were too close to a change, or after a seek, where nothing is expected. The picture on the screen was the same in 9 and the next one in 12. 205 to 641 KiB went to the Mac, decoding took 133 ms at most, starting the program included, and there was one origin request with and without. In that Chrome the player itself breaks off after some 14 s and asks again, which without an `ETag` ends what is kept.
 
-**Not known.** Whether the C3 keeps to the 8 ms of a call with HEVC of a high bit rate (`load`), how it reads such a file, how long 8 MiB take over its Wi-Fi, and what its clock does with a delay of the sound. A clip of 114 Mbit/s gave no picture at all, as its groups do not fit into the ring.
+**Not known.** Whether the C3 keeps to the limits on work with HEVC of a high bit rate (`load`, with `work.limit`), how it reads such a file, how long 8 MiB take over its Wi-Fi, and what its clock does with a delay of the sound. A clip of 114 Mbit/s gave no picture at all, as its groups do not fit into the ring.
 
 ## Check on the C3
 
@@ -618,7 +675,7 @@ Later, and only with separate permission for that run. One synthetic, silent, nu
 Before it: this draft reviewed again, the run authorized, playback on the TV cleared, and speech capture off, since both use the same place.
 
 1. **Which origins qualify.** For a film without a picture, first look at `window.__velvoFrames` ([what it says](#looking-at-it-on-a-tv)): the reason the service gave, `no-validator`, `resource`, `conflict`, `unseen`, `fragmented`, `codec` and the like, and with `no-validator` the word in `proof.answer`. It holds no address or title. Two misses on the C3 with `no-validator` before anything was kept, a resumed MP4 and an MKV after a cold start, are not explained yet: how the C3 splits its reads was not recorded. The MKV may work now. The resumed MP4 will not without a strong tag. Without playing anything new, count at the relay's openings how many first answers carry a strong `ETag`, and in how many relays every later answer came from the same address, as a yes or no each. Without the tag, count in how many one answer lasted until the first pause. No address, title or tag is recorded. If hardly any do either, stop here.
-2. **Traffic, nothing decoded.** Play 60 s at 4 Mbit/s with `keepFrames`. Record `stats()`, how many bytes and seconds the socket has accepted beyond the clock at each pause, the number of ranges it asks for, the memory of the service and of the app, and stalls, against the same run without. Repeat at 10 and 16 Mbit/s. Pass: the same requests and bytes, no added stall, `limited` and `rests` 0, `maxMs` under 8. Stop here if the player reads further ahead than 24 MiB hold.
+2. **Traffic, nothing decoded.** Play 60 s at 4 Mbit/s with `keepFrames`. Record `stats()`, how many bytes and seconds the socket has accepted beyond the clock at each pause, the number of ranges it asks for, the memory of the service and of the app, and stalls, against the same run without. Repeat at 10 and 16 Mbit/s. Pass: the same requests and bytes, no added stall, no end with `load`. Record `work` of an MKV: `slow`, `waited`, `deferred`, `maxMs`, `windowMs` and `maxLagMs`. Stop here if the player reads further ahead than 24 MiB hold.
 3. **Pictures.** First whether the clock read right after `pause()` is still the same a second later, since otherwise there is never a picture. Then ten pauses: early, late, just after a seek, at a whole second, and after a pause of over 30 s. Compare the numbers in the JPEGs with the clock, and with a photo of the screen for the one-picture question above. Record time to answer, messages, their size and that of the JPEGs, which have to stay within 320 × 180 and 70 KiB. Then 1080p with 10 s groups.
    The same with an MKV played from its beginning: silent or with PCM, never sought. Compare the clock with the numbers near a change of picture as well, since a player may place the start of an MKV differently.
 4. **Letting go.** Stop, seek, exit, a second film, the app in the background, a decoder that is busy, and an origin that breaks off in the middle of an answer. Memory has to come back, playback has to resume each time.

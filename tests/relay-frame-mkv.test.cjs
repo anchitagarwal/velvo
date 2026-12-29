@@ -19,8 +19,12 @@ const reasonOf = options => { const film = mkv({gops:2, gop:6, ...options}); ret
 
 // The clock stands still, so that a busy computer does not end a capture.
 function kept(film, options = {}) {
-  const log = {end:null, detached:0};
+  const log = {end:null, detached:0, jobs:[]};
+  // What the capture leaves for later runs only when a test says so, and
+  // never for ever.
+  log.run = () => { for (let i = 0; log.jobs.length; i++) { assert.ok(i < 1000, 'what is left to do comes to an end'); log.jobs.shift().call(); } return log; };
   log.capture = createFrameCapture({container:'mkv', single:true, header:header(film), total:film.file.length, now:() => 0, held:() => [], index:() => ({state:'none', bytes:null, mediaData:null}),
+    defer:call => { const job = {call}; log.jobs.push(job); return job; }, undefer:job => log.jobs.splice(log.jobs.indexOf(job), 1),
     detach() { log.detached++; }, onEnd(reason) { log.end = reason; }, ...options});
   // Everything from one place to another, as playback got it.
   log.feed = (from = 0, to = film.file.length, step = 20000) => {
@@ -570,28 +574,33 @@ test('the units of a picture, a call and an answer are counted', () => {
   try { run.feed(0, undefined, 65536); } finally { Buffer.prototype.readUIntBE = readUIntBE; }
   assert.equal(run.end, 'malformed');
   assert.ok(reads > 100 && reads < 400, `${reads} of 800000 units`);
-  // In one call: elements and units together.
+  // In one call: elements, pictures and their units together, never more than
+  // 8,192. The pictures that would go beyond are looked at in a call of their
+  // own, later.
   const busy = units => mkv({gops:2, gop:80, sizes:[500, 50], sound:0, subtitles:false, sample:item => Buffer.concat([filler(units), item.bytes])});
   assert.equal(kept(busy(20)).feed(0, undefined, MIB).end, null);
-  assert.equal(kept(busy(100)).feed(0, undefined, MIB).end, 'load');
+  const split = kept(busy(100)).feed(0, undefined, MIB), parts = split.capture.stats();
+  assert.deepEqual([split.end, parts.limited, parts.stepped, parts.pending, split.jobs.length], [null, 1, 1, 82, 1]);
+  split.run();
+  assert.deepEqual([split.end, split.capture.stats().pending, split.capture.stats().deferred, split.jobs.length], [null, 0, 2, 0]);
   assert.equal(kept(busy(100)).feed(0, undefined, 9000).end, null);
-  // Also if the last picture of a call is what goes too far, with nothing left
-  // to look at after it.
+  // Also if the last picture of a call is what goes too far: it waits.
   const full = busy(100), upTo = index => full.samples[index].offset + full.samples[index].bytes.length;
-  const over = kept(full).feed(0, upTo(80), upTo(80));
-  assert.deepEqual([over.end, over.detached, over.capture.stats().limited, over.capture.stats().memory, over.at(5)], ['load', 1, 1, 0, {reason:'ended'}]);
-  const under = kept(full).feed(0, upTo(79), upTo(79));
-  assert.deepEqual([under.end, under.capture.stats().limited], [null, 0]);
-  under.feed(upTo(79), upTo(80));
-  assert.equal(whole(full, under.at(5)), 5);
-  // The same for time: the clock is read while its units are counted.
+  const over = kept(full).feed(0, upTo(79), upTo(79));
+  assert.deepEqual([over.end, over.capture.stats().limited, over.capture.stats().pending, over.jobs.length], [null, 1, 1, 1]);
+  over.feed(upTo(79), upTo(80));            // the next call looks at it first
+  assert.equal(whole(full, over.at(5)), 5);
+  assert.deepEqual([over.capture.stats().pending, over.capture.stats().deferred, over.jobs.length], [0, 0, 0], 'an answer looks at what waits first, and nothing is left for later');
+  const under = kept(full).feed(0, upTo(78), upTo(78));
+  assert.deepEqual([under.end, under.capture.stats().limited, under.jobs.length], [null, 0, 0]);
+  // The same for time: a picture is looked at whole, and the call is counted.
   let time = 0;
   const tardy = kept(full, {now:() => time}), part = () => tardy.capture.observe(upTo(0), Buffer.from(full.file.subarray(upTo(0), upTo(1))));
   tardy.feed(0, upTo(0));
   const {readUIntBE:readSize} = Buffer.prototype;
   Buffer.prototype.readUIntBE = function (...args) { time += 0.1; return readSize.apply(this, args); };
   try { part(); } finally { Buffer.prototype.readUIntBE = readSize; }
-  assert.deepEqual([tardy.end, tardy.capture.stats().limited], ['load', 1]);
+  assert.deepEqual([tardy.end, tardy.capture.stats().slow, tardy.capture.stats().limited, tardy.capture.stats().pending], [null, 1, 1, 0]);
   // For one answer: 241 pictures of 17 units are 4,097, 240 are 4,080.
   const many = mkv({gops:2, gop:250, sample:item => Buffer.concat([filler(16), item.bytes])}), all = kept(many).feed();
   const answers = many.samples.slice(0, 250).map((item, i) => [i + 1, all.at(item.number)]);
@@ -622,15 +631,37 @@ test('the ring keeps the newest pictures within its size, and whole groups or no
   for (const number of [0, 40, 79]) assert.equal(small.at(number).reason, 'missing');
 });
 
-test('too much work ends it at once, since what it would leave out could never be made up for', () => {
+test('what cannot wait is done at once, and with no budget left, or at a limit of its call, it ends', () => {
   const film = mkv({gops:4, gop:24});
   let time = 0, cost = 0;
   const slow = kept(film, {now:() => time += cost});
   slow.feed(0, 60000);
   cost = 50;                                 // every look at the clock takes 50 ms
+  // All of this piece was followed before the clock was read again: slow,
+  // not the end. The pictures of it wait, since the call has no time left.
   slow.feed(60000, 80000);
-  assert.deepEqual([slow.end, slow.detached, slow.capture.stats().memory], ['load', 1, 0]);
-  // More elements in one call than are looked at.
+  const work = slow.capture.summary();
+  assert.deepEqual([slow.end, work.slow, work.lastMs, work.windowMs, slow.capture.stats().pending > 0, slow.jobs.length], [null, 1, 100, 100, true, 1]);
+  // The next piece finds the rolling second spent: it cannot wait, so it ends.
+  slow.feed(80000, undefined, 1000);
+  assert.deepEqual([slow.end, slow.detached, slow.jobs.length, slow.capture.stats().memory, slow.capture.summary().stage, slow.capture.summary().limit, slow.capture.summary().lastSteps],
+    ['load', 1, 0, 0, 'follow', 'budget', 0]);
+  // So does one that runs out of time half way, or of the rolling second.
+  // Before that, a call that only read the clock spent 36 ms of it, or none.
+  for (const [before, ms, limit] of [[0, 9, 'time'], [36, 5, 'budget']]) {
+    let now = 0, step = 0;
+    const late = kept(film, {now:() => now += step});
+    late.feed(0, 60000);
+    step = before;
+    late.feed(0, 100);                       // read again
+    step = ms;
+    late.feed(60000, undefined, MIB);
+    const {stage, limit:which, lastSteps, windowMs} = late.capture.summary();
+    assert.deepEqual([late.end, stage, which, lastSteps], ['load', 'follow', limit, 64], limit);
+    assert.equal(windowMs, before + 2 * ms, 'what it took until it ended counts');
+  }
+  // More elements in one call than are looked at: what it would leave out
+  // could never be made up for.
   const crowded = mkv({gops:2, gop:12, inside:c => c ? [] : [Buffer.alloc(40000, hex('ec80'))]}), run = kept(crowded).feed(0, undefined, 60000);
   assert.deepEqual([run.end, run.capture.stats().limited], ['load', 1]);
   assert.equal(kept(crowded).feed(0, undefined, 9000).end, null, 'the same in smaller pieces is fine');
@@ -642,7 +673,7 @@ test('reading the header is work like any other, at every arm', () => {
   const before = (film, count) => { const at = film.file.indexOf(hex('18538067')); return {...film, file:Buffer.concat([film.file.subarray(0, at), nothing(count), film.file.subarray(at)])}; };
   const options = {gops:4, gop:12}, plain = mkv(options);
   // Reads of the clock, each some milliseconds after the one before it.
-  const armed = (film, tick = 0) => { const log = {reads:0}; return Object.assign(log, kept(film, {now:() => log.reads++ * tick})); };
+  const armed = (film, tick = 0) => { const clock = {reads:0}, log = kept(film, {now:() => clock.reads++ * tick}); return Object.defineProperty(log, 'reads', {get:() => clock.reads}); };
   const loads = {
     'tracks and nothing':mkv({...options, tracks:more(4095), extras:[nothing(13500)]}), 'before the segment':before(plain, 9000), 'before the first cluster':mkv({...options, extras:[nothing(9000)]}),
     'in the info':mkv({...options, info:[nothing(9000)]}), 'in the tracks':mkv({...options, tracks:[nothing(9000)]}), 'in the entry of a track':mkv({...options, entry:[nothing(9000)]}),
@@ -656,14 +687,17 @@ test('reading the header is work like any other, at every arm', () => {
     const stats = run.capture.stats();
     assert.deepEqual([stats.limited, stats.memory, stats.maxMemory, stats.kept, stats.calls, stats.active], [1, 0, 0, 0, 0, false], name);
   }
-  // Time runs out first: 3 ms for 64 elements.
+  // Time runs out first: 3 ms for 64 elements. That is tried again, twice.
   const slow = armed(loads['tracks and nothing'], 3);
-  assert.deepEqual([slow.end, slow.detached, slow.reads, slow.capture.stats().limited, slow.capture.stats().maxMs], ['load', 1, 5, 1, 12]);
-  // Fewer than 64 elements, and only the end tells how long they took.
+  assert.deepEqual([slow.end, slow.reads, slow.capture.stats().limited, slow.capture.stats().maxMs, slow.jobs.length], [null, 5, 1, 12, 1]);
+  slow.run();
+  assert.deepEqual([slow.end, slow.detached, slow.reads, slow.capture.stats().limited, slow.capture.stats().setups, slow.capture.summary().limit], ['load', 1, 15, 3, 3, 'time']);
+  // Fewer than 64 elements, and only the end tells how long they took: all
+  // of the header was read, which is what counts.
   const short = {...options, sound:0, subtitles:false, seeks:[]};
-  for (const [ms, end, limited] of [[8, null, 0], [9, 'load', 1]]) {
+  for (const [ms, limited] of [[8, 0], [9, 1]]) {
     const run = armed(mkv(short), ms), stats = run.capture.stats();
-    assert.deepEqual([run.reads, run.end, run.detached, stats.limited, stats.maxMs, stats.cpuMs, stats.memory], [2, end, limited, limited, ms, ms, 0]);
+    assert.deepEqual([run.reads, run.end, run.detached, stats.limited, stats.slow, stats.maxMs, stats.cpuMs, stats.memory, stats.ready], [2, null, 0, limited, limited, ms, ms, 0, true]);
   }
   // A refusal keeps its reason, and what it took counts.
   const refused = armed(mkv({...short, codec:'V_MPEGH/ISO/HEVC'}), 9);
@@ -678,7 +712,7 @@ test('reading the header is work like any other, at every arm', () => {
   assert.equal(reasonOf({tracks:[...more(500), el('ae', num('d7', 200), num('83', 33))]}), 'layout', 'a number used twice, among many');
 });
 
-test('one call over 8 ms ends it, however few its steps were', () => {
+test('one call over 8 ms is counted, and many that share a second leave the pictures waiting, for a whole second', () => {
   const film = mkv({gops:4, gop:12}), next = film.samples.find(item => item.number === 24), from = next.offset - 7, to = next.offset + next.bytes.length, {readUIntBE} = Buffer.prototype;
   // The clock stands still but for the look at the first unit of a call.
   const run = () => {
@@ -698,19 +732,29 @@ test('one call over 8 ms ends it, however few its steps were', () => {
     assert.equal(capture.take(middle(film, 18)).reason, 'missing');
     log.taking(ms, from, to);
     const stats = capture.stats(), answer = capture.take(middle(film, 18));
-    assert.deepEqual([stats.limited, stats.active, stats.maxMs], [limited, !limited, ms]);
-    if (limited) assert.deepEqual([answer, stats.memory], [{reason:'ended'}, 0]); else assert.equal(whole(film, answer), 18);
+    assert.deepEqual([stats.limited, stats.slow, stats.active, stats.maxMs], [limited, limited, true, ms]);
+    assert.equal(whole(film, answer), 18);
     log.taking(9, to, to + 5000);
-    assert.equal(capture.stats().limited, 1, 'counted once');
+    assert.deepEqual([capture.stats().slow, capture.stats().active], [limited + 1, true], 'each one');
   }
-  // Calls that are each short enough still share the 40 ms of a second.
+  // Calls that are each short enough still share the 40 ms of a second. The
+  // look at pictures stops once 20 ms are spent, and waits until no more than
+  // 10 ms are. The calls ended in the first 50 ms, which count until 1,050 ms.
   const many = run();
   for (let i = 0; i < 6; i++) {
-    assert.equal(many.capture.stats().active, true, String(i));
     const item = film.samples[i];
     many.taking(8, i ? film.samples[i - 1].offset + film.samples[i - 1].bytes.length : 0, item.offset + item.bytes.length);
   }
-  assert.deepEqual([many.capture.stats().active, many.capture.stats().limited], [false, 0]);
+  const waiting = many.capture.stats();
+  assert.deepEqual([waiting.active, waiting.limited, waiting.waited, waiting.cpuMs, waiting.windowMs, waiting.pending, many.jobs.length], [true, 0, 3, 24, 24, 3, 1]);
+  assert.equal(many.capture.take(middle(film, 1)).reason, 'behind', 'no answer while any picture waits');
+  assert.equal(many.capture.current(), false);
+  many.time = 1049;
+  many.jobs.shift().call();
+  assert.deepEqual([many.capture.stats().pending, many.capture.stats().deferred, many.jobs.length], [3, 1, 1], 'not a moment early');
+  many.time = 1050;
+  many.run();
+  assert.deepEqual([many.capture.stats().pending, many.capture.stats().active, many.capture.stats().deferred, many.capture.current()], [0, true, 2, true]);
 });
 
 test('an interrupted connection ends it, as for any file', () => {
