@@ -111,7 +111,9 @@ function create(request = https.request, timeout) {
     if (session.outgoing) session.outgoing.destroy();
     if (answer) try { session.message.respond(answer); } catch (_) { /* subscriber closed */ }
   }
-  const fail = (session, reason) => finish(session, {returnValue: false, errorText: 'Scene facts unavailable', reason});
+  // offered: the video of a still began to leave for the Mac. That says
+  // nothing of whether it arrived.
+  const fail = (session, reason) => finish(session, Object.assign({returnValue: false, errorText: 'Scene facts unavailable', reason}, session.offered ? {offered: true} : {}));
 
   // Video goes out in pieces, as fast as the connection takes them.
   function pour(session, data) {
@@ -156,7 +158,7 @@ function create(request = https.request, timeout) {
 
   function begin(message, limit) {
     if (current) fail(current, 'busy'); // replaced
-    const session = current = {token: message.uniqueToken, message, outgoing: null, timer: null, done: false};
+    const session = current = {token: message.uniqueToken, message, outgoing: null, timer: null, done: false, offered: false};
     session.timer = setTimeout(() => fail(session, 'timeout'), timeout === undefined ? limit : timeout);
     return session;
   }
@@ -174,9 +176,18 @@ function create(request = https.request, timeout) {
     if (video.reason) { fail(session, video.reason); return; }
     if (video.body.length > VIDEO_MAX) { fail(session, 'limit'); return; }
     options.headers['Content-Length'] = video.body.length;
-    connect(session, 'still', options, () => { const {body} = video; video.body = null; pour(session, body); }, reply => {
-      const picture = stillOf(reply, video, message.payload.binding);
-      if (!picture || !video.ready()) { fail(session, picture ? 'stale' : 'failed'); return; }
+    // What arrived during the handshake may tell that the picture is another
+    // one, or none: then no byte of it leaves. Once some did, the picture that
+    // comes back is not used either.
+    connect(session, 'still', options, () => {
+      const {body} = video, late = video.lapsed();
+      video.body = null;
+      if (late) { fail(session, late); return; }
+      session.offered = true;
+      pour(session, body);
+    }, reply => {
+      const picture = stillOf(reply, video, message.payload.binding), late = picture ? video.lapsed() : 'failed';
+      if (late || !video.ready()) { fail(session, late || 'stale'); return; }
       finish(session, {returnValue: true, still: {width: picture.width, height: picture.height, seconds: video.seconds, jpeg: picture.jpeg}});
     });
   }

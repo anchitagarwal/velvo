@@ -43,7 +43,13 @@ const KEY = 0x80, SOUND = 0x21, WORDS = 0x77;
 // duration, scan: elements in place of the right duration, or of the flag that
 // says progressive.
 // seeks: [id, offset from the segment or null for the right one].
+// sounds: how many sound tracks, each with soundEntry (2, then 41, 42 and so on).
+// soundFrame: ticks between the blocks of each sound track, in place of one
+// before each picture. They come in the order of the file, as muxers put them:
+// all of each track that begins before the next picture is decoded. soundCodec:
+// what the header says they are.
 function mkv({gops = 6, gop = 25, open = 0, sizes = [9000, 2500], seed = 1, scale = 1000000, ticks = i => Math.round(i * 1e9 / 24 / scale), perCluster = 40, sound = 400, subtitles = true,
+  sounds = 1, soundFrame = 0, soundCodec = 'A_PCM/INT/LIT',
   soundTime = time => time, sample = null, block = null, inside = () => [], between = () => [], base = null, lead = null,
   doctype = 'matroska', ebml = [], info = [], duration = null, codec = 'V_MPEG4/ISO/AVC', record = RECORDS.avcC, entry = [], shape = [], scan = [num('9a', 2)], width = 1280, height = 720, soundEntry = [], tracks = [], videoTracks = 1, type = 1,
   extras = [], seeks = [['1549a966', null], ['1654ae6b', null]], unknownSegment = false, unknownCluster = -1, segmentLonger = 0, cues = true, tail = 0} = {}) {
@@ -63,13 +69,14 @@ function mkv({gops = 6, gop = 25, open = 0, sizes = [9000, 2500], seed = 1, scal
     if (sample) item.bytes = sample(item, r) || item.bytes;
   }
   // ---- clusters, with the place of each picture counted from the first one
-  const clusters = [], starts = [];
-  let at = 0;
+  const clusters = [], starts = [], heard = Array.from({length:sound ? sounds : 0}, (_, k) => k ? 40 + k : 2);
+  let at = 0, frames = 0;
   for (let c = 0; c * perCluster < count; c++) {
     const own = samples.slice(c * perCluster, (c + 1) * perCluster), time = base ? base(c, own) : c ? own[0].pts : 0, parts = [num('e7', time), ...inside(c)];
     if (lead && !c) parts.push(...lead);
     for (const item of own) {
-      if (sound) parts.push(el('a3', body(2, soundTime(item.pts, item) - time, KEY, Buffer.alloc(sound, SOUND))));
+      if (soundFrame) for (; frames * soundFrame < ticks(item.index + 1); frames++) for (const track of heard) parts.push(el('a3', body(track, frames * soundFrame - time, KEY, Buffer.alloc(sound, SOUND))));
+      else for (const track of heard) parts.push(el('a3', body(track, soundTime(item.pts, item) - time, KEY, Buffer.alloc(sound, SOUND))));
       if (subtitles && item.index % 20 === 7) parts.push(el('a0', el('a1', body(3, item.pts - time, 0, Buffer.alloc(30, WORDS))), num('9b', 800)));
       const plain = el('a3', body(1, item.pts - time, item.key ? KEY : 0, item.bytes)), changed = block && block(item, plain, time);
       parts.push(...(changed || [plain]));
@@ -85,9 +92,9 @@ function mkv({gops = 6, gop = 25, open = 0, sizes = [9000, 2500], seed = 1, scal
   // ---- the header
   const video = el('ae', num('d7', 1), num('73c5', 77), num('9c', 0), text('22b59c', 'und'), text('86', codec), num('83', type), num('23e383', 41708333),
     el('e0', num('b0', width), num('ba', height), ...scan, ...shape), num('55ee', 0), ...(record ? [el('63a2', record)] : []), ...entry);
-  const heard = el('ae', num('d7', 2), num('83', 2), text('86', 'A_PCM/INT/LIT'), el('e1', double('b5', 48000), num('9f', 1)), ...soundEntry);
+  const listen = track => el('ae', num('d7', track), num('83', 2), text('86', soundCodec), el('e1', double('b5', 48000), num('9f', 1)), ...soundEntry);
   const words = el('ae', num('d7', 3), num('83', 17), text('86', 'S_TEXT/UTF8'));
-  const front = {'1549a966':el('1549a966', num('2ad7b1', scale), text('4d80', 'velvo'), ...(duration || [double('4489', ticks(count))]), ...info), '1654ae6b':el('1654ae6b', ...Array(videoTracks).fill(video), ...(sound ? [heard] : []), ...(subtitles ? [words] : []), ...tracks)};
+  const front = {'1549a966':el('1549a966', num('2ad7b1', scale), text('4d80', 'velvo'), ...(duration || [double('4489', ticks(count))]), ...info), '1654ae6b':el('1654ae6b', ...Array(videoTracks).fill(video), ...heard.map(listen), ...(subtitles ? [words] : []), ...tracks)};
   const seek = places => el('114d9b74', ...places.map(([id, place]) => el('4dbb', el('53ab', hex(id)), num('53ac', place, 8))));
   const lengths = seek(seeks.map(([id]) => [id, 0])).length;
   const right = {'1549a966':lengths, '1654ae6b':lengths + front['1549a966'].length};

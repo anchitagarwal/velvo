@@ -232,6 +232,9 @@ function readMkvVideo(header, total, exhausted = () => false, hevc = false) {
 // group. Its bytes follow in on.part(bytes, from, to), and then on.whole().
 // on.unsure() tells of an element that no one knows. All other content is
 // passed over. Only the header of one element is held between two calls.
+// coming() says what is known of a block of the video whose header is not all
+// there yet: {ticks, simple}, ticks being null until its time is, and
+// on.timed(ticks, simple) tells once it is. Null at all other times.
 //
 // Nothing of the video is left out: a block that cannot be looked at as one
 // picture, or that says more than ABOUT, may change how all later ones have to
@@ -242,6 +245,7 @@ function followVideo(track, on) {
   const awaited = new Set(track.sounds);
   let heard = null;                    // the sound track whose block is passing by
   let cluster = null, time = null, group = null; // where they end, and the cluster's time
+  let coming = null;
 
   function close() {
     if (group && next === group.end) {
@@ -295,12 +299,18 @@ function followVideo(track, on) {
     const all = h.length + h.size, owner = vint(bytes, h.length, Math.min(held, all), false);
     need(owner !== false && (owner || held < all), 'layout');
     if (!owner) return 0;
-    const at = h.length + owner.width, size = all - at - 3;
+    const at = h.length + owner.width, size = all - at - 3, own = owner.value === track.number;
     need(size >= 0 && track.numbers.has(owner.value), 'layout');
-    if (held < at + 3) return 0;
-    const ticks = time + bytes.readInt16BE(at), flags = bytes[at + 2];
+    if (held < at + 2) { if (own) coming = {ticks:null, simple:!group}; return 0; }
+    const ticks = time + bytes.readInt16BE(at);
     // Before zero, of whichever track: the player's clock may begin there.
     need(Number.isSafeInteger(ticks) && ticks >= 0, 'start');
+    if (held < at + 3) {
+      if (own) { coming = {ticks, simple:!group}; if (on.timed) on.timed(ticks, !group); }
+      return 0;
+    }
+    coming = null;
+    const flags = bytes[at + 2];
     if (group) group.filled = true;
     if (owner.value !== track.number) {
       // Laced, not shown or with a reserved bit, it does not say that there is
@@ -323,6 +333,7 @@ function followVideo(track, on) {
     next:() => next,
     over:() => over,
     settled:() => !awaited.size,
+    coming:() => coming,
     feed(bytes) {
       for (let at = 0;;) {
         if (!skip && !left && !carry.length) close();

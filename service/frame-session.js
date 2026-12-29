@@ -29,7 +29,11 @@
 // The relay ends the capture with 'conflict' as soon as a read contradicts what
 // was read of the file's structure before. Like every end, that takes the arm
 // and its answer along at once, so {confirm} fails from then on, and the relay
-// refuses every later arm.
+// refuses every later arm. Of a Matroska file, pictures that arrived may wait
+// to be looked at (frame-capture.js), and any of them could tell that an answer
+// is wrong. So before each next part, {confirm}, the video leaving for the Mac
+// and ready(), all that arrived has to be looked at, and the same question has
+// to give the very same pictures still. Else the answer is let go.
 
 const {randomBytes} = require('crypto');
 const {createFrameCapture} = require('./frame-capture');
@@ -49,11 +53,25 @@ function proof({relay}) { return relay.proof ? {proof:relay.proof()} : {}; }
 // Whether the pictures of a capture are for the Mac to decode.
 function remote({capture}) { return !!capture.remote && capture.remote(); }
 
+// What became of the work of a Matroska capture (summary() in
+// frame-capture.js), as of now or of its end: fixed words and whole numbers.
+function work(holder) {
+  const value = holder.work || (holder.capture && holder.capture.summary ? holder.capture.summary() : null);
+  return value ? {work:value} : {};
+}
+
+// Null while what the capture gave out last still counts, else the reason for
+// a miss (lapsed() in frame-capture.js). Asking may end it, which tells the app
+// of that first.
+function lapsed({holder}) {
+  try { return holder.capture.lapsed ? holder.capture.lapsed() : null; } catch (_) { return 'error'; }
+}
+
 function install(session, hevc) {
-  const holder = {capture:null, reason:null, onEnd:null, hevc};
+  const holder = {capture:null, reason:null, onEnd:null, hevc, work:null};
   holder.capture = session.relay.watch(source => createFrameCapture(Object.assign({}, source, {
     hevc,
-    onEnd(reason) { holder.reason = reason; if (holder.onEnd) holder.onEnd(reason); }
+    onEnd(reason, summary) { holder.reason = reason; holder.work = summary || null; if (holder.onEnd) holder.onEnd(reason); }
   })));
   if (!holder.capture && !holder.reason) holder.reason = 'busy';
   return holder;
@@ -120,17 +138,27 @@ function arm(session, message) {
   else if (!holder || holder.reason === 'stopped' || holder.reason === 'reset') holder = install(session, hevc);
   if (holder.reason) {
     forgetIndex(session);
-    tell(message, Object.assign({returnValue:false, errorText:'Frames unavailable', reason:holder.reason}, proof(session)));
+    tell(message, Object.assign({returnValue:false, errorText:'Frames unavailable', reason:holder.reason}, work(holder), proof(session)));
     return;
   }
-  const frames = session.frames = {token:message.uniqueToken, id:randomBytes(16).toString('hex'), holder, answer:null, canceled:false, replaced:false};
+  const frames = session.frames = {token:message.uniqueToken, id:randomBytes(16).toString('hex'), holder, answer:null, canceled:false, replaced:false, armed:false};
   holder.onEnd = reason => {
     release(frames);
     if (session.frames === frames) session.frames = null;
     if (reason === 'reset') lapse(session, frames.token); else if (!frames.replaced) forgetIndex(session);
-    if (!frames.canceled) tell(message, {event:'end', reason});
+    if (frames.canceled) return;
+    // Its own end before it was armed, such as a header that took too long on
+    // its last try, is a refusal like one at once.
+    if (!frames.armed && !frames.replaced && reason !== 'reset') tell(message, Object.assign({returnValue:false, errorText:'Frames unavailable', reason}, work(holder), proof(session)));
+    else tell(message, Object.assign({event:'end', reason}, work(holder)));
   };
-  tell(message, Object.assign({event:'armed', arm:frames.id}, remote(holder) ? {remote:true} : {}, proof(session)));
+  // Of a Matroska file only once its header was read: whether the pictures are
+  // for the Mac is known then. If it ends first, that is a refusal (above).
+  holder.capture.set(() => {
+    if (session.frames !== frames || frames.canceled) return;
+    frames.armed = true;
+    tell(message, Object.assign({event:'armed', arm:frames.id}, remote(holder) ? {remote:true} : {}, work(holder), proof(session)));
+  });
 }
 
 // The subscription with this token is over.
@@ -165,18 +193,28 @@ function hold(frames, fields) {
 }
 
 // The same question for HEVC, from scene-facts.js on behalf of the app: {arm, id,
-// seconds}. Gives {reason} or what the capture found, and ready(), which says
-// whether the arm and the question still count once the picture is back. gone()
-// is called at once if they end before that.
+// seconds}. Gives {reason} or what the capture found, with lapsed(), which says
+// why the arm, the question or what was found counts no more, or null: asked
+// before the video leaves. And ready(), which says whether all of them still
+// count once the picture is back, and lets {confirm} follow. gone() is called
+// at once if they end before that, but not for what these two find: the
+// answer is let go then.
 function still(session, {arm:id, id:request, seconds}, gone) {
   const frames = session && session.frames;
   if (!frames || id !== frames.id) return {reason:'stale'};
   const found = find(frames, seconds, true);
   if (found.reason) return found;
   const answer = hold(frames, {id:request, data:null, parts:1, gone});
-  return Object.assign(found, {ready() {
+  const late = () => {
+    const told = answer.gone;
     answer.gone = null;
-    if (frames.answer !== answer || expired(answer)) return false;
+    const reason = frames.answer !== answer || expired(answer) ? 'stale' : lapsed(frames);
+    if (!reason) answer.gone = told; else if (frames.answer === answer) release(frames);
+    return reason;
+  };
+  return Object.assign(found, {lapsed:late, ready() {
+    answer.gone = null;
+    if (late()) return false;
     answer.next = 1;
     return true;
   }});
@@ -202,10 +240,13 @@ function frame(session, message) {
     if (confirm === true) {
       const collected = answer.next === answer.parts;
       release(frames);
-      if (collected) tell(message, {status:'confirmed', id:request}); else miss('stale');
+      const late = collected ? lapsed(frames) : 'stale';
+      if (late) miss(late); else tell(message, {status:'confirmed', id:request});
       return;
     }
     if (!answer.data || part !== answer.next || part === answer.parts) { release(frames); miss('stale'); return; }
+    const late = lapsed(frames);
+    if (late) { if (frames.answer === answer) release(frames); miss(late); return; }
     sendPart(message, frames);
     return;
   }

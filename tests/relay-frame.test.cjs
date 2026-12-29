@@ -1760,7 +1760,7 @@ test('window.__velvoFrames says in fixed words why there were pictures or none, 
   await read(address, '0-');
   assert.equal(await page.ask(session, frameTime(100)), 100);
   for (const time of [frameTime(1e4), 100 / FPS - 0.0002, 100 / FPS - 0.0002]) assert.equal(await page.ask(session, time), 'null');
-  assert.deepEqual(last(), {state:'armed', reason:null, proof, pictures:1, misses:{range:1, boundary:2}});
+  assert.deepEqual(last(), {state:'armed', reason:null, proof, pictures:1, misses:{range:1, boundary:2}, work:null, offered:0});
   // Read again: that is a second answer.
   await read(address, `${film.samples[60].offset}-`);
   await settle();
@@ -1769,16 +1769,19 @@ test('window.__velvoFrames says in fixed words why there were pictures or none, 
   assert.deepEqual([last().state, last().reason], ['ended', 'second-answer']);
   const refused = arm();
   await settle();
-  assert.deepEqual(last(), {state:'refused', reason:'no-validator', proof:{...proof, basis:'none', answer:'second-answer'}, pictures:0, misses:{}});
+  assert.deepEqual(last(), {state:'refused', reason:'no-validator', proof:{...proof, basis:'none', answer:'second-answer'}, pictures:0, misses:{}, work:null, offered:0});
   refused.stop();
   for (let i = 0; i < 9; i++) { arm(); await settle(); }
   assert.equal(page.window.__velvoFrames.length, 8);
   assert.ok(!/127\.0|movie|media\?|[a-f0-9]{16}/.test(JSON.stringify(page.window.__velvoFrames)));
   // Whatever arrives, only words of that kind stay.
-  const bad = {basis:'http://a.example/x?token=1', tag:'"secret"', index:7, resource:{a:1}, title:'x'}, answers = [{returnValue:false, reason:'A Title 2026', proof:bad}, {returnValue:true, event:'end', reason:'../x', proof:bad}];
+  const bad = {basis:'http://a.example/x?token=1', tag:'"secret"', index:7, resource:{a:1}, title:'x'}, work = {stage:'../x', limit:'budget', ageMs:5, calls:-1, cpuMs:1.5, maxMs:'7', kept:1e10, title:'x', setups:2};
+  const answers = [{returnValue:false, reason:'A Title 2026', proof:bad, work}, {returnValue:true, event:'end', reason:'../x', proof:bad, work:'http://a.example/'}];
   const odd = await opened(t, film, {options:{fault:(request, deliver) => { if (request.method !== 'frames') return false; setImmediate(deliver, answers.shift()); return true; }}});
   odd.arm(); await settle(); odd.arm(); await settle();
-  assert.deepEqual(plain(odd.page.window.__velvoFrames), [{state:'refused', reason:null, proof:{basis:null, tag:null, index:null, resource:null, answer:null}, pictures:0, misses:{}}, {state:'ended', reason:null, proof:null, pictures:0, misses:{}}]);
+  const none = {ageMs:5, calls:null, limited:null, slow:null, stepped:null, waited:null, deferred:null, setups:2, maxPending:null, kept:null, cpuMs:null, maxMs:null, setupMs:null, maxLagMs:null, lastMs:null, lastSteps:null, windowMs:null};
+  assert.deepEqual(plain(odd.page.window.__velvoFrames), [{state:'refused', reason:null, proof:{basis:null, tag:null, index:null, resource:null, answer:null}, pictures:0, misses:{}, work:{stage:null, limit:'budget', ...none}, offered:0},
+    {state:'ended', reason:null, proof:null, pictures:0, misses:{}, work:null, offered:0}]);
   assert.ok(service.log.every(entry => entry.bytes < 400000));
 });
 
@@ -1909,6 +1912,34 @@ test('Matroska: a header with too much in it is given up at every arm, and playb
     assert.deepEqual(service.log.filter(entry => entry.reason).map(entry => entry.reason), Array(i).fill('load'));
   }
   assert.ok((await read(address, '0-')).equals(film.file));
+});
+
+test('Matroska: window.__velvoFrames tells too much work from a file that is refused, and what the work was', async t => {
+  const plain = value => JSON.parse(JSON.stringify(value)), seen = page => plain(page.window.__velvoFrames);
+  const numbers = work => Object.entries(work).every(([name, value]) => /^(?:stage|limit)$/.test(name) ? value === null || /^[a-z]+$/.test(value) : Number.isSafeInteger(value) && value >= 0);
+  // Too much in the header: refused before the arm, and at the next one.
+  const crowded = mkv({gops:4, gop:24, tracks:Array.from({length:4095}, (_, i) => el('ae', el('d7', Buffer.from([(i + 4) >> 8, i + 4 & 255])), el('83', Buffer.from([33])))), extras:[Buffer.alloc(20000, Buffer.from('ec80', 'hex'))]});
+  const one = await matroska(t, crowded);
+  for (let i = 0; i < 2; i++) { one.arm(); await settle(); }
+  assert.deepEqual(seen(one.page).map(entry => [entry.state, entry.reason, entry.work.stage, entry.work.limit, entry.work.setups, entry.offered]), [['refused', 'load', 'setup', 'steps', 1, 0], ['refused', 'load', 'setup', 'steps', 1, 0]]);
+  // A file of a kind there are no pictures of: refused for that, with no limit.
+  const odd = await matroska(t, mkv({gops:2, gop:12, scan:[el('9a', Buffer.from([1]))]}));
+  odd.arm();
+  await settle();
+  assert.deepEqual(seen(odd.page).map(entry => [entry.state, entry.reason, entry.work.stage, entry.work.limit]), [['refused', 'interlaced', 'setup', null]]);
+  // Armed, and ended later: the end says where it was.
+  const film = mkv({gops:6, gop:24}), two = await matroska(t, film, {options:{origin:{tag:null}}}), session = two.arm();
+  await settle();
+  const armed = seen(two.page)[0];
+  assert.deepEqual([armed.state, armed.work.stage, armed.work.limit, armed.work.setups], ['armed', null, null, 1]);
+  await read(two.address, '0-');
+  assert.equal(await two.page.ask(session, frameTime(30)), 30);
+  await read(two.address, `${film.samples[60].offset}-`);
+  await settle();
+  const ended = seen(two.page)[0];
+  assert.deepEqual([ended.state, ended.reason, ended.work.stage, ended.work.limit, ended.pictures], ['ended', 'second-answer', null, null, 1], 'not in its own work');
+  assert.ok(ended.work.calls > 0 && ended.work.kept > 0 && [armed, ended, ...seen(one.page), ...seen(odd.page)].every(entry => numbers(entry.work)));
+  assert.ok(!/127\.0|media\?|[a-f0-9]{16}/.test(JSON.stringify([seen(one.page), seen(odd.page), seen(two.page)])));
 });
 
 test('Matroska: an unnamed copy counts while it is one answer. Another address, a break and a header that is too long give nothing, and playback goes on', async t => {
