@@ -8,16 +8,16 @@ const assert = require('node:assert/strict');
 const {hevc, slice, unit, MAIN, MAIN10} = require('./hevc-fixture.cjs');
 const {mkv, el, num} = require('./mkv-video-fixture.cjs');
 const {random} = require('./relay-frame-fixture.cjs');
-const {DELAY, PIECE, MIB, C3, PROBES, SHOWN, film, tv, steady, startup, burst, uneven, again, step, delivering, busy, stall, both} = require('./scene-load-fixture.cjs');
+const {DELAY, PIECE, MIB, C3, PROBES, SHOWN, film, fellowship, shown, tv, steady, startup, filling, burst, uneven, again, step, delivering, busy, stall, both} = require('./scene-load-fixture.cjs');
 const {EventEmitter} = require('node:events');
 const {APP} = require('./luna-fixture.cjs');
 const {ADDRESS, NAME} = require('./scene-facts-tls.cjs');
 const frameSession = require('../service/frame-session');
 const sceneFacts = require('../service/scene-facts');
-const {createFrameCapture} = require('../service/frame-capture');
+const {createFrameCapture, createBudget} = require('../service/frame-capture');
 
 const WORK = ['stage', 'limit', 'ageMs', 'calls', 'limited', 'slow', 'stepped', 'waited', 'deferred', 'setups', 'maxPending', 'kept', 'cpuMs', 'maxMs', 'setupMs', 'maxLagMs', 'lastMs',
-  'lastSteps', 'windowMs'];
+  'lastSteps', 'windowMs', 'extraMs'];
 function plain(work) {
   assert.deepEqual(Object.keys(work), WORK);
   for (const name of WORK.slice(2)) assert.ok(Number.isSafeInteger(work[name]) && work[name] >= 0 && work[name] <= 1e9, name);
@@ -100,7 +100,7 @@ test('as a player starts on a busy TV, and with uneven pieces: the pictures on s
       outcomes[key] = (outcomes[key] || 0) + 1;
     }
   }
-  assert.deepEqual(outcomes, {'startup: shown':4, 'startup: follow time':3, 'startup: follow budget':2, 'uneven: shown':1, 'uneven: follow time':7, 'uneven: follow budget':1});
+  assert.deepEqual(outcomes, {'startup: shown':5, 'startup: follow time':3, 'startup: follow budget':1, 'uneven: shown':2, 'uneven: follow time':6, 'uneven: follow budget':1});
 });
 
 test('the 4 MiB the relay prepared, cold: over 8 ms half way it ends, at its end it is slow and the pictures wait', () => {
@@ -128,6 +128,186 @@ test('work that never lets up ends it within a second, and says so, as of after 
   assert.ok(work.ageMs < 1000 && work.cpuMs <= 48 && work.windowMs >= 40, JSON.stringify(work));
   assert.deepEqual(work, run.capture.summary());
   assert.deepEqual([run.jobs.length, run.ask(8.1)], [0, 'ended']);
+});
+
+// ---- the extra of the start (the H.264 film of the C3)
+
+// 0.15 ms a read in a piece: some 0.34 ms a call with a picture to look at, as
+// on the C3 as it started. A capture of a relay shares its budget, the rolling
+// second and the extra of the start, with all others of that relay
+// (frame-session.js); one without has a second of its own and no extra.
+const C3_COST = delivering(0.15), MAX_CALL = 8;
+const started = (film, budget, more = {}) => tv(film, {cost:C3_COST, create:options => createFrameCapture(budget ? {...options, budget} : options), ...more});
+// The pieces, and after every 50th of them while no picture waits, the
+// picture at each of times, which is the one on screen or none.
+function truthful(run, film, pieces, times) {
+  pieces.forEach(([at, from, to], i) => {
+    run.wait(at).deliver(at, from, to);
+    if (i % 50 || run.capture.stats().pending) return;
+    for (const seconds of times) { const answer = run.ask(seconds); assert.ok(answer === film.at(seconds) || typeof answer === 'string', `${answer} at ${seconds}`); }
+  });
+  return run.wait();
+}
+const shift = (pieces, by) => pieces.map(([at, from, to]) => [at + by, from, to]);
+
+test('as the H.264 film of the C3 starts, the rolling second alone ends it as it did there, and the extra of the start carries it to the pictures on screen, early and later', () => {
+  const film = fellowship(), pieces = filling(film), times = [2.1, 30.1];
+  const alone = truthful(started(film), film, pieces, times), work = plain(alone.work);
+  assert.deepEqual([alone.end, work.stage, work.limit, work.extraMs], ['load', 'follow', 'budget', 0]);
+  assert.ok(work.ageMs < 1500 && work.windowMs >= 40 && work.kept > 90 && work.maxPending > 30, JSON.stringify(work));
+  const shared = createBudget(), carried = started(film, shared);
+  let early = null;
+  pieces.forEach(([at, from, to]) => {
+    carried.wait(at).deliver(at, from, to);
+    if (early === null && at >= 2500 && !carried.capture.stats().pending) early = [at, carried.ask(2.1)];
+  });
+  carried.wait();
+  const after = plain(carried.capture.summary());
+  // Asked 2.5 s after the first byte, while the player still takes 6 times the rate of the film.
+  assert.deepEqual([carried.end, early[1], carried.ask(2.1), carried.ask(30.1)], [null, film.at(2.1), film.at(2.1), film.at(30.1)]);
+  assert.ok(early[0] < 2600, `asked at ${early[0]} ms`);
+  // It began with the first bytes followed, and is never more than 40 ms in any second until a second after its end.
+  assert.ok(shared.until > 10000 && shared.until < 10001, String(shared.until));
+  assert.ok(after.extraMs > 40 && after.extraMs <= 40 * 11 && after.maxLagMs < 1000 && after.windowMs < 40, JSON.stringify(after));
+});
+
+test('the extra of the start ends by its time and rolls off: work spent of it is carried past its end, more than the rolling second allows then ends after it, and it is given once', () => {
+  const film = fellowship(100), times = [2.1, 30.1];
+  // The player takes 6 times the rate of the film until 10.3 s: at 10 s the
+  // second holds more than 40 ms, and it goes on.
+  const shared = createBudget(), past = started(film, shared), pieces = filling(film, {ahead:60});
+  let before = null, extra = null;
+  for (const [at, from, to] of pieces) {
+    past.wait(at).deliver(at, from, to);
+    if (before === null && at > 9900) before = past.capture.summary().windowMs;
+    if (extra === null && at > shared.until + 50) extra = past.capture.summary().extraMs;
+  }
+  past.wait();
+  assert.ok(before > 40, `${before} ms in the second before its end`);
+  assert.deepEqual([past.end, past.capture.summary().extraMs, past.ask(2.1), past.ask(30.1)], [null, extra, film.at(2.1), film.at(30.1)]);
+  // Until 16.9 s: with the 40 ms after its end, the pictures wait more than
+  // 6 s and that ends it, after the extra, not at its end.
+  const longer = truthful(started(film, createBudget()), film, filling(film, {ahead:100}), times), work = plain(longer.work);
+  assert.deepEqual([longer.end, work.stage, work.limit], ['load', 'look', 'lag']);
+  assert.ok(work.ageMs > 10250 && work.ageMs < 17000, String(work.ageMs));
+  // A later capture of the same relay, after a break or another arm, has
+  // none, nor one whose clock went back to before that end. One of another
+  // relay, with a budget of its own, has it.
+  const later = shared.until + 5000, again = started(film, shared, {time:later}).play(shift(filling(film), later)).wait();
+  assert.deepEqual([again.end, again.work.stage, again.work.limit, again.work.extraMs, shared.until > 10000 && shared.until < 10001, shared.over], ['load', 'follow', 'budget', 0, true, true]);
+  const back = started(film, shared, {time:7000}).play(shift(filling(film), 7000)).wait();
+  assert.deepEqual([back.end, back.work.limit, back.work.extraMs], ['load', 'budget', 0]);
+  const other = started(film, createBudget(), {time:later}).play(shift(filling(film), later)).wait();
+  assert.deepEqual([other.end, other.ask(30.1)], [null, film.at(30.1)]);
+});
+
+test('a clock that goes back ends the extra of the start for good, before its end too, and the rolling second keeps what it had', () => {
+  const film = fellowship(), budget = createBudget(), first = started(film, budget, {time:3000});
+  first.play(shift(filling(film).slice(0, 60), 3000));
+  const until = budget.until, spent = budget.total;
+  assert.ok(until > 13000 && until < 13001 && !budget.over && first.capture.stats().extraMs > 0, String(until));
+  first.capture.reset();
+  // Another capture of the relay with a clock 1 s behind: no extra, from now on.
+  const back = started(film, budget, {time:2000}).play(shift(filling(film).slice(0, 2), 2000));
+  assert.deepEqual([budget.over, budget.until, back.capture.stats().extraMs], [true, until, 0]);
+  assert.ok(budget.total >= spent, 'what was spent stays');
+  back.capture.reset();
+  const ahead = started(film, budget, {time:4000}).play(shift(filling(film), 4000)).wait();
+  assert.deepEqual([ahead.end, ahead.work.limit, ahead.work.extraMs], ['load', 'budget', 0]);
+});
+
+test('within a call the clock reads later than as it began, and that is no clock that went back: a call that follows a big piece and then looks at pictures keeps the extra', () => {
+  // Pieces of 256 KiB: following one reads the clock, and pictures wait to be
+  // looked at after it in the same call.
+  const film = fellowship(), budget = createBudget(), run = started(film, budget);
+  const pieces = filling(film, {piece:262144}).filter(([time]) => time < 3000);
+  run.play(pieces);
+  const stats = run.capture.stats();
+  assert.ok(pieces.length > 15 && stats.kept > 0 && stats.maxPending > 0, JSON.stringify(stats));
+  assert.deepEqual([budget.over, stats.active, budget.until !== null, stats.extraMs > 0], [false, true, true, true]);
+});
+
+test('a call across the end of the extra: what came after it is counted as the 40 ms, and is checked against them as it goes', () => {
+  // The first bytes at 0, so the extra ends at 10 s. Calls that bring bytes
+  // played before take only what their last read of the clock costs.
+  const film = fellowship(), make = cost => { const budget = createBudget(), run = tv(film, {cost, create:options => createFrameCapture({...options, budget})}); run.deliver(0, 0, PIECE); return {run, budget}; };
+  // 6 ms from 2 ms before the end: 2 of them are extra, 4 are counted after it.
+  const {run:split, budget:one} = make(log => log.delivering && log.pieces === 2 && log.inPiece === 2 ? 6 : 0);
+  split.deliver(9998, 0, 1024);
+  const at = split.capture.stats();
+  split.deliver(10005, 1024, 2048);
+  assert.deepEqual([one.until, one.over, at.extraMs, split.capture.stats().windowMs], [10000, true, 2, 4]);
+  // 40 ms of extra end at 8.95 s and leave the second at 9.95 s, 36 ms that
+  // are not stay until 10.05 s. A piece that takes 3 ms twice from 9.998 s on
+  // has the 80 ms before the end, and only the 40 after it: at 10.004 s it
+  // comes to 40, and that ends it there, in the middle of following.
+  const big = 65536 + MIB, costs = {2:40, 3:36}, pieceCost = log => log.delivering && log.pieces === 4 && (log.inPiece === 2 || log.inPiece === 3) ? 3 : 0;
+  const {run:across} = make(log => log.delivering && costs[log.pieces] && log.inPiece === 2 ? costs[log.pieces] : pieceCost(log));
+  across.deliver(8900, 0, 1024).deliver(9010, 1024, 2048);
+  assert.equal(across.capture.stats().extraMs, 40);
+  across.deliver(9998, PIECE, big);
+  assert.deepEqual([across.end, across.work.stage, across.work.limit, across.work.extraMs, across.work.lastMs], ['load', 'follow', 'budget', 42, 6]);
+  // Without the 36 ms the same piece is followed to its end.
+  const {run:room} = make(log => log.delivering && log.pieces === 2 && log.inPiece === 2 ? 40 : log.delivering && log.pieces === 3 && (log.inPiece === 2 || log.inPiece === 3) ? 3 : 0);
+  room.deliver(8900, 0, 1024).deliver(9998, PIECE, big);
+  assert.equal(room.end, null);
+});
+
+
+// An arm of the app for the relay of session, on a TV whose clock begins at
+// time, and what the app hears: armed, and how it ended (frame-session.js
+// tells it).
+function armAt(film, session, time) {
+  const replies = [], message = {uniqueToken:'t' + Math.random(), payload:{}, respond(reply) { replies.push(reply); }};
+  const run = tv(film, {cost:C3_COST, time, create:options => {
+    let made = null;
+    session.relay.watch = make => made = make(options);
+    frameSession.arm(session, message);
+    return made;
+  }});
+  return Object.assign(run, {replies});
+}
+const told = run => run.replies.map(reply => reply.event === 'end' ? `end ${reply.reason} ${reply.work.limit} ${reply.work.extraMs}` : reply.returnValue === false ? `refused ${reply.reason} ${reply.work.limit} ${reply.work.extraMs}` : reply.event);
+const relay = () => ({relay:{proof:() => ({basis:'tag'}), forgetIndex() {}}});
+
+test('every capture of one relay shares one extra of the start, whatever ended the one before; another relay has its own (frame-session.js)', () => {
+  const film = fellowship(), own = relay(), arm = (session, time) => armAt(film, session, time);
+  const first = arm(own, 0).play(filling(film)).wait();
+  assert.ok(first.capture.summary().extraMs > 40);
+  // The origin broke off, and the app arms again later.
+  first.capture.reset();
+  const later = 15000, second = arm(own, later).play(shift(filling(film), later)).wait();
+  assert.deepEqual([told(first), told(second)], [['armed', `end reset null ${first.capture.summary().extraMs}`], ['armed', 'end load budget 0']]);
+  // Replaced by another arm before its film came: none either.
+  const third = arm(own, 2 * later), fourth = arm(own, 2 * later).play(shift(filling(film), 2 * later)).wait();
+  assert.deepEqual([told(third), told(fourth)], [['armed', 'end stopped null 0'], ['armed', 'end load budget 0']]);
+  // A relay opened anew, as for the next playback.
+  const fresh = arm(relay(), later).play(shift(filling(film), later)).wait();
+  assert.deepEqual([told(fresh), fresh.ask(30.1)], [['armed'], film.at(30.1)]);
+});
+
+test('arms of one relay in its first second, each after a break, share one rolling second and one extra: none starts with its own, and a clock that went back gets none (frame-session.js)', () => {
+  // 120 pieces at once at each, then the origin breaks off.
+  const film = fellowship(), own = relay(), runs = [];
+  for (const time of [0, 220, 440, 660]) {
+    const run = armAt(film, own, time);
+    for (const [, from, to] of filling(film).slice(0, 120)) if (!run.capture.stats().active) break; else run.deliver(time, from, to);
+    runs.push(run);
+    run.capture.reset();
+  }
+  const stats = runs.map(run => run.capture.stats()), extra = stats.reduce((sum, one) => sum + one.extraMs, 0), work = stats.reduce((sum, one) => sum + one.cpuMs, 0);
+  // All within one second: 40 ms of extra, 80 in all and the last call over it.
+  assert.ok(stats[0].extraMs > 20 && extra <= 40 + 1e-9 && work <= 80 + MAX_CALL, JSON.stringify(stats.map(one => [one.cpuMs, one.extraMs, one.windowMs])));
+  assert.ok(stats[1].windowMs > stats[0].windowMs && stats[2].windowMs > stats[1].windowMs, 'each counts in the second of the ones before');
+  // The last one stops for the rolling second, as it is armed or as it goes.
+  assert.match(told(runs[3]).slice(-1)[0], /^(end|refused) load budget 0$/);
+  // After the end of the extra, and then with a clock 4 s behind it.
+  for (const time of [11000, 7000]) {
+    const run = armAt(film, own, time);
+    for (const [, from, to] of filling(film).slice(0, 120)) if (run.capture.stats().active) run.deliver(time, from, to);
+    assert.equal(run.capture.stats().extraMs, 0, String(time));
+    run.capture.reset();
+  }
 });
 
 // ---- what is kept, and for how long
@@ -282,8 +462,10 @@ test('no part of an answer, no confirmation and no picture from the Mac while a 
   // AVC, an answer in two parts.
   for (const flaw of ['timing', 'malformed']) {
     const {film, cut, rest} = flawed('avc', flaw, {sizes:[250000, 9000]});
-    // Waits for the rolling second: no next part, no confirmation.
-    const waits = armed(film, {cost:stall(2, 30)});
+    // Waits for the rolling second: no next part, no confirmation. An arm
+    // has the extra of the start (frame-session.js), so 70 ms, more than it
+    // lets pictures be looked at (60).
+    const waits = armed(film, {cost:stall(2, 70)});
     waits.run.deliver(0, 0, cut);
     const first = waits.ask({id:1, seconds:0.2});
     assert.deepEqual([waits.replies[0].event, first.status, first.parts], ['armed', 'hit', 2], flaw);
@@ -291,7 +473,7 @@ test('no part of an answer, no confirmation and no picture from the Mac while a 
     assert.deepEqual(waits.ask({id:1, part:1}), {returnValue:true, status:'miss', id:1, reason:'behind'}, flaw);
     assert.equal(waits.ask({id:1, confirm:true}).reason, 'stale', 'that answer is gone');
     // All parts were collected before what waits came.
-    const whole = armed(film, {cost:stall(2, 30)});
+    const whole = armed(film, {cost:stall(2, 70)});
     whole.run.deliver(0, 0, cut);
     assert.deepEqual([whole.ask({id:1, seconds:0.2}).status, whole.ask({id:1, part:1}).status], ['hit', 'hit']);
     whole.run.deliver(1, ...again(0).slice(1)).deliver(2, cut, rest);
@@ -310,7 +492,7 @@ test('no part of an answer, no confirmation and no picture from the Mac while a 
   // HEVC: ready() says whether the picture from the Mac may be used.
   for (const flaw of ['timing', 'malformed']) {
     const {film, cut, rest} = flawed('hevc', flaw);
-    const gone = [], waits = armed(film, {cost:stall(2, 30), hevc:true});
+    const gone = [], waits = armed(film, {cost:stall(2, 70), hevc:true});
     waits.run.deliver(0, 0, cut);
     assert.equal(waits.replies[0].remote, true);
     const found = waits.still(0.2, () => gone.push('gone'));

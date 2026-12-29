@@ -60,6 +60,20 @@ const BUDGET_MS = 40, BUDGET_EVERY = 1000, REST_MS = 2000, MAX_RESTS = 3;
 // that second before any byte of the film came.
 const SLOT_MS = 50, SLOTS = BUDGET_EVERY / SLOT_MS + 1, LOOK_MS = 20, RESUME_MS = 10, COPY = 256 * 1024;
 const MAX_SETUPS = 3, MAX_PENDING = 4096, MAX_LAG_MS = 6000;
+// The rolling second belongs to the relay (options.budget, from
+// createBudget(), one for each relay in frame-session.js): every Matroska
+// capture of it, early or armed, after a break, a seek or a new permission,
+// counts in the same one, so that none starts with a second of its own.
+// As playback starts, the player takes many seconds of the film at once, and
+// the code that follows it is cold. For STARTUP_MS from the first bytes of the
+// film that a capture of the relay follows, EXTRA_MS more may be spent in any
+// second, and LOOK_MS and RESUME_MS are that much higher as well. Of the
+// work before that end, as much as the second has room for counts as the
+// extra, first. Once the end has come, or the clock went back, it is over for
+// the relay for good: what counted as extra no longer counts, what comes after
+// it does in full, within a call too, and the limits are as without it. A
+// capture without a budget has a second of its own and no extra.
+const STARTUP_MS = 10000, EXTRA_MS = 40;
 const MAX_READ_MS = 10000;            // from the whole index to a usable track
 const MAX_ADRIFT = 8 * BLOCK;         // bytes passed over without finding the media data, or the next Matroska block
 const MAX_WHOLE = 1024;               // pictures of a whole Matroska group
@@ -95,7 +109,9 @@ function createFrameCapture(options) {
     // read the header and the longest one, the most pictures waiting and the
     // longest wait, and of the last call what it took, its steps and the
     // rolling second with it.
-    slow:0, stepped:0, waited:0, deferred:0, setups:0, setupMs:0, maxPending:0, maxLagMs:0, lastMs:0, lastSteps:0, windowMs:0};
+    slow:0, stepped:0, waited:0, deferred:0, setups:0, setupMs:0, maxPending:0, maxLagMs:0, lastMs:0, lastSteps:0, windowMs:0,
+    // and how much of all its work was counted as the extra of the start.
+    extraMs:0};
   let alone = false;                  // one answer is all the proof there is
   let ended = false, reading = false, readBy = 0, track = null, late = null, adrift = 0;
   let follow = null, place = null, ready = false; // the way to the media data, where it is, and whether both fit
@@ -115,8 +131,11 @@ function createFrameCapture(options) {
   let resume = null;                  // what this call leaves to go on: 'now', or 'budget' once it returns
   let waiting = null, waitingAt = 0, waitingNow = false; // the one call that is to come, when, and whether at once
   let given = null;                   // what the last answer was made of: {seconds, group, records}
-  const rolling = new Float64Array(SLOTS); // the rolling second, in parts of SLOT_MS
-  let slot = -Infinity;               // the newest of them
+  // Matroska: the rolling second of the relay, or one of its own without the
+  // extra. callExtra: EXTRA_MS if the extra was on as this call began.
+  const budget = !matroska ? null : isBudget(options.budget) ? options.budget : Object.assign(createBudget(), {over:true});
+  let callExtra = 0;
+  let arriving = null, arrivingAt = 0; // the bytes being observed, during that call only
 
   function end(reason) {
     if (ended) return;
@@ -143,7 +162,8 @@ function createFrameCapture(options) {
   function store(at, bytes, from, to) {
     while (from < to) {
       const place = at % capacity, number = Math.floor(place / BLOCK), start = place - number * BLOCK;
-      const block = blocks[number] || (blocks[number] = Buffer.alloc(Math.min(BLOCK, capacity - number * BLOCK)));
+      let block = blocks[number];
+      if (!block) { block = blocks[number] = Buffer.alloc(Math.min(BLOCK, capacity - number * BLOCK)); measure(); }
       const count = Math.min(to - from, block.length - start);
       bytes.copy(block, start, from, from + count);
       at += count; from += count;
@@ -190,7 +210,7 @@ function createFrameCapture(options) {
   // second, at now.
   function spentAt(now) {
     if (now - began > MAX_CALL_MS) { limited = true; stop = stop || 'time'; }
-    else if (matroska && rolled(now) + now - began >= BUDGET_MS) { limited = true; stop = stop || 'budget'; }
+    else if (matroska && reached(BUDGET_MS, now)) { limited = true; stop = stop || 'budget'; }
     return limited;
   }
 
@@ -246,7 +266,7 @@ function createFrameCapture(options) {
   // once: they cannot wait. Too many steps are too many on any try.
   function setUp(forced) {
     stage = 'setup';
-    if (rolled(began) >= BUDGET_MS) {
+    if (reached(BUDGET_MS, began)) {
       if (forced) overload('budget');
       stats.waited++;
       resume = 'budget';
@@ -334,13 +354,15 @@ function createFrameCapture(options) {
     stage = 'look';
     let now = 0, read = -Infinity, count = 0;
     lagged(began);
+    // Spent already as this call began: no need to read the clock to know.
+    if (reached(LOOK_MS, began)) { stats.waited++; resume = 'budget'; return; }
     while (turn < pending.length) {
       if (steps + 1 + SAMPLE_NALS > MAX_STEPS) { limited = true; stop = stop || 'steps'; resume = 'now'; return; }
       if (count++ % 8 === 0 || steps - read >= CLOCK_EVERY) {
         now = clock();
         read = steps;
         lagged(now);
-        const over = now - began > MAX_CALL_MS, full = rolled(now) + now - began >= LOOK_MS;
+        const over = now - began > MAX_CALL_MS, full = reached(LOOK_MS, now);
         if (over) { limited = true; stop = stop || 'time'; }
         if (full) stats.waited++;
         if (over || full) { resume = full ? 'budget' : 'now'; return; }
@@ -476,8 +498,8 @@ function createFrameCapture(options) {
     adrift = 0;
     // What it leaves unread would be missing for ever: with no budget, or at
     // a limit of this call, it ends.
-    if (rolled(began) >= BUDGET_MS) overload('budget');
-    if (!walk.feed(bytes.subarray(walk.next() - from))) overload(stop || 'steps');
+    if (reached(BUDGET_MS, began)) overload('budget');
+    if (!walk.feed(bytes, walk.next() - from)) overload(stop || 'steps');
   }
 
   // The same for HEVC. Without a next group the end of a picture is certain if
@@ -592,30 +614,66 @@ function createFrameCapture(options) {
     account(began);
   }
 
-  // Matroska: what was spent in the rolling second, without the call that is
-  // running. A part goes once its end is a second ago, never before.
+  // Matroska: what was spent in the rolling second of the relay, without the
+  // call that is running. A part goes once its end is a second ago, never
+  // before. A clock that went back keeps what it had.
   const index = part => (part % SLOTS + SLOTS) % SLOTS;
   function roll(now) {
-    const at = Math.floor(now / SLOT_MS);
-    if (!(at > slot)) return;           // a clock that went back keeps what it had
-    if (at - slot >= SLOTS) rolling.fill(0); else for (let i = slot + 1; i <= at; i++) rolling[index(i)] = 0;
-    slot = at;
+    const b = budget, at = Math.floor(now / SLOT_MS);
+    if (!(at > b.slot)) return;
+    if (at - b.slot >= SLOTS) { b.rolling.fill(0); b.extras.fill(0); } else for (let i = b.slot + 1; i <= at; i++) b.rolling[index(i)] = b.extras[index(i)] = 0;
+    b.slot = at;
+    b.total = b.extra = 0;
+    for (let i = 0; i < SLOTS; i++) { b.total += b.rolling[i]; b.extra += b.extras[i]; }
   }
+  // EXTRA_MS while the extra of the start is on at now, else 0. Once off, at
+  // its end or at a clock that went back (see call()), it is off for the
+  // relay for good.
+  function extraAt(now) {
+    const b = budget;
+    if (b.over || b.until === null) return 0;
+    if (now >= b.until) { b.over = true; return 0; }
+    return EXTRA_MS;
+  }
+  // The second at now. While the extra is on all of it counts, after it what
+  // counted as extra does not.
   function rolled(now) {
     roll(now);
-    let sum = 0;
-    for (let i = 0; i < SLOTS; i++) sum += rolling[i];
-    return sum;
+    return extraAt(now) ? budget.total : Math.max(0, budget.total - budget.extra);
   }
-  // In how many ms no more than RESUME_MS of it will be left, if nothing is
-  // added.
+  // Of this call up to now, what counts as the extra: what came before its
+  // end, as far as the second has room for it.
+  function extraOf(now) {
+    return callExtra ? Math.min(Math.max(0, Math.min(now, budget.until) - began), Math.max(0, EXTRA_MS - budget.extra)) : 0;
+  }
+  // Whether the second and this call up to now come to limit, and with the
+  // extra on at now to limit + EXTRA_MS. After its end, the part of this call
+  // that counts as extra counts no more, and the rest does.
+  function reached(limit, now) {
+    const window = rolled(now), on = extraAt(now);
+    return window + Math.max(0, now - began) - (on ? 0 : extraOf(now)) >= limit + on;
+  }
+  // In how many ms no more than RESUME_MS of the second will be left, if
+  // nothing is added.
   function untilRoom(now) {
+    const on = extraAt(now), room = RESUME_MS + on, {rolling, extras} = budget;
     let sum = rolled(now);
-    for (let part = slot - SLOTS + 1; sum > RESUME_MS && part <= slot; part++) {
-      sum -= rolling[index(part)];
-      if (sum <= RESUME_MS) return (part + SLOTS) * SLOT_MS - now;
+    for (let part = budget.slot - SLOTS + 1; sum > room && part <= budget.slot; part++) {
+      sum -= on ? rolling[index(part)] : rolling[index(part)] - extras[index(part)];
+      if (sum <= room) return (part + SLOTS) * SLOT_MS - now;
     }
     return 0;
+  }
+  // What a call took, counted in the part of its end: of what came before the
+  // end of the extra, as that first, as far as the second has room for it.
+  function charge(now, took) {
+    roll(now);
+    const b = budget, part = index(b.slot), more = Math.min(took, extraOf(now));
+    b.rolling[part] += took;
+    b.total += took;
+    b.extras[part] += more;
+    b.extra += more;
+    stats.extraMs += more;
   }
 
   // One call of Matroska work: the header, following what arrived, or looking
@@ -628,6 +686,12 @@ function createFrameCapture(options) {
   function call(work) {
     seen = began = clock();
     if (born === null) born = began;
+    // A clock behind the end of an earlier call of the relay went back. Within
+    // a call the time it began is behind what it read since, and that is no
+    // reason.
+    if (began < budget.latest) budget.over = true;
+    if (budget.until === null && !budget.over && arriving !== null) budget.until = began + STARTUP_MS;
+    callExtra = extraAt(began);
     steps = 0;
     limited = false;
     stop = null;
@@ -641,6 +705,7 @@ function createFrameCapture(options) {
     } catch (error) { end(error.reason || 'error'); }
     working = false;
     const now = seen = clock(), took = now - began;
+    budget.latest = Math.max(budget.latest, began, now);
     if (setting) stats.setupMs = Math.max(stats.setupMs, took);
     setting = false;
     if (took > MAX_CALL_MS) stats.slow++;
@@ -650,10 +715,8 @@ function createFrameCapture(options) {
     stats.maxMs = Math.max(stats.maxMs, took);
     stats.lastMs = took;
     stats.lastSteps = steps;
-    roll(now);
-    rolling[index(slot)] += took;
+    charge(now, took);
     stats.windowMs = rolled(now);
-    measure();
     if (closing !== null) { const reason = closing; closing = null; finish(reason); return; }
     if (ended) return;
     if (ready && whenSet) { const told = whenSet; whenSet = null; told(); }
@@ -677,7 +740,7 @@ function createFrameCapture(options) {
   function later(now) {
     if (ended || (film ? turn === pending.length : resume === null)) { unwait(); return; }
     if (resume === null) return;
-    const soon = resume === 'now' && rolled(now) < (film ? LOOK_MS : BUDGET_MS);
+    const soon = resume === 'now' && rolled(now) < (film ? LOOK_MS : BUDGET_MS) + extraAt(now);
     if (resume === 'now' && !soon) stats.waited++;
     const ms = soon ? 0 : Math.max(1, Math.ceil(untilRoom(now))), at = now + ms;
     if (waiting && (soon ? waitingNow : !waitingNow && waitingAt >= at)) return;
@@ -688,9 +751,11 @@ function createFrameCapture(options) {
       waiting = null;
       if (ended) return;
       stats.deferred++;
-      call(film ? () => {} : () => setUp(false));
+      call(film ? nothing : again);
     }, ms);
   }
+  function nothing() {}
+  function again() { setUp(false); }
 
   // Bytes [from, from + bytes.length) went to native playback. Never throws.
   function observe(from, bytes) {
@@ -698,12 +763,9 @@ function createFrameCapture(options) {
     stats.calls++;
     stats.bytes += bytes.length;
     if (matroska) {
-      call(() => {
-        // A header that ran out of time gets its last try now: these bytes
-        // cannot wait for it.
-        if (!film) { unwait(); setUp(true); }
-        if (film) followFilm(from, bytes);
-      });
+      arriving = bytes;
+      arrivingAt = from;
+      try { call(follows); } finally { arriving = null; }
       return;
     }
     work(() => {
@@ -712,6 +774,13 @@ function createFrameCapture(options) {
       pass(from, bytes);
       begin();
     });
+  }
+
+  // A header that ran out of time gets its last try now: these bytes cannot
+  // wait for it. Nothing keeps them once this call is over.
+  function follows() {
+    if (!film) { unwait(); setUp(true); }
+    if (film) followFilm(arrivingAt, arriving);
   }
 
   // Bytes are on their way to native playback and will be observed once they
@@ -780,7 +849,7 @@ function createFrameCapture(options) {
     if (answer.reason) stats.misses++; else stats.hits++;
     return answer;
   }
-  function catchUp() { if (matroska && film && !ended && turn < pending.length) call(() => {}); }
+  function catchUp() { if (matroska && film && !ended && turn < pending.length) call(nothing); }
   const pick = seconds => (film.track.config.hevc ? pickHevc : pickInFilm)(seconds);
   function fromFilm(seconds) {
     const picked = pick(seconds);
@@ -863,12 +932,13 @@ function createFrameCapture(options) {
     for (const name of ['cpuMs', 'maxMs', 'setupMs', 'maxLagMs', 'lastMs']) out[name] = ms(stats[name]);
     out.lastSteps = count(stats.lastSteps);
     out.windowMs = ms(stats.windowMs);
+    out.extraMs = ms(stats.extraMs);
     return out;
   }
 
   if (options.container !== 'mp4' && options.container !== 'mkv') end('container');
   else if (options.single !== true && !(alone = !!options.sole && options.sole() === true)) end('no-validator'); // two copies could not be told apart
-  else if (matroska) call(() => setUp(false)); // its limits hold for this as well
+  else if (matroska) call(again); // its limits hold for this as well
   else begin();
 
   return {
@@ -899,4 +969,14 @@ function createFrameCapture(options) {
   };
 }
 
-module.exports = {createFrameCapture};
+// The numbers of the rolling second of one relay, for all of its Matroska
+// captures: what each part holds and how much of it is the extra of the start,
+// their sums, and when that ends (null until the first bytes of the film are
+// followed), whether it is over, and the latest clock it saw. No byte of the
+// film, no address, nothing else.
+function createBudget() {
+  return {rolling:new Float64Array(SLOTS), extras:new Float64Array(SLOTS), slot:-Infinity, total:0, extra:0, until:null, over:false, latest:-Infinity};
+}
+const isBudget = b => !!b && typeof b === 'object' && b.rolling instanceof Float64Array && b.rolling.length === SLOTS && b.extras instanceof Float64Array && b.extras.length === SLOTS;
+
+module.exports = {createFrameCapture, createBudget};

@@ -431,9 +431,16 @@ test('closing the panel or leaving while the picture is made cancels it, and not
   }
 });
 
+// What the app asks of the video from now on: ['pause', 'play'].
+function counted(video) {
+  const calls = [];
+  for (const name of ['play', 'pause']) video[name] = function () { calls.push(name); return Node.prototype[name].call(this); };
+  return calls;
+}
+
 test('a change while the picture is made: it is wiped and nothing is sent', () => {
   const changes = {
-    seek: s => { s.video.currentTime = 650; }, 'seek to the same place': s => { s.video.currentTime = s.video.currentTime; }, playing: s => s.video.play(),
+    seek: s => { s.video.currentTime = 650; }, 'seek to the same place': s => { s.video.currentTime = s.video.currentTime; },
     clock: s => s.at(603), profile: s => { s.A.profileId = 'p2'; }, account: s => { s.A.creds = {}; }, medium: s => { s.video.mediaId = 'm2'; },
     'a lost connection': s => { s.video.error = { code: 2 }; s.video.dispatch('error'); }
   };
@@ -447,6 +454,47 @@ test('a change while the picture is made: it is wiped and nothing is sent', () =
     assert.deepEqual([picture.wiped(), s.sent.length], [true, 0], name);
     assert.ok(!s.panel || s.state === 'stale', name);
   }
+  // Playback that the TV starts is paused again at once (player.js). Where the
+  // clock stands still, the picture is still of it and goes out, once.
+  const s = play();
+  s.facts();
+  const { ask } = s, picture = s.picture();
+  s.video.play();
+  assert.deepEqual([s.video.paused, ask.still()], [true, true]);
+  ask.done(picture);
+  assert.deepEqual([picture.wiped(), s.sent.length, s.sent[0].body.frame, s.state], [true, 1, JPEG, 'none']);
+  // Where it moved meanwhile, it is an early miss, as below.
+  const moved = play();
+  moved.facts();
+  const late = moved.picture();
+  moved.video.play();
+  moved.quietly(moved.video.currentTime + 0.04);
+  assert.equal(moved.ask.still(), false);
+  moved.wait(1);
+  moved.ask.done(late);
+  assert.deepEqual([late.wiped(), moved.sent.length, 'frame' in moved.sent[0].body, moved.video.paused], [true, 1, false, true]);
+  // Where the TV plays and tells of it only after the picture is done, the
+  // same: paused as it is noticed, the picture goes out once, and its event
+  // changes nothing.
+  const quiet = play();
+  quiet.facts();
+  const asked = quiet.ask, shot = quiet.picture(), calls = counted(quiet.video);
+  quiet.video.paused = false;
+  asked.done(shot);
+  assert.deepEqual([shot.wiped(), quiet.sent.map(one => one.body.frame), quiet.video.paused, quiet.state, calls], [true, [JPEG], true, 'none', ['pause']]);
+  quiet.video.dispatch('play');
+  quiet.wait(1000);
+  assert.deepEqual([quiet.sent.length, quiet.video.paused, quiet.state, calls], [1, true, 'none', ['pause']]);
+  // But for another profile nothing is sent, and its playback is left alone.
+  const other = play();
+  other.facts();
+  const its = other.ask, mine = other.picture(), made = counted(other.video);
+  other.video.paused = false;
+  other.A.profileId = 'p2';
+  its.done(mine);
+  other.video.dispatch('play');
+  other.wait(30000);
+  assert.deepEqual([mine.wiped(), other.sent.length, other.video.paused, made], [true, 0, false, []]);
 });
 
 test('a permission that changed while the picture was made is asked for again, not used', () => {

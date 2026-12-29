@@ -4,7 +4,8 @@
 // tools/perf/scene-load.cjs: films shaped as the HEVC film that ended with
 // 'load' on a TV (1920 x 800 x265 Main and Main 10, 23.976 pictures a second,
 // open groups, the sound 5.333 ms late), with 11 AC-3 tracks besides as a
-// heavy case (what the other tracks of that film are is not known), the
+// heavy case (what the other tracks of that film are is not known), one shaped
+// as the H.264 film that ended so on the C3 as it started, the
 // moments a viewer paused at, when pieces of the file come, and what reading
 // the clock costs. All of it synthetic, and so is the TV: an event loop with a
 // clock of its own.
@@ -27,6 +28,19 @@ function film(name) {
   }[name]());
   return films.get(name);
 }
+// Shaped as the H.264 film that ended with 'load' on the C3 as it started
+// (1920 x 1080, several tracks besides): 23.976 pictures a second in groups of
+// 48, some 8 Mbit/s of them, three AC-3 tracks of 448 kbit/s and subtitles,
+// all of it at a quarter of its size. In pieces of 8 KiB, a quarter of 32 KiB,
+// a piece holds as many elements and pictures as one of the real film, and the
+// clock is read as often for it.
+const FELLOWSHIP = {gop:48, perCluster:48, ticks:FILM, sounds:3, soundFrame:32, sound:448, soundCodec:'A_AC3', sizes:[40000, 20000]};
+const fellowships = new Map();
+function fellowship(seconds = 40) {
+  if (!fellowships.has(seconds)) fellowships.set(seconds, mkv({...FELLOWSHIP, gops:Math.ceil(seconds / 2)}));
+  return fellowships.get(seconds);
+}
+
 // What a viewer paused at, and what the picture on screen was then.
 const PROBES = [8.100, 14.141, 14.311, 8.115, 14.158, 14.328];
 const SHOWN = {main:[194, 'boundary', 'boundary', 194, 339, 343], avc:[194, 339, 343, 194, 339, 343]};
@@ -52,8 +66,9 @@ function shown(film, answer) {
 // before any piece planned after that. cost(log) is what a read of the clock
 // adds to it. Every piece is overwritten once it was seen.
 // create: createFrameCapture, or that of another version.
-function tv(film, {cost = () => 0, hevc = film.samples[0].slice !== undefined, capacity, header = 65536, create = createFrameCapture} = {}) {
-  const log = {end:null, work:null, reads:0, time:0, jobs:[], ran:0, pieces:0, delivering:false, inPiece:0};
+// time: where its clock begins.
+function tv(film, {cost = () => 0, hevc = film.samples[0].slice !== undefined, capacity, header = 65536, create = createFrameCapture, time = 0} = {}) {
+  const log = {end:null, work:null, reads:0, time, jobs:[], ran:0, pieces:0, delivering:false, inPiece:0};
   let order = 0;
   const now = () => { log.reads++; if (log.delivering) log.inPiece++; log.time += cost(log); return log.time; };
   log.capture = create({container:'mkv', single:true, hevc, header:film.file.subarray(0, header), total:film.file.length, now, capacity,
@@ -106,6 +121,17 @@ function startup(film) {
   for (; at < buffered; at += PIECE) out.push([time += 2, at, Math.min(film.file.length, at + PIECE)]);
   return out.concat(steady(film, PIECE, at, time + 2));
 }
+// As a player starts that keeps `ahead` s of the film: the header, then
+// pieces of 8 KiB at `rate` bytes a ms until it has that much, then as fast as
+// the film plays. 1750 is some 6 times that rate, as on the C3, where 0.53 s
+// held 3.3 s of the film.
+function filling(film, {ahead = 20, rate = 1750, piece = 8192} = {}) {
+  const out = [[0, 0, PIECE]], perMs = film.file.length / film.seconds / 1000, until = Math.min(film.file.length, PIECE + ahead * 1000 * perMs);
+  let at = PIECE, time = 2;
+  for (; at < until; at += piece) { out.push([time, at, Math.min(film.file.length, at + piece)]); time += piece / rate; }
+  for (const start = time; at < film.file.length; at += piece) out.push([start + (at - until) / perMs, at, Math.min(film.file.length, at + piece)]);
+  return out;
+}
 // All at once, the clock moved only by reads of it.
 const burst = film => steady(film).map(([, from, to]) => [0, from, to]);
 // Bytes that were followed before, read again by the player: a call with
@@ -131,4 +157,4 @@ const busy = r => () => r() < 0.01 ? 4 + 30 * r() : 0.3 * r();         // a TV w
 const stall = (piece, ms) => log => log.pieces === piece && log.inPiece === 2 ? ms : 0; // the second read in a piece
 const both = (...costs) => log => costs.reduce((sum, cost) => sum + cost(log), 0);
 
-module.exports = {DELAY, PIECE, MIB, FILM, SOUNDS, C3, PROBES, SHOWN, film, shown, tv, steady, startup, burst, uneven, again, step, delivering, busy, stall, both};
+module.exports = {DELAY, PIECE, MIB, FILM, SOUNDS, C3, PROBES, SHOWN, film, fellowship, shown, tv, steady, startup, filling, burst, uneven, again, step, delivering, busy, stall, both};

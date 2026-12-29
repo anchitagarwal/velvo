@@ -13,7 +13,7 @@ const {mkv, el} = require('./mkv-video-fixture.cjs');
 const {avcSps, avcRecord, ue, ENCODED, pasp} = require('./media-header-fixture.cjs');
 const {loadService, APP} = require('./luna-fixture.cjs');
 const {readVideoTrack, pictureKind} = require('../service/avc-track');
-const {createFrameCapture} = require('../service/frame-capture');
+const {createFrameCapture, createBudget} = require('../service/frame-capture');
 const {openRelay} = require('../service/vod-relay');
 
 const settle = async (turns = 40) => { for (let i = 0; i < turns; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -721,7 +721,9 @@ test('without one strong ETag nothing is kept, whatever else matches', () => {
 test('too much work for playback makes it step aside, and then end', async () => {
   const film = movie({gops:4, gop:24});
   let time = 0, cost = 0;
-  const slow = kept(film, {now:() => time += cost});
+  // The second of work that the Matroska captures of a relay share is nothing
+  // to an MP4: it neither counts in it nor begins its extra.
+  const budget = createBudget(), slow = kept(film, {now:() => time += cost, budget});
   await settle();
   cost = 50;                                 // every look at the clock takes 50 ms
   const feed = () => slow.capture.observe(film.header, film.file.subarray(film.header));
@@ -734,6 +736,7 @@ test('too much work for playback makes it step aside, and then end', async () =>
   cost = 0; time += 2100; cost = 50; feed();
   assert.equal(slow.end, 'load');
   assert.equal(slow.capture.stats().memory, 0);
+  assert.deepEqual([budget.until, budget.over, budget.total, budget.rolling.some(Boolean), slow.capture.summary()], [null, false, 0, false, null]);
 });
 
 // ---- through the relay and the service
@@ -1779,7 +1782,7 @@ test('window.__velvoFrames says in fixed words why there were pictures or none, 
   const answers = [{returnValue:false, reason:'A Title 2026', proof:bad, work}, {returnValue:true, event:'end', reason:'../x', proof:bad, work:'http://a.example/'}];
   const odd = await opened(t, film, {options:{fault:(request, deliver) => { if (request.method !== 'frames') return false; setImmediate(deliver, answers.shift()); return true; }}});
   odd.arm(); await settle(); odd.arm(); await settle();
-  const none = {ageMs:5, calls:null, limited:null, slow:null, stepped:null, waited:null, deferred:null, setups:2, maxPending:null, kept:null, cpuMs:null, maxMs:null, setupMs:null, maxLagMs:null, lastMs:null, lastSteps:null, windowMs:null};
+  const none = {ageMs:5, calls:null, limited:null, slow:null, stepped:null, waited:null, deferred:null, setups:2, maxPending:null, kept:null, cpuMs:null, maxMs:null, setupMs:null, maxLagMs:null, lastMs:null, lastSteps:null, windowMs:null, extraMs:null};
   assert.deepEqual(plain(odd.page.window.__velvoFrames), [{state:'refused', reason:null, proof:{basis:null, tag:null, index:null, resource:null, answer:null}, pictures:0, misses:{}, work:{stage:null, limit:'budget', ...none}, offered:0},
     {state:'ended', reason:null, proof:null, pictures:0, misses:{}, work:null, offered:0}]);
   assert.ok(service.log.every(entry => entry.bytes < 400000));

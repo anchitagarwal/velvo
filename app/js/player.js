@@ -2718,13 +2718,25 @@
       !(P.scrubReturn && Math.abs(v.currentTime - place(v)) > 1);
   }
 
-  // Whether the panel still belongs to what was paused: the same viewer,
-  // stream and place, still paused. Once it does not, it never does again.
+  // Whether the panel is still with what was paused, paused or not: the same
+  // viewer, stream and place, on this screen.
+  function factsHeld(f) {
+    var v = f.v;
+    return P.facts === f && owned() && A.creds === f.creds && A.profileId === f.profile && P.v === v && P.loadRequest === f.request && P.url === f.url &&
+      v.mediaId === f.mediaId && !P.leaving && !P.suspended && !P.recovery && A.router.top() === P.entry &&
+      !v.seeking && !v.error && Math.abs(v.currentTime - f.time) <= 0.5;
+  }
+
+  // Whether the panel still belongs to what was paused: held, and still
+  // paused. Playback that the TV started while it is held is paused again
+  // here, whenever that is noticed, before or without its event, so that the
+  // panel stays with its scene and its dismissal restores what was before.
+  // Once it does not belong, it never does again, and nothing is paused or
+  // played for it.
   function factsLive(f) {
     var v = f.v;
-    if (!f.stale && !(P.facts === f && owned() && A.creds === f.creds && A.profileId === f.profile && P.v === v && P.loadRequest === f.request && P.url === f.url &&
-        v.mediaId === f.mediaId && !P.leaving && !P.suspended && !P.recovery && A.router.top() === P.entry &&
-        v.paused && !v.seeking && !v.error && Math.abs(v.currentTime - f.time) <= 0.5)) f.stale = true;
+    if (!f.stale && factsHeld(f) && !v.paused && !v.ended) v.pause();
+    if (!f.stale && !(factsHeld(f) && v.paused)) f.stale = true;
     return !f.stale;
   }
 

@@ -1025,7 +1025,6 @@ test('without the service of the app there is no button and no other way out', (
 const CHANGES = {
   'a seek of the TV': s => { s.video.currentTime = 700; s.video.dispatch('seeking'); s.video.dispatch('seeked'); s.at(700); },
   'a seek back to the same place': s => { s.video.dispatch('seeking'); s.video.dispatch('seeked'); },
-  'playback by the TV': s => { s.video.play(); },
   'another media object': s => { s.video.mediaId = 'm2'; s.video.dispatch('timeupdate'); },
   'a clock that runs on': s => { s.at(601.2); },
   'another profile': s => { s.A.profileId = 'p2'; s.A.prefs = { ...s.A.prefs, sceneFacts: undefined }; },
@@ -1080,12 +1079,96 @@ test('small steps of a paused clock are the same scene, and a stale one never co
   s.wait(800);
   s.tap(PLAY);
   assert.deepEqual([s.panel, s.playing], [null, false]);
-  // Pause also stops a video that the TV has started.
-  const played = setup(web());
-  played.facts();
-  played.video.play();
-  played.tap(PAUSE);
-  assert.deepEqual([played.state, played.playing], ['stale', false]);
+  // Playback that the TV starts on a stale panel is left alone.
+  const stale = setup(web());
+  stale.facts();
+  stale.at(602);
+  const calls = stale.video.calls.length;
+  stale.video.play();
+  assert.deepEqual([stale.state, stale.playing, stale.video.calls.slice(calls)], ['stale', true, ['play']]);
+});
+
+test('while the panel is open the picture stays paused, also when the TV plays it, and its dismissal restores what was before', () => {
+  for (const before of ['playing', 'paused']) {
+    for (const leave of [BACK, PAUSE]) {
+      const s = setup(web({ answer: undefined }));
+      if (before === 'paused') { s.tap(PAUSE); s.wait(200); }
+      s.facts();
+      const calls = s.video.calls.length;
+      s.video.play();
+      s.wait(100);
+      s.video.play(); // again, also after the answer
+      s.requests[0].reply(reply());
+      s.video.play();
+      assert.deepEqual([s.playing, s.video.calls.slice(calls)], [false, ['play', 'pause', 'play', 'pause', 'play', 'pause']], before);
+      assert.deepEqual([s.state, s.rows, s.requests.length], ['none', ['title Movie facts · 1'], 1], before);
+      s.wait(800);
+      s.tap(leave);
+      if (leave === PAUSE) {
+        // Pause leaves the panel open and lets nothing play on.
+        assert.deepEqual([s.panel === null, s.playing], [false, false], before);
+        s.tap(BACK);
+        assert.deepEqual([s.panel, s.playing], [null, false], before + ' after Pause');
+      } else {
+        assert.deepEqual([s.panel, s.playing], [null, before === 'playing'], before);
+      }
+    }
+  }
+  // Nothing is paused once the panel is gone.
+  const gone = setup(web());
+  gone.facts();
+  gone.tap(BACK);
+  gone.tap(PAUSE);
+  gone.video.play();
+  assert.deepEqual([gone.panel, gone.playing], [null, true]);
+});
+
+test('playback the TV starts at the scene is paused whether its event comes before the answer or after it, and Back, also before either, restores what was before; a scene that moved or changed hands is never paused or played', () => {
+  for (const before of ['playing', 'paused']) {
+    for (const order of ['answer first', 'event first', 'Back first']) {
+      const s = setup(web({ answer: undefined }));
+      if (before === 'paused') { s.tap(PAUSE); s.wait(200); }
+      s.facts();
+      const calls = s.video.calls.length, name = before + ', ' + order;
+      // The TV plays on with its clock still, and tells of it later.
+      s.video.paused = false;
+      if (order === 'Back first') {
+        // Still the scene: Back gives back what was before, and what comes late changes nothing.
+        s.tap(BACK);
+        assert.deepEqual([s.panel, s.playing, s.video.calls.slice(calls)], [null, before === 'playing', before === 'playing' ? ['pause', 'play'] : ['pause']], name);
+        s.requests[0].reply(reply());
+        s.video.dispatch('play');
+        s.wait(300);
+        assert.deepEqual([s.panel, s.playing, s.video.calls.length - calls], [null, before === 'playing', before === 'playing' ? 2 : 1], name + ': late');
+        continue;
+      }
+      if (order === 'event first') s.video.dispatch('play');
+      s.requests[0].reply(reply());
+      assert.deepEqual([s.state, s.playing, s.video.calls.slice(calls)], ['none', false, ['pause']], name);
+      if (order === 'answer first') s.video.dispatch('play');
+      s.wait(800);
+      assert.deepEqual([s.state, s.rows, s.playing, s.video.calls.slice(calls)], ['none', ['title Movie facts · 1'], false, ['pause']], name + ': after the event');
+      s.tap(BACK);
+      assert.deepEqual([s.panel, s.playing], [null, before === 'playing'], name + ': Back');
+    }
+  }
+  // A seek, another profile or anything else that ends the scene, before or after the TV plays.
+  for (const [name, change] of Object.entries(CHANGES)) {
+    for (const first of ['play', 'change']) {
+      const s = setup(web({ answer: undefined }));
+      s.facts();
+      const calls = s.video.calls.length;
+      if (first === 'change') change(s);
+      s.video.paused = false;
+      if (first === 'play') change(s);
+      s.requests[0].reply(reply());
+      s.video.dispatch('play');
+      s.wait(800);
+      assert.deepEqual([s.state, s.playing, s.video.calls.slice(calls)], ['stale', true, []], name + ', ' + first);
+      s.tap(BACK);
+      assert.deepEqual([s.panel, s.playing, s.video.calls.slice(calls)], [null, true, []], name + ', ' + first + ': Back');
+    }
+  }
 });
 
 test('a picture is dropped if the profile changes while it is taken', () => {
