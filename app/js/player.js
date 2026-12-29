@@ -422,7 +422,17 @@
           if (canceled) return;
           if (reused && probeCache[url]) { result(probeCache[url]); return; }
           cancelRequest = A.probeMP4(source || url, function (res) {
-            if (source && source !== url && res.status === 'hata') { A.noteScan(res, job.scan); scan(); }
+            if (source && source !== url && res.status === 'hata') {
+              // The relay this scan read is still playing: its one upstream
+              // connection is in use, so no parallel provider scan.
+              if (P && P.usingRelay && P.relayUrl === source) {
+                var known = probeCache[url];
+                if (known) { A.noteScan(res, job.scan); result(known); }
+                else result(res);
+                return;
+              }
+              A.noteScan(res, job.scan); scan();
+            }
             else { res.frontIndex = !!moov; result(res); }
           }, b, total);
         };
@@ -450,7 +460,15 @@
       if (canceled) return;
       if (!source || source === url) { if (probeCache[url]) result(probeCache[url]); else discover(); return; }
       cancelRequest = A.readRelayTracks(source, kind, function (res) {
-        if (res.status !== 'tamam') { A.noteScan(res, job.scan); discover(); return; }
+        if (res.status !== 'tamam') {
+          if (P && P.usingRelay && P.relayUrl === source) {
+            var known = cached || probeCache[url];
+            if (known) { A.noteScan(res, job.scan); result(known); }
+            else result(res);
+            return;
+          }
+          A.noteScan(res, job.scan); discover(); return;
+        }
         res.frontIndex = res.container === 'mp4' && frontIndexed !== false;
         result(res);
       });

@@ -142,6 +142,64 @@ test('the folder has to be there, private and unchanged, at the start and before
   }
 });
 
+test('installed home guards unexpected entries, interpreter/bin, widening before and during still, and needs no watchers', { skip: mac }, async t => {
+  const plainWatch = fs.watch, plainWatchFile = fs.watchFile, plainPromisesWatch = fs.promises.watch;
+  let watchCalls = 0;
+  const unavailable = () => { watchCalls++; throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' }); };
+  fs.watch = unavailable;
+  fs.watchFile = unavailable;
+  fs.promises.watch = unavailable;
+  t.after(() => { fs.watch = plainWatch; fs.watchFile = plainWatchFile; fs.promises.watch = plainPromisesWatch; });
+
+  const start = async () => { const store = setUp(); return vlm.openInstalled(store.settings().local.program); };
+  const look = one => one.look({ frame: FRAME.split(',')[1] });
+
+  // Unrelated sibling activity in the parent SceneFacts folder and excluded
+  // __pycache__ creation/removal under packages do not break checks.
+  {
+    const one = await start(), unrelated = path.join(path.dirname(RUNTIME), 'unrelated.tmp');
+    const cache = path.join(RUNTIME, 'packages', 'one', '__pycache__');
+    fs.writeFileSync(unrelated, 'ok');
+    fs.rmSync(unrelated);
+    fs.mkdirSync(cache);
+    fs.writeFileSync(path.join(cache, 'x.pyc'), 'pyc');
+    assert.deepEqual(await look(one), ['bridge']);
+    fs.rmSync(cache, { recursive: true });
+    assert.deepEqual(await look(one), ['bridge']);
+  }
+
+  // Post-startup unexpected entries in home and interpreter/bin, and widening of private home or ancestor.
+  const parent = path.dirname(RUNTIME);
+  const postChanges = [
+    ['unexpected file in installed home', () => fs.writeFileSync(path.join(RUNTIME, 'extra.txt'), 'x')],
+    ['unexpected empty dir in installed home', () => fs.mkdirSync(path.join(RUNTIME, 'extra-dir'))],
+    ['__pycache__ directly in installed home', () => fs.mkdirSync(path.join(RUNTIME, '__pycache__'))],
+    ['unexpected entry in interpreter/bin', () => fs.writeFileSync(path.join(RUNTIME, 'interpreter', 'bin', 'extra'), 'x')],
+    ['private home widened to 0704', () => fs.chmodSync(RUNTIME, 0o704)],
+    ['ancestor widened from 0700 to 0755', () => fs.chmodSync(parent, 0o755)]
+  ];
+  for (const [name, change] of postChanges) {
+    const store = setUp();
+    fs.chmodSync(parent, 0o700);
+    const one = await vlm.openInstalled(store.settings().local.program), before = lines('models').length;
+    await wait(5);
+    change();
+    assert.deepEqual([await code(look(one)), lines('models').length], ['failed', before], name);
+  }
+
+  // Private home permission widening during still() stops spawn at Gate 2.
+  {
+    const store = setUp(), file = programIn(SETTINGS);
+    fs.writeFileSync(file, `#!${process.execPath}\nconst fs = require('fs'); fs.readFileSync(0);\nfs.chmodSync(${JSON.stringify(RUNTIME)}, 0o755);\nfs.writeSync(1, Buffer.concat([Buffer.from([0, 2, 0, 2]), Buffer.alloc(12, 9), Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(120, 7), Buffer.from([0xff, 0xd9])]));\n`, { mode: 0o700 });
+    const program = sha(fs.readFileSync(file));
+    store.change(all => { all.local = { program }; }, false);
+    const one = await vlm.openInstalled(program), before = lines('models').length;
+    assert.deepEqual([await code(look(one)), lines('models').length], ['failed', before], 'home widened during still');
+  }
+
+  assert.equal(watchCalls, 0);
+});
+
 // ------------------------------------------------------------------ settings
 
 test('once it is chosen, a setting that is not quite right ends the service and is never "off"', { skip: mac }, async () => {
@@ -298,24 +356,28 @@ test('a paired player gets a clue for Spider-Man without a single note, and only
   assert.equal((await s.press({ bound: old }).answer).reason, 'changed');
   const declined = (await s.press({ consent: { frame: false }, frame: undefined }).answer).reply;
   assert.deepEqual([declined.vision, declined.clues, lines('models').length], ['declined', [], 1]);
-  // A model that fails is told as such. Nothing else looks instead.
+  // A second successful press reuses the warm worker without spawning another.
+  assert.deepEqual((await s.press().answer).reply.clues, [{ id: 'bridge', from: 'vision' }]);
+  assert.equal(lines('models').length, 1);
+  // A model that fails is told as such, kills the warm worker, and nothing else looks instead.
   says('a bridge');
   const failed = (await s.press().answer).reply;
   assert.deepEqual([failed.vision, failed.clues, apple()], ['failed', [], false]);
+  await until(() => gone(+lines('models')[0]));
 
   // Leaving, and then going back while a picture is looked at.
   says(null);
   const left = s.press();
-  await until(() => lines('models').length === 3);
+  await until(() => lines('models').length === 2);
   s.leave(left.message);
-  await until(() => gone(+lines('models')[2]));
+  await until(() => gone(+lines('models')[1]));
   await wait(50);
   const during = s.press();
-  await until(() => lines('models').length === 4);
+  await until(() => lines('models').length === 3);
   assert.match(run('local', 'qwen', 'off').text, /Apple Vision/);
   assert.equal((await during.answer).reason, 'changed');
-  await until(() => gone(+lines('models')[3]));
-  assert.deepEqual([(await s.status()).reason, (await s.press().answer).reason, lines('models').length], ['changed', 'changed', 4]);
+  await until(() => gone(+lines('models')[2]));
+  assert.deepEqual([(await s.status()).reason, (await s.press().answer).reason, lines('models').length], ['changed', 'changed', 3]);
   run('local', 'qwen', 'on');
   assert.equal((await s.status()).reason, 'changed', 'on again is another permission');
   await s.stop();
@@ -346,6 +408,69 @@ test('a player that is removed while its picture is looked at gets nothing, and 
   await until(() => gone(+lines('models')[0]));
   assert.equal((await s.status()).reason, 'unauthorized');
   await s.stop();
+});
+
+test('an idle warm worker is killed across processes on revoke, qwen off, settings edit and shutdown, but not by an unauthenticated bad token', { skip: mac }, async t => {
+  // 1. CLI revoke all while worker is idle kills it immediately.
+  await chosen();
+  let s = await serving(t);
+  assert.equal((await s.press().answer).reply.vision, 'done');
+  assert.equal(lines('models').length, 1);
+  let pid = +lines('models')[0];
+  assert.equal(gone(pid), false, 'worker stays warm while idle');
+  run('revoke', 'all');
+  await until(() => gone(pid));
+  assert.equal((await s.status()).reason, 'unauthorized');
+  await s.stop();
+
+  // 2. CLI local qwen off while worker is idle kills it immediately.
+  await chosen();
+  s = await serving(t);
+  assert.equal((await s.press().answer).reply.vision, 'done');
+  pid = +lines('models')[0];
+  assert.equal(gone(pid), false);
+  assert.equal(run('local', 'qwen', 'off').status, 0);
+  await until(() => gone(pid));
+  assert.equal((await s.status()).reason, 'changed');
+  await s.stop();
+
+  // 3. Direct config.json edit (without revision bump) while idle kills it immediately.
+  await chosen();
+  s = await serving(t);
+  assert.equal((await s.press().answer).reply.vision, 'done');
+  pid = +lines('models')[0];
+  assert.equal(gone(pid), false);
+  edit(all => { all.dailyCalls = 9; });
+  await until(() => gone(pid));
+  assert.equal((await s.status()).reason, 'changed');
+  await s.stop();
+
+  // 4. Revoking one of two paired players kills the idle worker, and the remaining player recovers.
+  const { store } = await chosen();
+  const secondToken = store.addClient();
+  s = await serving(t);
+  assert.equal((await s.press().answer).reply.vision, 'done');
+  pid = +lines('models')[0];
+  assert.equal(gone(pid), false);
+  const firstId = store.clientOf(s.token);
+  assert.ok(firstId);
+  assert.equal(run('revoke', firstId).status, 0);
+  await until(() => gone(pid));
+  assert.equal((await s.press({ given: secondToken }).answer).reply.vision, 'done');
+  assert.equal(lines('models').length, 2);
+  const pid2 = +lines('models')[1];
+  assert.equal(gone(pid2), false);
+
+  // 5. Unauthenticated bad token (401) must NOT kill an idle warm worker.
+  assert.equal((await s.status('X'.repeat(43))).reason, 'unauthorized');
+  await wait(80);
+  assert.equal(gone(pid2), false, 'unauthenticated stranger cannot kill a warm worker');
+  assert.equal((await s.press({ given: secondToken }).answer).reply.vision, 'done');
+  assert.equal(lines('models').length, 2, 'warm worker is still reused');
+
+  // 6. Service shutdown (SIGTERM) kills and reaps an idle warm worker.
+  await s.stop();
+  assert.equal(gone(pid2), true);
 });
 
 test('with Wikidata the title and the picture are permitted apart, and Spider-Man still goes to nobody', { skip: mac }, async t => {

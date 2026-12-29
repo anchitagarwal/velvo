@@ -278,11 +278,13 @@ test('a second read by the player: of what is in memory it does no harm, of anyt
     assert.ok((await read(on.url, '0-4000')).equals(one.file.subarray(0, 4001)));
     assert.equal(arm.number(frameTime(100)), 100, 'the same bytes of the same answer');
     const at = one.samples[100].offset;
-    assert.ok((await read(on.url, `${at}-${at + 500}`)).equals(other.file.subarray(at, at + 501)), 'an overlap from another answer');
+    const second = read(on.url, `${at}-${at + 500}`);
+    await settle();
+    assert.equal(on.source.answers.length, 1, 'no second upstream request until the first drains');
+    assert.ok((await reads.all()).equals(one.file));
+    assert.ok((await second).equals(other.file.subarray(at, at + 501)), 'an overlap from another answer');
     assert.deepEqual(arm.ends(), ['second-answer']);
     assert.equal(arm.number(frameTime(100)), 'stale');
-    // The first answer goes on and brings no picture back.
-    assert.ok((await reads.all()).equals(one.file));
     assert.equal(on.arm().first.reason, 'no-validator');
   }
 });
@@ -300,13 +302,17 @@ test('what the player got before the arm counts as well', async t => {
   await reads.all();
   await settle();
   assert.deepEqual([arm.number(frameTime(100)), arm.number(frameTime(900))], ['missing', 900]);
-  // Another answer reached the player before anyone looked.
+  // Another answer reached the player before anyone looked. With strict
+  // single-socket serialization, the second read queues until the first drains.
   const bad = await opened(t, one, {frames:false, body}), first = player(bad.url, '0-');
   await first.to(one.samples[200].offset);
-  await read(bad.url, `${one.samples[700].offset}-${one.samples[700].offset + 9}`);
+  const second = read(bad.url, `${one.samples[700].offset}-${one.samples[700].offset + 9}`);
+  await settle();
+  assert.equal(bad.source.answers.length, 1, 'no second upstream request until the first drains');
+  assert.ok((await first.all()).equals(one.file));
+  assert.ok((await second).equals(other.file.subarray(one.samples[700].offset, one.samples[700].offset + 10)));
   const late = bad.arm();
   assert.deepEqual([late.first.reason, proof(late).answer], ['no-validator', 'second-answer']);
-  assert.ok((await first.all()).equals(one.file));
   assert.equal(late.number(frameTime(900)), 'stale');
 });
 
@@ -347,14 +353,15 @@ test('a film that starts from a prepared range or at a saved place has none, and
   assert.ok((await read(resumed.url, `${target.offset}-`)).equals(one.file.subarray(target.offset)));
   assert.equal(saved.number(frameTime(target.number + 3)), 'stale');
   assert.ok(['aborted', 'second-answer'].includes(saved.ends()[0]));
-  // MKV: from the cluster that was prepared.
+  // MKV: priming intentionally releases the opening answer so single-socket
+  // preparation of Cues and the resume cluster does not stall behind it.
   const long = mkv({gops:50, gop:24, sizes:[4000, 900], seeks:[['1549a966', null], ['1654ae6b', null], ['1c53bb6b', null]]}), film = await opened(t, long, {container:'mkv', warmSeconds:40}), place = long.clusters.filter((_, i) => long.samples[i * 40].pts <= 40000).at(-1), third = film.arm();
+  assert.deepEqual([third.first.reason, proof(third).answer], ['no-validator', 'released']);
   await until(() => film.source.answers.length >= 3, 'what is prepared');
   await sleep(30);
-  await read(film.url, `0-${long.header + 3000}`);
-  assert.deepEqual(third.ends(), []);
+  assert.ok((await read(film.url, `0-${long.header + 3000}`)).equals(long.file.subarray(0, long.header + 3001)));
   assert.ok((await read(film.url, `${place}-`)).equals(long.file.subarray(place)));
-  assert.deepEqual(third.ends(), ['prepared']);
+  assert.equal(film.source.answers.length, 3);
 });
 
 // ---- reads by the app
@@ -365,7 +372,9 @@ test('what the app reads is no proof and does no harm, whatever answer and addre
   // a little after picture 330 (a part sent is under 48000 bytes). Picture 700
   // can then only have come with the app's read, however far the player's
   // socket reads ahead, which on Linux is much further than on macOS. The
-  // player that reads all it can (ahead) is the control for that.
+  // player that reads all it can (ahead) is the control for that. On the
+  // relay's one origin connection the app's read waits for the player's
+  // answer to end, and asks only after it.
   for (const kind of ['mkv', 'mp4']) for (const ahead of [false, true]) {
     const one = film[kind]({gops:40, sizes:[60000, 9000]}), other = changed(kind, one, {gops:40, sizes:[60000, 9000]}), real = Date.now, stop = one.samples[330].offset;
     let release;
@@ -378,14 +387,19 @@ test('what the app reads is no proof and does no harm, whatever answer and addre
     }
     await settle();
     Date.now = () => real() + 13000;       // the first address is forgotten
-    try { assert.ok((await read(on.url, `${one.samples[300].offset}-`, APP)).equals(other.file.subarray(one.samples[300].offset))); } finally { Date.now = real; }
-    assert.deepEqual([arm.number(frameTime(100)), arm.ends()], [100, []]);
-    assert.ok(on.source.answers[0].sent < stop + 48000, 'the player\'s answer waits');
-    assert.ok(['missing', 'range'].includes(arm.number(frameTime(700))), 'nothing of the app\'s read is kept');
-    release();
-    await reads.all();
+    try {
+      const appRead = read(on.url, `${one.samples[300].offset}-`, APP);
+      await settle();
+      assert.equal(on.source.answers.length, 1, 'no second upstream request while live native stream is open');
+      assert.deepEqual([arm.number(frameTime(100)), arm.ends()], [100, []]);
+      assert.ok(on.source.answers[0].sent < stop + 48000, 'the player\'s answer waits');
+      assert.ok(['missing', 'range'].includes(arm.number(frameTime(700))), 'nothing of the app\'s read is kept');
+      release();
+      assert.ok((await reads.all()).equals(one.file));
+      assert.ok((await appRead).equals(other.file.subarray(one.samples[300].offset)));
+    } finally { Date.now = real; release(); }
     await settle();
-    assert.equal(arm.number(frameTime(700)), 700, 'only of the player\'s');
+    assert.deepEqual([arm.number(frameTime(700)), arm.ends()], [700, []], 'only of the player\'s');
     assert.equal(proof(on.arm()).resource, 'address');
     assert.equal(on.source.answers.length, 2);
   }
@@ -423,11 +437,12 @@ test('an index is only of one answer if no byte of it came with another, however
   assert.deepEqual(arm.ends(), ['index-filled']);
   await read(on.url, '70001-');
   assert.deepEqual([arm.number(frameTime(27)), proof(on.arm()).answer], ['stale', 'index-filled']);
-  // The player alone, in two reads. The rest of the index is of the second answer.
-  const two = await opened(t, a, {body, gate}), second = two.arm();
+  // The player alone, in two reads when the first answer ends mid-index. The
+  // rest of the index is of the second answer.
+  const two = await opened(t, a, {body, last:n => n ? Infinity : 120000}), second = two.arm();
   await read(two.url, '0-70000');
   await read(two.url, '70001-');
-  assert.deepEqual([second.number(frameTime(27)), second.ends().length], ['stale', 1]);
+  assert.deepEqual([second.number(frameTime(27)), second.ends()], ['stale', ['index-filled']]);
   // All of one answer: its own times, also while the other version is around.
   const whole = await opened(t, a, {body}), third = whole.arm(), reads = player(whole.url, '0-');
   await reads.to(a.samples[60].offset);
@@ -778,7 +793,14 @@ test('parts and the confirmation of an answer are refused once a byte came from 
     assert.ok(reply.parts > 2);
     const collect = () => { arm.ask({seconds:frameTime(200)}); for (let part = 1; part < reply.parts; part++) assert.equal(arm.ask({part}).status, 'hit'); };
     if (how !== 'given up') collect();       // all that is left is the confirmation
-    if (how === 'another answer') await read(on.url, `${one.samples[250].offset}-${one.samples[250].offset + 5}`);
+    if (how === 'another answer') {
+      const second = read(on.url, `${one.samples[250].offset}-${one.samples[250].offset + 5}`);
+      await settle();
+      assert.equal(on.source.answers.length, 1, 'no second upstream request while the first is gated');
+      release();
+      assert.ok((await reads.all()).equals(one.file));
+      assert.ok((await second).equals(one.file.subarray(one.samples[250].offset, one.samples[250].offset + 6)));
+    }
     if (how === 'given up') reads.close();
     if (how === 'interrupted') broken();
     await until(() => arm.ends().length, 'the end');
@@ -820,18 +842,49 @@ test('a write that was still waiting for the player belongs to no later arm, and
   const one = front({gops:40, sizes:[300000, 60000]}), source = await origin(t, one), relay = await openRelay(source.url, 'video/mp4', null, 'Velvo', {fastStart:true}), ends = [];
   t.after(() => relay.close());
   const watch = () => { const seen = []; relay.watch(given => { assert.deepEqual([given.single, given.sole()], [false, true]); return {observe(from, bytes) { seen.push([from, from + bytes.length]); }, reset(reason) { ends.push(reason); }, stop() {}}; }); return seen; };
+  // A staged write's callback is held from the moment the relay makes the
+  // write, until released here and the socket really took it. So a write of
+  // the old watcher is pending at the handoff however much the player already
+  // holds and however the loopback buffers fill, and later writes stay
+  // pending while the single upstream connection finishes the first answer
+  // for the next read.
+  const realWrite = http.ServerResponse.prototype.write;
+  const held = {old:[], later:[]};
+  let stage = 'pass';
+  const mockWrite = t.mock.method(http.ServerResponse.prototype, 'write', function (bytes, enc, cb) {
+    if (stage === 'pass' || typeof cb !== 'function' || !this.getHeader('Access-Control-Allow-Origin')) return realWrite.call(this, bytes, enc, cb);
+    const hold = {taken:false, error:undefined, released:false, called:false};
+    const go = () => { if (hold.taken && hold.released && !hold.called) { hold.called = true; cb(hold.error); } };
+    hold.release = () => { hold.released = true; go(); };
+    held[stage].push(hold);
+    return realWrite.call(this, bytes, enc, error => { hold.taken = true; hold.error = error; go(); });
+  });
   const reads = player(relay.url, '0-');
   let detach = null;
   const old = [];
   relay.watch(given => { detach = given.detach; return {observe(from, bytes) { old.push(from + bytes.length); }, reset() { assert.fail('it was over'); }, stop() {}}; });
   await reads.to(200000);
-  let known = -1;
-  await until(() => { const same = old.length === known; known = old.length; return same && known > 1; }, 'a full connection');
+  await until(() => old.length > 1, 'initial writes observed');
+  stage = 'old';
+  // Read on, a little at a time, until the relay has made a write for the old
+  // watcher: it does as soon as the player takes enough, wherever it stood.
+  for (let want = reads.length() + 65536; !held.old.length && !reads.over(); want += 65536) await reads.to(want);
+  assert.ok(held.old.length > 0, 'a pending write callback for the old watcher');
   detach();
+  stage = 'later';
   const seen = watch();
-  await read(relay.url, `${one.samples[50].offset}-${one.samples[50].offset + 10}`);
-  assert.deepEqual([ends, seen], [['second-answer'], []], 'before a byte of it was shown to anyone');
+  // Pending callbacks from the old watcher never reach the new watcher.
+  for (const hold of held.old.splice(0)) hold.release();
+  assert.deepEqual(seen, [], 'pending old writes never reach the later watcher');
+  const second = read(relay.url, `${one.samples[50].offset}-${one.samples[50].offset + 10}`);
+  await settle();
+  assert.equal(source.answers.length, 1, 'no second upstream request until the first drains');
   assert.ok((await reads.all()).equals(one.file));
+  mockWrite.mock.restore();
+  assert.ok((await second).equals(one.file.subarray(one.samples[50].offset, one.samples[50].offset + 11)));
+  assert.deepEqual([ends, seen], [['second-answer'], []], 'before a byte of it was shown to anyone');
+  for (const hold of held.later.splice(0)) hold.release();
+  await settle();
   assert.ok(!seen.length || seen[0][0] >= old[old.length - 1]);
 });
 
@@ -894,7 +947,13 @@ test('a strong tag goes on as before, over many answers, and never by the other 
   const one = front({gops:40, sizes:[60000, 9000]}), on = await opened(t, one, {tag:'"film"', address:n => n ? '/other' : '/media'}), arm = on.arm(), reads = player(on.url, '0-'), real = Date.now;
   await reads.to(one.samples[200].offset);
   Date.now = () => real() + 13000;
-  try { await read(on.url, `${one.samples[300].offset}-${one.samples[300].offset + 5}`, APP); } finally { Date.now = real; }
+  try {
+    const appRead = read(on.url, `${one.samples[300].offset}-${one.samples[300].offset + 5}`, APP);
+    await settle();
+    assert.equal(on.source.answers.length, 1, 'no second upstream request until the first drains');
+    assert.ok((await reads.all()).equals(one.file));
+    assert.ok((await appRead).equals(one.file.subarray(one.samples[300].offset, one.samples[300].offset + 6)));
+  } finally { Date.now = real; }
   assert.deepEqual([arm.ends(), on.arm().first.reason, proof(on.arm())], [['resource'], 'no-validator', {basis:'none', tag:'strong', index:'fresh', resource:'address', answer:'one'}]);
   reads.close();
 });

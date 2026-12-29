@@ -2,9 +2,9 @@
 'use strict';
 
 const http = require('http');
-const https = require('https');
 const {randomBytes} = require('crypto');
 const {once} = require('events');
+const {createTransport} = require('./upstream-transport');
 const {startupIndex, boxWalk, openingWalk, passedUnseen} = require('./mp4-startup');
 const {resumeOffset, resumeKeyframe} = require('./mp4-resume');
 const {mkvInfo, mkvOffset, mkvSubtitleTimes} = require('./mkv-resume');
@@ -14,6 +14,7 @@ const REDIRECTS = [301, 302, 303, 307, 308];
 const RETRYABLE = [408, 429, 500, 502, 503, 504, 509];
 const EXPIRED_REDIRECT = [401, 403, 404, 410];
 const PREFIX = 65536;                 // bytes read afresh at every fast opening
+const INDEX_BRIDGE_IDLE = 2000;       // longest a parked index response waits for the next read
 const CORRUPT_RESUME = Symbol('zero-filled resume sample');
 // An ETag that stands for one exact copy of a file: quoted, not empty and not
 // weak. Every later response has to repeat it (see upstream). It says so only
@@ -32,29 +33,46 @@ function mediaUrl(value, base) {
   return url;
 }
 
-function requestRange(url, range, state) {
-  return new Promise((resolve, reject) => {
-    if (state.closed) { reject(new Error('Transfer closed')); return; }
-    const transport = url.protocol === 'https:' ? https : http;
-    const request = state.request = transport.get(url, {
-      agent: false,
-      headers: {Range: range, 'Accept-Encoding': 'identity', 'User-Agent': state.userAgent}
-    }, resolve);
-    request.on('error', reject);
-    request.setTimeout(30000, () => request.destroy(new Error('Upstream timeout')));
+function requestRange(url, range, state, transport) {
+  return transport.request(url, range, state);
+}
+
+function finishEmpty(response) {
+  return new Promise(resolve => {
+    let settled = false;
+    function done() {
+      if (settled) return;
+      settled = true;
+      response.removeListener('end', done);
+      response.removeListener('close', done);
+      response.removeListener('error', done);
+      resolve();
+    }
+    response.once('end', done);
+    response.once('close', done);
+    response.once('error', done);
+    response.resume();
   });
 }
 
-async function upstream(origin, start, end, state, expectedTotal, etag, modified) {
+async function upstream(origin, start, end, state, expectedTotal, etag, modified, transport) {
   const range = 'bytes=' + start + '-' + (end === null ? '' : end);
   let url = origin;
   for (let redirects = 0; redirects <= 5; redirects++) {
-    const response = await requestRange(url, range, state);
+    // A read whose turn at the origin was taken back opens nothing more.
+    if (state.cut) throw new Error('Transfer handed over');
+    const response = await requestRange(url, range, state, transport);
     const status = response.statusCode;
     if (REDIRECTS.includes(status) && response.headers.location) {
       const location = response.headers.location;
-      response.destroy();
-      url = mediaUrl(location, url);
+      let nextUrl;
+      try { nextUrl = mediaUrl(location, url); } catch (err) { response.destroy(); throw err; }
+      if (nextUrl.origin === url.origin && response.headers['content-length'] === '0') {
+        await finishEmpty(response);
+      } else {
+        response.destroy();
+      }
+      url = nextUrl;
       continue;
     }
     const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers['content-range'] || '');
@@ -88,14 +106,14 @@ async function startupRange(origin, start, end, state, media, etag, attempt) {
   if (media.freshUntil > Date.now()) {
     if (attempt) attempt();
     try {
-      return await upstream(media.location, start, end, state, media.total, etag, media.modified);
+      return await upstream(media.location, start, end, state, media.total, etag, media.modified, media.transport);
     } catch (error) {
-      if (state.closed) throw error;
+      if (state.closed || state.cut) throw error;
       media.freshUntil = 0;
     }
   }
   if (attempt) attempt();
-  return upstream(origin, start, end, state, media.total, etag, media.modified);
+  return upstream(origin, start, end, state, media.total, etag, media.modified, media.transport);
 }
 
 function requestedRange(header, total) {
@@ -109,16 +127,50 @@ function requestedRange(header, total) {
   return start <= end ? {start, end} : null;
 }
 
-function waitForDrain(response) {
+// Also over once the read is (whenGone): a pipelined response may never
+// close by itself (whenOver).
+function waitForDrain(response, state) {
   return new Promise(resolve => {
+    let stop = null;
     function finish() {
       response.removeListener('drain', finish);
       response.removeListener('close', finish);
+      if (stop) stop();
       resolve();
     }
+    if (state.closed) { resolve(); return; }
     response.once('drain', finish);
     response.once('close', finish);
+    stop = whenGone(state, finish);
   });
+}
+
+// Calls gone once: when the response closes or, before it finished, when its
+// connection to the player closes. Node 12 never closes a pipelined response
+// that did not have its turn on that connection yet. Nothing of it stays on a
+// connection kept alive once it finished.
+function whenOver(req, res, gone) {
+  const socket = req.socket;
+  let over = false;
+  function once() {
+    if (over) return;
+    over = true;
+    socket.removeListener('close', once);
+    res.removeListener('finish', finished);
+    gone();
+  }
+  // Its close follows by itself.
+  function finished() { socket.removeListener('close', once); }
+  res.on('close', once);
+  res.once('finish', finished);
+  socket.on('close', once);
+}
+
+// Calls wake once the read is over for its player (state.wake), unless the
+// function returned is called first.
+function whenGone(state, wake) {
+  (state.wake || (state.wake = new Set())).add(wake);
+  return () => { if (state.wake) state.wake.delete(wake); };
 }
 
 // ---- Watching what native playback receives (see speech-capture.js and
@@ -130,6 +182,7 @@ function waitForDrain(response) {
 // before never takes a newer one with it.
 function unwatch(media, watcher) {
   if (media.watcher === watcher) media.watcher = null;
+  if (media.pendingReset === watcher) media.pendingReset = null;
   if (watcher.over) return;
   watcher.over = true;
   watcher.staged.clear();
@@ -277,7 +330,9 @@ function arrived(media, entry) {
 function guardAnswer(media, request) {
   const {response} = media;
   function broke() {
-    if (!media.done && !response.complete) endSole(media, 'interrupted');
+    if (media.done || response.complete) return;
+    endSole(media, 'interrupted');
+    if (media.frontIndex) stopWidening(media, media);  // a long answer broke (see the index bridge)
   }
   media.request = request;
   for (const name of ['aborted', 'error', 'close']) response.on(name, broke);
@@ -583,7 +638,9 @@ function delivered(media, state, from, to, upstream) {
 
 function preparedEnded(media, offset) {
   evidence(media, 'preparedEnd');
-  if (!media.preparedEnd) media.preparedEnd = {offset, at:Date.now()};
+  const now = Date.now();
+  if (!media.preparedEnd) media.preparedEnd = {offset, at:now};
+  return now;
 }
 
 // The first contiguous native demand after the prepared range, either the
@@ -591,8 +648,7 @@ function preparedEnded(media, offset) {
 // startMs, responseMs and firstByteMs run from this demand: the first new
 // origin request, the first accepted origin response headers (after any
 // failed attempts and retry pauses) and the first delivered byte.
-function startRefill(media, state, crossed) {
-  const now = Date.now();
+function startRefill(media, state, crossed, now = Date.now()) {
   const refill = media.refill = state.refill = meter({crossed:crossed ? 1 : 0, demandAt:now, gapMs:now - media.preparedEnd.at,
     startMs:null, responseMs:null, firstByteMs:null, reported:false});
   refill.timer = setTimeout(() => finishRefill(media, state, true), media.refillWindow);
@@ -617,13 +673,436 @@ function finishRefill(media, state, elapsed) {
     complete:complete ? 1 : 0, failed:failed ? 1 : 0, canceled:!elapsed && !complete && !failed ? 1 : 0, windowElapsed:elapsed ? 1 : 0});
 }
 
+// ---- The index bridge
+// A native player may read an MP4 index in several short ranges, one after
+// the other. Each would open an origin request of its own and wait for its
+// headers. Instead, when a native read ends inside the index and the origin
+// response it read from goes on, that response is parked: paused, so nothing
+// more is pulled from it, and kept only for the next native read that begins
+// exactly where this one ended, once this one has finished (takeBridge). Where
+// the opening names its copy with a strong ETag, and no answer of another
+// address or tag came since, a native read alone that has to ask the origin
+// for index bytes asks for the rest of the index (widened), so that the next
+// one can take that on as well. Without that tag nothing says that a second
+// answer is of the opening's copy, so a read asks for exactly its own range,
+// as before the bridge. Either way each byte comes once, through one
+// connection, and is validated as ever.
+//
+// A read that goes on with an answer keeps the whole chunk in the index, also
+// what lies past its own range, only where that answer is of the opening's
+// named copy (namedCopy), and in the first read of the opening, as before the
+// bridge. Of any other, the rest of a chunk that ends inside the index stays
+// with its response (spare): the next read that takes the bridge gets it
+// first, and it goes when the bridge does. So no byte that an answer without
+// such a name sent ahead of demand can meet one of another answer in what a
+// later read gets, after a break, the idle limit, a read elsewhere or a relay
+// opened again.
+//
+// A parked bridge is given up at the end of the index, and on anything else:
+// a read elsewhere, an app read, reads that overlap, an error, the idle limit,
+// another index in mp4-startup.js, the prepared range and close. The read that
+// goes on with a bridge, or asked for the rest of the index, is a bridge read
+// (media.activeBridge) only until the index is whole: from there it is an
+// ordinary read of the media. Another read that needs bytes the bridge read
+// would bring, from the origin or by waiting for it to fill the index, ends
+// that bridge read's connection (retireBridge). A read met from memory never
+// does. The retired read then takes turns at the origin (see below).
+//
+// Widening is given up for good (media.noWiden) once a widened request is
+// refused, or once a widened answer or the opening's breaks: before its body,
+// part way, cut short, with bytes it should not have, parked or taken on. The
+// read then asks for exactly what it still misses, as without a bridge, and a
+// break also forgets the remembered redirect, so the next request, whichever
+// read makes it, goes to the origin for a fresh one.
+function noop() {}
+
+// Whether part is of the opening's copy by its strong tag, and from the
+// address that gave that tag (ONE_COPY says no more).
+function namedCopy(media, part) {
+  return ONE_COPY.test(media.etag || '') && part.etag === media.etag && part.location.href === media.location.href;
+}
+
+// The answer the opening or a widened request gave broke off (stopWidening).
+function longAnswer(media, part) {
+  return !!part && (part === media || !!part.widened);
+}
+function stopWidening(media, part) {
+  if (!longAnswer(media, part)) return;
+  media.noWiden = true;
+  media.freshUntil = 0;
+}
+
+function bridgeBroken(response) {
+  return !response || response.aborted || response.destroyed || response.readableEnded === true;
+}
+
+// Whether a response has given all of itself and ended: its socket then went
+// back to the relay's transport, which may reuse it for the next request
+// already. Node 12 destroys the socket of a response that is destroyed even
+// after its end, so such a response is never touched again.
+function spent(response) {
+  return !!response && response.complete === true && (response.readableEnded === true ||
+    !!(response._readableState && response._readableState.endEmitted));
+}
+
+// Destroys an origin request and its response. Returns a short local-only
+// promise for its socket to close (50 ms at most), so that a request that
+// follows does not connect before this one has let go, and never waits for
+// the origin. null when there is nothing to wait for. The request is the
+// transport's handle: destroying it frees the relay's one connection once the
+// socket is closed. One that ended whole needs nothing: its socket stays for
+// the next request.
+function destroyStream(request, response, media, intentional) {
+  if (intentional) letGo(media, request);
+  if (spent(response)) { if (request) request.destroy(); return null; }
+  const sock = (request && request.socket) || (response && response.socket) || null;
+  const alive = !!sock && !sock.destroyed;
+  if (response && !response.listenerCount('error')) response.on('error', noop);
+  if (request) request.destroy();
+  if (response && !response.destroyed) response.destroy();
+  if (!alive) return null;
+  return new Promise(resolve => {
+    let done = false;
+    function finish() {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      sock.removeListener('close', finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, 50);
+    if (timer.unref) timer.unref();
+    sock.once('close', finish);
+  });
+}
+
+function joined(a, b) { return a && b ? Promise.all([a, b]) : a || b; }
+
+// The next request of this read waits for these sockets to close first.
+function addCloseWait(state, wait) { state.waitClose = joined(state.waitClose, wait); }
+
+function unlistenBridge(bridge) {
+  const onBroken = bridge.onBroken;
+  if (!onBroken) return;
+  bridge.onBroken = null;
+  for (const name of ['aborted', 'error', 'close', 'end']) bridge.part.response.removeListener(name, onBroken);
+  bridge.request.removeListener('error', onBroken);
+}
+
+function releaseBridge(bridge, media, intentional) {
+  clearTimeout(bridge.timer);
+  unlistenBridge(bridge);
+  return closing(media, destroyStream(bridge.request, bridge.part.response, media, intentional));
+}
+
+// The next origin request waits for a bridge's socket to close, also when the
+// read that gave it up never asks itself, as one met from memory.
+function closing(media, wait) {
+  if (!wait) return null;
+  const all = media.bridgeClosing = joined(media.bridgeClosing, wait);
+  all.then(() => { if (media.bridgeClosing === all) media.bridgeClosing = null; });
+  return wait;
+}
+
+// Gives up the parked bridge. Not intentional: the origin broke it off. A
+// watcher that lives on one answer heard of that at once (guardAnswer). Any
+// other one that was there when it was parked is told at the next native read
+// (see the request handler), as if the break had come under that read.
+function discardBridge(media, intentional = true) {
+  const bridge = media.indexBridge;
+  if (!bridge) return null;
+  media.indexBridge = null;
+  const watcher = bridge.watcher;
+  if (!intentional) stopWidening(media, bridge.part);
+  if (!intentional && watcher && media.watcher === watcher && !watcher.sole && !watcher.over) media.pendingReset = watcher;
+  return releaseBridge(bridge, media, intentional);
+}
+
+// Gives up the bridge this read took on and has not used up.
+function dropBridge(media, state, intentional) {
+  const bridge = state.bridge;
+  if (!bridge) return null;
+  state.bridge = null;
+  if (media.activeBridge === state) media.activeBridge = null;
+  const kept = intentional === undefined ? !bridgeBroken(bridge.part.response) : intentional;
+  if (!kept) stopWidening(media, bridge.part);
+  return releaseBridge(bridge, media, kept);
+}
+
+// Whether this read may leave its origin response to the next one, or ask
+// for more than its range for that: native, plain bytes, alone, the newest,
+// never retired and no turns being taken (see below), while this relay's index
+// is filled.
+function bridging(media, state, writer, res) {
+  const index = media.index;
+  return media.frontIndex && !media.closed && !state.closed && !state.yielding && !media.retired.size && state.native &&
+    writer === res && state.readGen === media.readGen && media.activeMedia.size === 1 && media.activeMedia.has(state) &&
+    (!media.filling || media.filling === state) && index.owned() && index.next < index.bytes.length;
+}
+
+// The read that begins at next asks for the rest of the index: only of a
+// copy that a strong tag names, while nothing of another address or tag came.
+function canWiden(media, state, range, next, writer, res) {
+  return !media.noWiden && !media.mixed && ONE_COPY.test(media.etag || '') && bridging(media, state, writer, res) &&
+    next === media.index.next && range.end + 1 < media.index.bytes.length;
+}
+
+// The read ends at nativeStart - 1. Its bridge would give the bytes from
+// offset on, a spare first if there is one, and its response has more after
+// upstream, the first byte not read from it yet. All of that is still missing
+// in the index.
+function canPark(media, state, part, request, range, nativeStart, offset, upstream, writer, res) {
+  return !!request && bridging(media, state, writer, res) && nativeStart === range.end + 1 &&
+    nativeStart <= offset && offset === media.index.next && upstream <= part.last &&
+    !bridgeBroken(part.response);
+}
+
+// spare: the rest of a chunk, from offset on, kept only with this response.
+function parkBridge(media, state, part, request, iterator, nativeStart, offset, spare) {
+  discardBridge(media, true);
+  if (media.activeBridge === state) media.activeBridge = null;
+  // Held by the relay, not by the read that parked it, which may now finish.
+  if (request.transfer) request.transfer(null);
+  const bridge = {part, request, iterator, spare, nativeStart, offset, watcher:media.watcher, timer:null, onBroken:null};
+  const onBroken = bridge.onBroken = () => { if (media.indexBridge === bridge) discardBridge(media, false); };
+  for (const name of ['aborted', 'error', 'close', 'end']) part.response.on(name, onBroken);
+  request.on('error', onBroken);
+  bridge.timer = setTimeout(() => { if (media.indexBridge === bridge) discardBridge(media, true); }, media.indexBridgeIdle);
+  if (bridge.timer.unref) bridge.timer.unref();
+  media.indexBridge = state.parked = bridge;
+  state.request = state.response = null;
+  if (bridgeBroken(part.response)) discardBridge(media, false);
+}
+
+// The read that parked the bridge is over. Only one that finished hands it on:
+// nobody knows what of the other one the player got.
+function settleParked(media, state, finished) {
+  const bridge = state.parked;
+  state.parked = null;
+  if (bridge && !finished && media.indexBridge === bridge) discardBridge(media, true);
+}
+
+// A native read that begins where the parked bridge's read ended takes it on,
+// while no other read is open, so that the one which parked it has finished
+// (settleParked), and the index still misses exactly what the bridge brings
+// next. Any other read gives it up, also one that comes before that finish.
+function takeBridge(media, state, range) {
+  const bridge = media.indexBridge, index = media.index;
+  if (!bridge) return null;
+  const broken = bridgeBroken(bridge.part.response);
+  if (broken || !state.native || media.activeMedia.size || !index.owned() ||
+      index.next !== bridge.offset || range.start !== bridge.nativeStart) {
+    addCloseWait(state, discardBridge(media, !broken));
+    return null;
+  }
+  media.indexBridge = null;
+  clearTimeout(bridge.timer);
+  unlistenBridge(bridge);
+  if (bridge.request.transfer) bridge.request.transfer(state);
+  return bridge;
+}
+
+// competitor needs what the bridge read would bring. That read gives up its
+// connection, a widened request included, also before its headers, and never
+// bridges again (cut). Returns what competitor waits for before it asks the
+// origin itself.
+function retireBridge(media, competitor) {
+  const reader = media.activeBridge;
+  return reader && reader !== competitor ? cut(media, reader, true) : null;
+}
+
+// ---- Taking turns at the origin
+// While a retired read is not over (media.retired), turns are taken. A
+// yielding read (media.lane), retired or one whose connection the relay took
+// (below), asks the origin only when nothing else uses it: no other read holds
+// a connection or is still closing one, and no prepared range is on its way.
+// Anything else that needs the origin, a prepared range included, first ends
+// the connection of a yielding read and waits for its socket to close. So a
+// yielding read never shares the origin, and the other reads behave among
+// themselves as before. A read that waited looks at memory again first, so
+// that it never asks for what others read meanwhile.
+//
+// A yielding read that needs bytes of the index (a retired one, or one whose
+// connection was taken while it filled the index) is not stranded by a player
+// that keeps another read open without reading it: a holder, or the read it
+// waits for to fill the index, that its player has blocked for LANE_BLOCKED
+// while the yielding read waits with all it had written gives up its
+// connection and yields in turn (handOver). It asks again where it stopped
+// once it has its turn. Demand for media alone never does this: a read past
+// the index keeps its connection however long its player leaves it unread,
+// and a yielding read that needs only media waits for it to be over, so that
+// playback that goes on is not cut for another read of the media. Nothing waits
+// by a time limit into a second connection. When the last retired read is
+// over, every read is ordinary again.
+//
+// Pipelined reads on one connection to the player are answered in order: a
+// later one cannot be written before the earlier one is over. On the relay's
+// one origin connection (upstream-transport) a later one that asked first
+// would hold it while the earlier one waits for it, so it asks the origin
+// only once those before it have finished, and so, from then on, does every
+// one after it on that connection (queuedBehind). No read waits for one
+// behind it to fill the index (behind).
+const LANE_BLOCKED = 1000, LANE_TICK = 100;
+
+function wakeLane(media) {
+  media.laneWake.slice().forEach(wake => wake());
+}
+
+// A wake-up for whatever a turn depends on, or a tick for what is polled: a
+// holder blocked for long enough, and memory that others filled.
+function laneTick(media) {
+  return new Promise(resolve => {
+    const timer = setTimeout(wake, LANE_TICK);
+    function wake() {
+      clearTimeout(timer);
+      const at = media.laneWake.indexOf(wake);
+      if (at >= 0) media.laneWake.splice(at, 1);
+      resolve();
+    }
+    media.laneWake.push(wake);
+  });
+}
+
+// The read may hold an origin connection from now on.
+function hold(media, state) {
+  state.holding = true;
+  state.releasing = null;
+  state.turns++;
+  media.holders.add(state);
+}
+
+// It holds none once wait (its sockets closing) is over, unless it took hold
+// again before. releasing: that moment.
+function release(media, state, wait) {
+  if (!state.holding) return;
+  state.holding = false;
+  const turn = ++state.turns;
+  const done = () => {
+    if (state.turns !== turn) return;
+    state.releasing = null;
+    media.holders.delete(state);
+    wakeLane(media);
+  };
+  if (wait) state.releasing = wait.then(done); else done();
+}
+
+// Ends reader's connection on purpose: no break, no retry. It yields from now
+// on and is no longer the one to fill the index, so that no read waits for it.
+// retired: it was the bridge read.
+function cut(media, reader, retired) {
+  reader.cut = true;
+  if (!reader.closed) {
+    reader.yielding = true;
+    media.lane.add(reader);
+    if (retired) { reader.retired = true; media.retired.add(reader); }
+  }
+  if (media.activeBridge === reader) media.activeBridge = null;
+  if (media.filling === reader) media.filling = null;
+  const request = reader.request, response = reader.response;
+  reader.request = reader.response = null;
+  const wait = joined(dropBridge(media, reader, true), destroyStream(request, response, media, true));
+  release(media, reader, wait);
+  return wait;
+}
+
+// The read is over. With the last retired one, turns end.
+function leaveLane(media, state) {
+  media.lane.delete(state);
+  if (!media.retired.delete(state) || media.retired.size) return;
+  media.lane.forEach(other => { other.yielding = false; });
+  media.lane.clear();
+}
+
+// Something other than a yielding read is about to ask the origin. Returns
+// what to wait for: the sockets of yielding reads closing.
+function yieldLane(media, except) {
+  let wait = null;
+  media.holders.forEach(other => {
+    if (other !== except && other.yielding) wait = joined(wait, other.holding ? cut(media, other, false) : other.releasing);
+  });
+  return wait;
+}
+
+// Whether state waits for reads before it on its own connection to the player
+// that have not finished, until they are over, so that they ask in order.
+function queuedBehind(media, state) {
+  let earlier = false;
+  media.activeMedia.forEach(other => {
+    if (other.socket === state.socket && other.readGen < state.readGen) earlier = true;
+  });
+  if (earlier) state.queued = true;
+  return earlier;
+}
+function behind(other, state) {
+  return other.socket === state.socket && other.readGen > state.readGen;
+}
+
+// How long other has been waiting for its player in one go, as far as reads
+// that wait for a turn have seen. Only they read the clock for it.
+function blockedFor(other, now) {
+  if (!other.draining) return 0;
+  if (other.seenDrain !== other.draining) {
+    other.seenDrain = other.draining;
+    other.seenAt = now;
+  }
+  return now - other.seenAt;
+}
+
+// The read whose player holds other up: other, or the first read before it on
+// its connection while it waits for those in order (queuedBehind).
+function stalling(media, other) {
+  if (!other.queued || other.holding || other.draining) return other;
+  let first = other;
+  media.activeMedia.forEach(x => { if (x.socket === other.socket && x.readGen < first.readGen) first = x; });
+  return first;
+}
+
+// state, a yielding read that waits for bytes of the index, takes the origin
+// from others, a holder or the read filling the index, once their players
+// have blocked all of them for LANE_BLOCKED, and never while a prepared range
+// is on its way or from a read on its own connection, which cannot go on
+// before it anyway. Returns whether it did.
+function handOver(media, state, others) {
+  if (!others.length || media.ahead && !media.ahead.done) return false;
+  const now = Date.now(), times = others.map(other => blockedFor(stalling(media, other), now));  // each seen, every time
+  if (others.some((other, i) => other.socket === state.socket || times[i] < LANE_BLOCKED)) return false;
+  others.forEach(other => addCloseWait(state, cut(media, other, false)));
+  return true;
+}
+
+// Before state asks the origin for a new response at next. null: it may now,
+// and holds the origin from here on. Otherwise a promise to wait for, after
+// which it looks at memory again.
+function gate(media, state, next) {
+  addCloseWait(state, retireBridge(media, state));
+  if (queuedBehind(media, state)) return laneTick(media);
+  if (media.retired.size) {
+    if (state.yielding) {
+      const busy = [];
+      media.holders.forEach(other => { if (other !== state) busy.push(other); });
+      const prepared = !!media.ahead && !media.ahead.done;
+      if (busy.length || prepared) {
+        // Only for bytes of the index, and only from those that hold one.
+        const index = media.index;
+        if (index && next < index.bytes.length && busy.every(other => other.holding)) handOver(media, state, busy);
+        return laneTick(media);
+      }
+    } else addCloseWait(state, yieldLane(media, state));
+  }
+  addCloseWait(state, state.releasing);
+  state.cut = false;
+  hold(media, state);
+  return null;
+}
+
 function discardInitial(media) {
-  if (!media.initial) return;
+  if (!media.initial) return null;
   clearTimeout(media.initial.timer);
-  letGo(media, media.initial.request);
-  media.initial.request.destroy();
+  const req = media.initial.request;
   media.initial = null;
+  const closeWait = destroyStream(req, media.response, media, true);
   endSole(media, 'released');
+  return closeWait;
 }
 
 function cancelAhead(media) {
@@ -634,6 +1113,97 @@ function cancelAhead(media) {
   media.ahead = null;
 }
 
+function cancelTail(media) {
+  const tail = media.tail;
+  if (!tail) return;
+  tail.closed = true;
+  if (tail.request) tail.request.destroy();
+  if (!tail.done) media.tail = null;
+}
+
+// A prepared range (ahead or tail) that native playback is reading from has
+// been adopted: it is playback now, not speculation, and the app's reads give
+// it up only for playback that cannot (preparing). natives holds those native
+// reads. One that closed counts no more, though it leaves only later, after a
+// timer or a drain.
+function adopted(prepared) {
+  if (prepared && prepared.natives) {
+    for (const reader of prepared.natives) if (!reader.closed) return true;
+  }
+  return false;
+}
+
+// A native response that adopted prepared bytes keeps the right of way over
+// the app's reads to the origin until it is done: its continuation, a fallback
+// after a stall, retries, capped answers, a refreshed signed link and resume
+// validation all go before them. media.priority holds such responses; each
+// is there once, until its sendRange settles or it closes, whichever is first.
+function claimPriority(media, state) {
+  if (state.priority || state.closed) return;
+  state.priority = true;
+  media.priority.add(state);
+}
+
+function releasePriority(media, state) {
+  if (!state.priority) return;
+  state.priority = false;
+  media.priority.delete(state);
+}
+
+// Whether a read of the app comes before holder on holder's own connection to
+// the player. Pipelined responses are written in order, so holder cannot go on
+// before that read is over. An app read that waited for it would wait for
+// itself, or for another app read that waits in turn: each app read waits only
+// for playback that no app read stands before, which waits for no app read.
+function behindApp(media, holder) {
+  for (const other of media.activeMedia) {
+    if (!other.native && other.socket === holder.socket && other.readGen < holder.readGen) return true;
+  }
+  return false;
+}
+
+// Whether an app read that would ask the origin now must wait first: while a
+// native response that adopted prepared bytes is not done (claimPriority) and
+// can go on (behindApp), so that it never holds the one connection that
+// playback needs next, while adopted preparation is on its way (preparing),
+// and for an MKV's tail at most 250 ms of its wait. Other app reads never hold
+// it up. Unadopted preparation yields at once. It waits outside the origin
+// queue and holds no turn (see taking turns), so that a native read never
+// waits for it, and checks again each time: playback that adopted prepared
+// bytes after it began to wait goes first all the same.
+function appWaits(media, state) {
+  if (state.native) return false;
+  const now = Date.now();
+  if (state.appSince === null) state.appSince = now;
+  let playing = false;
+  for (const holder of media.priority) {
+    if (!behindApp(media, holder)) { playing = true; break; }
+  }
+  const pending = playing || preparing(media, now) || !!media.tail && !media.tail.done && now - state.appSince < 250;
+  if (!pending) return false;
+  if (media.ahead && !media.ahead.done && !adopted(media.ahead)) cancelAhead(media);
+  return true;
+}
+
+// Whether adopted preparation is on its way, for appWaits. Its native readers
+// that stand behind an app read on their own connection to the player write
+// nothing before that read is over (inTurn), so they cannot see it stall, and
+// that read waits for it: such preparation, once it has stalled for as long
+// as playback would let it (until: 2.4 s before its first bytes, 1.2 s after
+// new ones), is given up here, where playback goes on from its next byte.
+function preparing(media, now) {
+  let waits = false;
+  for (const prepared of [media.ahead, media.tail]) {
+    if (!prepared || prepared.done || !adopted(prepared)) continue;
+    let seen = now < prepared.until;
+    if (!seen) for (const reader of prepared.natives) if (!reader.closed && !behindApp(media, reader)) seen = true;
+    if (seen) waits = true;
+    else if (prepared === media.tail) cancelTail(media);
+    else cancelAhead(media);
+  }
+  return waits;
+}
+
 // Prepare at most one small range on the TV while the viewer is browsing.
 // The native decoder decides the actual seek position. A missed hint never
 // changes the requested range or delays a request waiting for the prediction.
@@ -642,8 +1212,13 @@ async function prepareAhead(origin, media, userAgent, resume) {
   const start = resume ? Math.max(index.next, resume) : index.next;
   const length = Math.min(media.total - start, 4 * 1024 * 1024);
   if (length <= 0) return;
-  const ahead = media.ahead = {start, next:start, userAgent, bytes:Buffer.alloc(length)};
+  // The opening's answer holds the one connection while it is kept.
+  const released = discardInitial(media);
+  const ahead = media.ahead = {start, next:start, userAgent, bytes:Buffer.alloc(length), until:Date.now() + 2400};
   try {
+    // While turns are taken, a yielding read gives way to it first.
+    const yielded = joined(joined(released, yieldLane(media, null)), media.bridgeClosing);
+    if (yielded) await yielded;
     const part = sameResource(media, await startupRange(origin, start, start + length - 1, ahead, media, media.etag));
     ahead.answer = part.answer;
     ahead.etag = part.etag;
@@ -651,10 +1226,14 @@ async function prepareAhead(origin, media, userAgent, resume) {
     for await (const chunk of part.response) {
       if (ahead.closed || ahead.next + chunk.length > part.last + 1) return;
       ahead.next += chunk.copy(ahead.bytes, ahead.next - start);
+      ahead.until = Date.now() + 1200;
+      // All of this answer: a missing last chunk is not waited for (sendMedia).
+      if (ahead.next > part.last && !part.response.complete) break;
     }
   } finally {
     ahead.done = true;
     if (ahead.request) ahead.request.destroy();
+    wakeLane(media);
   }
 }
 
@@ -663,15 +1242,19 @@ async function prepareAhead(origin, media, userAgent, resume) {
 async function prepareMatroska(origin, media, userAgent, seconds) {
   const info = mkvInfo(media.index.bytes, media.total);
   if (!info || info.cuesOffset < media.index.next) return;
+  discardInitial(media);
   const start = Math.max(media.index.next, info.cuesOffset - 65536);
   const end = Math.min(media.total - 1, info.cuesOffset + 2 * 1024 * 1024 - 1);
-  const tail = media.tail = {start, next:start, userAgent, bytes:Buffer.alloc(end - start + 1)};
+  const tail = media.tail = {start, next:start, userAgent, bytes:Buffer.alloc(end - start + 1), until:Date.now() + 2400};
   try {
     const part = sameResource(media, await startupRange(origin, start, end, tail, media, media.etag));
     tail.answer = part.answer;
     for await (const chunk of part.response) {
       if (tail.closed || tail.next + chunk.length > part.last + 1) return;
       tail.next += chunk.copy(tail.bytes, tail.next - start);
+      tail.until = Date.now() + 1200;
+      // All of this answer: a missing last chunk is not waited for (sendMedia).
+      if (tail.next > part.last && !part.response.complete) break;
     }
   } finally {
     tail.done = true;
@@ -736,11 +1319,36 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
   }
   // Delivery diagnostics only; none of these change what is written or when.
   // held is the first byte a guarded resume writer has not released yet.
+  // state.draining, which wait for the player this is if any, is for taking
+  // turns (blockedFor), and reads no clock either.
   let held = null;
   function drain(from) {
     const draining = enter(meters(media, state, from), 'drain', state);
-    if (!draining) return waitForDrain(res);
-    return waitForDrain(res).then(() => { leave(draining, 'drain', state); });
+    state.draining = ++state.drains;
+    return waitForDrain(res, state).then(() => {
+      state.draining = 0;
+      if (draining) leave(draining, 'drain', state);
+    });
+  }
+  // Pipelined responses go out in order. One whose turn on its connection to
+  // the player has not come yet writes nothing, not even from memory: Node
+  // would hold its bytes and, with enough of them, stop reading from that
+  // connection, so that the player leaving it would go unseen. What to wait
+  // for, or null once it is this response's turn or it closed.
+  function inTurn() {
+    if (res.socket || state.closed) return null;
+    return new Promise(resolve => {
+      let stop = null;
+      function done() {
+        res.removeListener('socket', done);
+        res.removeListener('close', done);
+        if (stop) stop();
+        resolve();
+      }
+      res.once('socket', done);
+      res.once('close', done);
+      stop = whenGone(state, done);
+    });
   }
   // The watcher there was when this transfer began or last wrote. One that
   // took its place since, as while a write drained, neither sees those bytes
@@ -800,136 +1408,289 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
   // The cache contains only initialized bytes through the end of moov.
   // It also covers short native header probes such as bytes=0-1.
   const index = media.index;
-  while (index && next < index.bytes.length && !state.closed) {
-    if (next >= index.next) {
-      // A Play press during a browsing scan can reuse the same transfer.
-      // If the owner fails or is canceled, continue at the first missing byte.
-      if (!media.filling || media.filling === state) break;
-      const waiting = enter(meters(media, state, next), 'wait', state);
-      await new Promise(resolve => setTimeout(resolve, 25));
-      leave(waiting, 'wait', state);
-      continue;
-    }
-    const from = next, stop = Math.min(range.end + 1, index.next);
-    const bytes = index.bytes.subarray(next, stop);
-    feed(media, state, index.answer, 'index-filled');
-    if (stop > range.end) { finish(bytes, from, stop, false); return; }
-    next = stop;
-    if (!write(bytes, from)) await drain(from);
-    sent(from, stop, false);
-    observe(from, bytes);
-  }
-  if (state.closed) return;
-  const tail = media.tail;
-  const ahead = retrying ? null : tail && next >= tail.start && next < tail.start + tail.bytes.length ? tail : media.ahead;
-  if (ahead && next >= ahead.start && next < ahead.start + ahead.bytes.length) {
-    // Let a matching in-flight range feed the decoder directly. Give up if
-    // it stalls, then use the normal origin retry path at the exact next byte.
-    // Only native demand reports prepared use. Browser XHRs carry an Origin
-    // header and may read these bytes without taking the native first hit.
-    const prepared = ahead !== tail && state.native;
-    let deadline = Date.now() + 2400;
-    while (!state.closed && !ahead.closed && next < ahead.start + ahead.bytes.length) {
-      if (next >= ahead.next) {
-        if (ahead.done || Date.now() >= deadline) break;
+  // Memory first: the index, then a prepared range. true once the response is
+  // over. A read that waited for its turn at the origin (gate) comes back
+  // here, as others may have read what it needs meanwhile.
+  async function fromMemory() {
+    while (index && next < index.bytes.length && !state.closed) {
+      if (next >= index.next) {
+        // A Play press during a browsing scan can reuse the same transfer.
+        // If the owner fails or is canceled, continue at the first missing byte.
+        // A yielding read is never the owner (cut), and none waits for one
+        // behind it on its own connection, so no two wait for each other.
+        const filler = media.filling;
+        if (!filler || filler === state || filler.closed || behind(filler, state)) break;
+        if (filler === media.activeBridge) {
+          // It would fill the index from a bridge: that ends, and this read asks.
+          addCloseWait(state, retireBridge(media, state));
+          continue;
+        }
+        // A yielding read does not wait for a filler that its player stopped
+        // reading: that one yields, and this read asks in turn (handOver).
+        if (state.yielding && handOver(media, state, [filler])) continue;
+        addCloseWait(state, dropBridge(media, state));
+        const waiting = enter(meters(media, state, next), 'wait', state);
         await new Promise(resolve => setTimeout(resolve, 25));
+        leave(waiting, 'wait', state);
         continue;
       }
-      if (writer !== res && !writer.accepted) {
-        state.resumeEtag = state.resumeEtag || media.etag || ahead.etag;
-        state.resumeModified = state.resumeModified || media.modified || ahead.modified;
-      }
-      const from = next, stop = Math.min(range.end + 1, ahead.next);
-      const bytes = ahead.bytes.subarray(next - ahead.start, stop - ahead.start);
-      feed(media, state, ahead.answer, 'prepared');
-      if (prepared) preparedPending = true;
+      const turn = inTurn();
+      if (turn) { await turn; continue; }
+      const from = next, stop = Math.min(range.end + 1, index.next);
+      const bytes = index.bytes.subarray(next, stop);
+      feed(media, state, index.answer, 'index-filled');
       if (stop > range.end) {
-        // A response that ends exactly on the final prepared byte is the
-        // end too, once it finishes: the next native range starts outside
-        // the prepared range. A response closed first reports no end.
-        finish(bytes, from, stop, false, prepared && preparedFinal(media, ahead, stop) ? stop : 0);
-        settleHit();
-        return;
+        // Met from memory: a bridge taken on goes to the next read unused.
+        const taken = state.bridge;
+        if (taken && canPark(media, state, taken.part, taken.request, range, stop, taken.offset,
+            taken.offset + (taken.spare ? taken.spare.length : 0), writer, res)) {
+          state.bridge = null;
+          parkBridge(media, state, taken.part, taken.request, taken.iterator, stop, taken.offset, taken.spare);
+        } else dropBridge(media, state);
+        try { finish(bytes, from, stop, false); } catch (error) { settleParked(media, state, false); throw error; }
+        return true;
       }
       next = stop;
-      const flushed = write(bytes, from);
-      settleHit();
-      if (!flushed) await drain(from);
+      if (!write(bytes, from)) await drain(from);
       sent(from, stop, false);
       observe(from, bytes);
-      deadline = Date.now() + 1200;
     }
-    // Open native demand leaving the prepared range before its end falls
-    // back to the origin: a stall, even if the range never delivered a byte.
-    if (prepared && !state.closed) {
-      if (next < ahead.start + ahead.bytes.length) evidence(media, 'preparedStall');
-      else if (preparedFinal(media, ahead, next)) {
-        preparedEnded(media, next);
-        // This response continues at the first byte after the range.
-        if (!media.refill && next <= range.end) startRefill(media, state, true);
+    if (state.closed) return true;
+    const tail = media.tail;
+    const ahead = retrying ? null : tail && next >= tail.start && next < tail.start + tail.bytes.length ? tail : media.ahead;
+    if (ahead && next >= ahead.start && next < ahead.start + ahead.bytes.length) {
+      addCloseWait(state, dropBridge(media, state));
+      // Let a matching in-flight range feed the decoder directly. Give up if
+      // it stalls, then use the normal origin retry path at the exact next byte.
+      // Only native demand reports prepared use. Browser XHRs carry an Origin
+      // header and may read these bytes without taking the native first hit.
+      const prepared = ahead !== tail && state.native;
+      let deadline = Date.now() + 2400;
+      // This read leaves natives once it has given up the range or crossed its
+      // end, or closed; the priority only once its whole response is done.
+      if (state.native) {
+        (ahead.natives || (ahead.natives = new Set())).add(state);
+        claimPriority(media, state);
+      }
+      try {
+      while (!state.closed && next < ahead.start + ahead.bytes.length) {
+        // Out of turn it keeps the range and writes nothing: an app read
+        // before it on its connection judges a stall for it (preparing).
+        // Bytes that came before the range was given up are still used.
+        const turn = inTurn();
+        if (turn) {
+          await turn;
+          deadline = Math.max(deadline, Date.now() + 1200);
+          continue;
+        }
+        if (next >= ahead.next) {
+          if (ahead.closed || ahead.done || Date.now() >= deadline) break;
+          await new Promise(resolve => setTimeout(resolve, 25));
+          continue;
+        }
+        if (writer !== res && !writer.accepted) {
+          state.resumeEtag = state.resumeEtag || media.etag || ahead.etag;
+          state.resumeModified = state.resumeModified || media.modified || ahead.modified;
+        }
+        const from = next, stop = Math.min(range.end + 1, ahead.next);
+        const bytes = ahead.bytes.subarray(next - ahead.start, stop - ahead.start);
+        feed(media, state, ahead.answer, 'prepared');
+        if (prepared) preparedPending = true;
+        if (stop > range.end) {
+          // A response that ends exactly on the final prepared byte is the
+          // end too, once it finishes: the next native range starts outside
+          // the prepared range. A response closed first reports no end.
+          finish(bytes, from, stop, false, prepared && preparedFinal(media, ahead, stop) ? stop : 0);
+          settleHit();
+          return true;
+        }
+        next = stop;
+        const flushed = write(bytes, from);
+        settleHit();
+        if (!flushed) await drain(from);
+        sent(from, stop, false);
+        observe(from, bytes);
+        deadline = Date.now() + 1200;
+      }
+      // Open native demand leaving the prepared range before its end falls
+      // back to the origin: a stall, even if the range never delivered a byte.
+      if (prepared && !state.closed) {
+        if (next < ahead.start + ahead.bytes.length) evidence(media, 'preparedStall');
+        else if (preparedFinal(media, ahead, next)) {
+          const at = preparedEnded(media, next);
+          // The same response demands the next byte at that very instant.
+          if (!media.refill && next <= range.end) startRefill(media, state, true, at);
+        }
+      }
+      // The app's own stall never gives up a range that playback adopted.
+      if (!state.closed && !ahead.done && !ahead.closed && (state.native || !adopted(ahead))) {
+        if (ahead === tail) cancelTail(media);
+        else cancelAhead(media);
+      }
+      } finally {
+        if (state.native) ahead.natives.delete(state);
       }
     }
-    if (!state.closed && !ahead.done && ahead !== tail) cancelAhead(media);
+    return state.closed;
   }
+  if (await fromMemory()) return;
   while (next <= range.end && !state.closed) {
     const before = next;
     // The first demand for missing index bytes, just before their transfer
     // is reused or requested and before any of them can be appended.
     if (index && next < index.bytes.length && index.next < index.bytes.length) evidence(media, 'indexDemand');
-    // Waiting runs from here through the first chunk; responding only until
-    // the headers of a new origin response are accepted.
-    let waiting = null, responding = null;
-    try {
-      // Resume interrupted transfers through the authorized origin.
-      let part;
-      if (media.initial && next === media.initial.offset && !media.response.destroyed && !(retrying && !writer.accepted)) {
-        clearTimeout(media.initial.timer);
-        state.request = media.initial.request;
-        media.initial = null;
-        part = media;
-        if (!state.native) endSole(media, 'released');
-      } else {
-        const list = meters(media, state, next), refill = state.refill;
-        const attempt = list === NONE ? null : () => { list.forEach(m => { m.requests++; }); };
-        waiting = enter(list, 'wait', state);
-        responding = enter(list, 'response', state);
-        if (refill && !refill.reported && refill.startMs === null) {
-          refill.startMs = Date.now() - refill.demandAt;
-          evidence(media, 'refillStart');
-        }
-        if (retrying && !writer.accepted) {
-          // The first corrupt copy was never forwarded. Revalidate the same
-          // requested range through a fresh origin redirect, not prepared bytes.
-          if (attempt) attempt();
-          part = await upstream(origin, next, range.end, state, media.total, etag, state.resumeModified || media.modified);
-        } else {
-          discardInitial(media);
-          if (attempts) media.freshUntil = 0;
-          part = await startupRange(origin, next, range.end, state, media, etag, attempt);
-        }
-        sameResource(media, part);
-        responding = leave(responding, 'response', state);
-        if (refill && !refill.reported && refill.responseMs === null) refill.responseMs = Date.now() - refill.demandAt;
+    const taken = state.bridge;
+    const bridge = taken && next === taken.offset && index.next === next && index.owned() &&
+      !bridgeBroken(taken.part.response) ? taken : null;
+    if (bridge) hold(media, state);
+    else {
+      addCloseWait(state, dropBridge(media, state));
+      // Not yet (see taking turns), or its connection was taken, or an app
+      // read gives way to playback (appWaits): then memory first, as ever.
+      const turn = state.cut ? Promise.resolve() :
+        appWaits(media, state) ? new Promise(resolve => setTimeout(resolve, 25)) : gate(media, state, next);
+      if (turn) {
+        state.cut = false;
+        release(media, state, state.closing);
+        const yielding = enter(meters(media, state, next), 'wait', state);
+        await turn;
+        leave(yielding, 'wait', state);
+        if (state.closed || await fromMemory()) return;
+        continue;
       }
+    }
+    // Waiting runs from here through the first chunk; responding only until
+    // the headers of a new origin response are accepted. spare: the rest of a
+    // chunk, given before the response goes on (see the index bridge). opening:
+    // this read took the opening's answer on first.
+    let waiting = null, responding = null, part = null, iter = null, spare = null, opening = false, parked = false, finishing = false, tailTimer = null;
+    try {
+      if (bridge) {
+        // Going on with the response the read before left (takeBridge).
+        state.bridge = null;
+        state.request = bridge.request;
+        part = bridge.part;
+        iter = bridge.iterator;
+        spare = bridge.spare;
+      } else {
+        // Resume interrupted transfers through the authorized origin.
+        if (media.initial && next === media.initial.offset && !media.response.destroyed && !(retrying && !writer.accepted)) {
+          clearTimeout(media.initial.timer);
+          state.request = media.initial.request;
+          if (state.request && state.request.transfer) state.request.transfer(state);
+          media.initial = null;
+          part = media;
+          opening = true;
+          if (!state.native) endSole(media, 'released');
+        } else {
+          addCloseWait(state, discardBridge(media, true));
+          addCloseWait(state, media.bridgeClosing);
+          if (!(retrying && !writer.accepted)) addCloseWait(state, discardInitial(media));
+          if (state.waitClose) {
+            const closing = state.waitClose;
+            state.waitClose = null;
+            await closing;
+            if (state.closed) return;
+            if (state.cut) continue;            // its turn was taken back meanwhile
+          }
+          if (!state.native) {
+            // The last check and the request are one step: playback that
+            // claimed the way meanwhile goes first, and this read gives its
+            // turn back to wait for it (appWaits).
+            if (appWaits(media, state)) { release(media, state, null); continue; }
+            state.appSince = null;
+            if (media.tail && !media.tail.done && !adopted(media.tail)) cancelTail(media);
+          }
+          // An app read never gets here while adopted preparation is on its
+          // way: it waited above, outside the origin's queue, or gave it up
+          // (preparing). A native read that does not fit takes the prepared
+          // range at once, an MKV's tail after 250 ms.
+          if (media.ahead && !media.ahead.done && (state.native || !adopted(media.ahead))) cancelAhead(media);
+          if (media.tail && !media.tail.done) {
+            tailTimer = setTimeout(() => {
+              tailTimer = null;
+              if (media.tail && !media.tail.done && (state.native || !adopted(media.tail))) cancelTail(media);
+            }, 250);
+            if (tailTimer.unref) tailTimer.unref();
+          }
+          const list = meters(media, state, next), refill = state.refill;
+          const attempt = list === NONE ? null : () => { list.forEach(m => { m.requests++; }); };
+          waiting = enter(list, 'wait', state);
+          responding = enter(list, 'response', state);
+          if (refill && !refill.reported && refill.startMs === null) {
+            refill.startMs = Date.now() - refill.demandAt;
+            evidence(media, 'refillStart');
+          }
+          if (retrying && !writer.accepted) {
+            // The first corrupt copy was never forwarded. Revalidate the same
+            // requested range through a fresh origin redirect, not prepared bytes.
+            if (attempt) attempt();
+            part = await upstream(origin, next, range.end, state, media.total, etag, state.resumeModified || media.modified, media.transport);
+          } else {
+            if (attempts) media.freshUntil = 0;
+            if (canWiden(media, state, range, next, writer, res)) {
+              // Alone at the first missing byte of the index: ask for all of
+              // the rest of it, so that the next short read can go on with it.
+              media.activeBridge = state;
+              const fresh = media.freshUntil > Date.now();
+              if (attempt) attempt();
+              try {
+                part = await upstream(fresh ? media.location : origin, next, index.bytes.length - 1, state, media.total, etag, media.modified, media.transport);
+                part.widened = true;
+              } catch (error) {
+                if (state.closed || state.cut) throw error;
+                // Refused, for whatever reason. Never ask for more again,
+                // forget a redirect that refused it, and ask the origin for
+                // exactly this range, validated the same way, as this read
+                // would have without a bridge.
+                if (media.activeBridge === state) media.activeBridge = null;
+                media.noWiden = true;
+                media.freshUntil = 0;
+                part = await startupRange(origin, next, range.end, state, media, etag, attempt);
+              }
+            } else {
+              part = await startupRange(origin, next, range.end, state, media, etag, attempt);
+            }
+          }
+          if (tailTimer) { clearTimeout(tailTimer); tailTimer = null; }
+          if (state.cut) { part.response.destroy(); continue; }
+          sameResource(media, part);
+          responding = leave(responding, 'response', state);
+          if (refill && !refill.reported && refill.responseMs === null) refill.responseMs = Date.now() - refill.demandAt;
+        }
+      }
+      state.response = part.response;
       etag = etag || part.etag;
       if (writer !== res && !writer.accepted && !retrying) {
         state.resumeEtag = state.resumeEtag || etag;
         state.resumeModified = state.resumeModified || media.modified || part.modified;
       }
       let reportResume = attempts > 0;
+      // Whether what lies past this read's range may go into the index.
+      const keep = opening || namedCopy(media, part);
+      if (!iter) iter = part.response[Symbol.asyncIterator]();
       if (!waiting) waiting = enter(meters(media, state, next), 'wait', state);
-      for await (const chunk of part.response) {
+      for (;;) {
+        const step = spare ? {done:false, value:spare} : await iter.next();
+        spare = null;
         waiting = leave(waiting, 'wait', state);
         if (state.closed) return;
+        if (step.done || state.cut) break;
+        const chunk = step.value;
         const remaining = part.last - next + 1;
         if (chunk.length > remaining) throw new Error('Upstream exceeded its byte range');
         // A native range can end before the open-ended initial response.
         const bytes = chunk.subarray(0, range.end - next + 1);
+        const upstreamOffset = next + chunk.length;
         if (index && index.next < index.bytes.length) {
           // Keep the whole validated chunk, not only this demand, so the next
-          // native range does not download already received index bytes again.
+          // native range does not download already received index bytes again:
+          // in the first read of the opening and for a named copy. Of any other
+          // answer the rest of a chunk that ends inside the index stays with
+          // its response, and goes with it (see the index bridge).
+          if (!keep && bytes.length < chunk.length && next + bytes.length < index.bytes.length) spare = chunk.subarray(bytes.length);
           const before = index.next;
-          index.append(next, chunk);
+          index.append(next, spare ? bytes : chunk);
           if (index.next > before) {
             if (part.answer !== index.answer) {
               index.answer = null;           // of more than one, for good
@@ -938,14 +1699,36 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
             evidence(media, 'indexFillStart');
             if (index.next === index.bytes.length) evidence(media, 'indexFilled');
           }
+          // The bridge ends with the index: from here this is a read of the
+          // media like any other, which no other read ends.
+          if (index.next === index.bytes.length && media.activeBridge === state) media.activeBridge = null;
           // A native cold load will request its own exact seek range as soon
-          // as it decodes the index. Do not race it with another connection.
-          if (index.next === index.bytes.length && range.end + 1 === index.next && media.resumeEarly) media.resumeEarly();
+          // as it decodes the index. Do not race it with another connection:
+          // this one goes first.
+          if (index.next === index.bytes.length && range.end + 1 === index.next && media.resumeEarly) {
+            // An answer that has all of itself ends by itself and leaves its
+            // socket for that range. Any other is let go first.
+            if (!part.response.complete) {
+              const request = state.request;
+              state.request = state.response = null;
+              destroyStream(request, part.response, media, true);
+            }
+            media.resumeEarly();
+          }
         }
         const from = next;
         next += bytes.length;
         if (reportResume && onResume) { onResume(); reportResume = false; }
         feed(media, state, part.answer, 'second-answer');
+        if (next > range.end && canPark(media, state, part, state.request, range, next, spare ? next : upstreamOffset, upstreamOffset, writer, res)) {
+          parkBridge(media, state, part, state.request, iter, next, spare ? next : upstreamOffset, spare);
+          parked = true;
+          passedBy(media, from, bytes, state.native);
+          finishing = true;
+          finish(bytes, from, next, true);
+          settleHit();
+          return;
+        }
         const flushed = write(bytes, from);
         settleHit();
         // This keeps no media. Before anything is waited for, and before the
@@ -954,22 +1737,51 @@ async function sendMedia(res, origin, range, media, state, onResume, writer = re
         if (!flushed) await drain(from);
         sent(from, next, true);
         observe(from, bytes);
-        if (next > range.end) { letGo(media, state.request); break; }
+        // Every byte of this answer is here. A chunked one whose last chunk has
+        // not come is let go now, not waited for (it may never come and would
+        // hold the one origin connection): its socket is not reused. One whose
+        // framing is complete ends by itself, and its socket is.
+        if (next > part.last && !part.response.complete) { letGo(media, state.request); break; }
+        if (next > range.end) {
+          if (range.end < part.last || !state.request) {
+            letGo(media, state.request);
+            // An answer that has all of itself already, as a widened one whose
+            // last chunk filled the index, is read to its end here, which is
+            // local, and leaves its socket for the next request.
+            if (part.response.complete && state.request) {
+              try { while (!state.closed && !(await iter.next()).done); } catch (_) {}
+            }
+            break;
+          }
+          continue;
+        }
+        if (state.cut) break;
         waiting = enter(meters(media, state, next), 'wait', state);
       }
       if (retrying && !writer.accepted && next <= range.end) throw new Error('Incomplete resume validation');
       if (next === part.last + 1) { attempts = 0; continue; }
     } catch (error) {
+      if (finishing) { settleParked(media, state, false); throw error; }
       if (state.closed) return;
+      if (state.cut) continue;               // given up on purpose: no retry
+      stopWidening(media, part);
       brokeOff();
       if (error === CORRUPT_RESUME || error.permanent || retrying && !writer.accepted) throw error;
     } finally {
+      if (tailTimer) clearTimeout(tailTimer);
       leave(responding, 'response', state);
       leave(waiting, 'wait', state);
-      if (state.request) state.request.destroy();
+      if (media.activeBridge === state) media.activeBridge = null;
+      const request = state.request;
+      state.request = state.response = null;
+      state.closing = destroyStream(request, parked || !part ? null : part.response, media, false);
     }
     if (next > range.end) break;
-    brokeOff();                         // also when the origin just ended early
+    if (state.cut) continue;
+    // Also when the origin just ended early. A long answer that broke is not
+    // asked for again: the rest of this range is, exactly (see the bridge).
+    stopWidening(media, part);
+    brokeOff();
     const now = Date.now();
     if (next > before && now - lastReset > 20000) { attempts = 0; lastReset = now; }
     if (++attempts > 3) throw new Error('Upstream media transfer interrupted');
@@ -1030,6 +1842,7 @@ async function sendRange(res, origin, range, media, state, onResume) {
     if (error !== CORRUPT_RESUME || state.closed) throw error;
     interrupted(media);                 // this copy is not what it says it is
     cancelAhead(media);
+    discardBridge(media, true);
     discardInitial(media);
     media.freshUntil = 0;
     const retry = resumeWriter(res, sample, accept);
@@ -1062,55 +1875,85 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   const origin = mediaUrl(value);
   probe.userAgent = userAgent;
   const fast = probe.fastStart;
-  const media = await upstream(origin, 0, fast ? null : 0, probe, null, null);
+  const transport = createTransport({
+    keepAlive: probe.keepAlive,
+    activeTimeoutMs: probe.activeTimeoutMs,
+    idleTimeoutMs: probe.idleTimeoutMs,
+    ca: probe.ca
+  });
+  let media;
   try {
-    if (probe.closed) throw new Error('Relay closed during setup');
-    if (!media.redirected) {
-      const error = new Error('The origin serves media directly');
-      error.diagnostic = 'no redirect';
-      throw error;
-    }
-    if (fast) {
-      media.freshUntil = Date.now() + 12000;
-      const size = Math.min(PREFIX, media.total);
-      if (media.last + 1 < size) throw new Error('Short initial range');
-      const prefix = await readPrefix(media.response, size);
+    media = await upstream(origin, 0, fast ? null : 0, probe, null, null, null, transport);
+    try {
       if (probe.closed) throw new Error('Relay closed during setup');
-      if (size >= 4 && prefix.readUInt32BE(0) === 0x1a45dfa3) {
-        // The provider sometimes labels Matroska files as MP4. Share this
-        // header only within the active relay, never in the MP4 index cache.
-        type = 'video/x-matroska';
-        media.index = {bytes:prefix, next:size, hit:false};
-      } else {
-        type = 'video/mp4';
-        media.index = startupIndex(origin, media, prefix);
+      if (!media.redirected) {
+        const error = new Error('The origin serves media directly');
+        error.diagnostic = 'no redirect';
+        throw error;
       }
-      // A verified MP4 may have its index at the end of the file or outside
-      // the startup cache's size limit. Reuse the validated redirect for a
-      // regular relay instead of making a second request to the origin.
-      if (!media.index) {
-        const ftypSize = size >= 8 && prefix.readUInt32BE(0);
-        const extended = ftypSize === 1 && size >= 16;
-        const boxSize = extended ? prefix.readUInt32BE(8) * 4294967296 + prefix.readUInt32BE(12) : ftypSize;
-        if (prefix.toString('latin1', 4, 8) !== 'ftyp' || !Number.isSafeInteger(boxSize) ||
-            boxSize < (extended ? 24 : 16) || boxSize > media.total) {
-          throw new Error('Not a front-indexed MP4 or Matroska file');
+      if (fast) {
+        media.freshUntil = Date.now() + 12000;
+        const size = Math.min(PREFIX, media.total);
+        if (media.last + 1 < size) throw new Error('Short initial range');
+        const prefix = await readPrefix(media.response, size);
+        if (probe.closed) throw new Error('Relay closed during setup');
+        if (size >= 4 && prefix.readUInt32BE(0) === 0x1a45dfa3) {
+          // The provider sometimes labels Matroska files as MP4. Share this
+          // header only within the active relay, never in the MP4 index cache.
+          type = 'video/x-matroska';
+          media.index = {bytes:prefix, next:size, hit:false};
+        } else {
+          type = 'video/mp4';
+          media.index = startupIndex(origin, media, prefix);
         }
-        // Where its parts lie, as far as this shows. No media.
-        media.roots = openingWalk(media.total, prefix);
+        // A verified MP4 may have its index at the end of the file or outside
+        // the startup cache's size limit. Reuse the validated redirect for a
+        // regular relay instead of making a second request to the origin.
+        if (!media.index) {
+          const ftypSize = size >= 8 && prefix.readUInt32BE(0);
+          const extended = ftypSize === 1 && size >= 16;
+          const boxSize = extended ? prefix.readUInt32BE(8) * 4294967296 + prefix.readUInt32BE(12) : ftypSize;
+          if (prefix.toString('latin1', 4, 8) !== 'ftyp' || !Number.isSafeInteger(boxSize) ||
+              boxSize < (extended ? 24 : 16) || boxSize > media.total) {
+            throw new Error('Not a front-indexed MP4 or Matroska file');
+          }
+          // Where its parts lie, as far as this shows. No media.
+          media.roots = openingWalk(media.total, prefix);
+        }
+        if (probe.closed) throw new Error('Relay closed during setup');
+        if (media.index && !media.index.hit && media.index.next === size && media.last >= size) {
+          const initialRequest = probe.request;
+          if (initialRequest && initialRequest.transfer) initialRequest.transfer(null);
+          media.initial = {offset:size, request:initialRequest,
+            timer:setTimeout(() => discardInitial(media), 8000)};
+          probe.request = null;
+        }
       }
-      if (probe.closed) throw new Error('Relay closed during setup');
-      if (media.index && !media.index.hit && media.index.next === size && media.last >= size) {
-        media.initial = {offset:size, request:probe.request,
-          timer:setTimeout(() => discardInitial(media), 8000)};
-        probe.request = null;
-      }
+    } finally {
+      if (!media.initial) media.response.destroy();
     }
-  } finally {
-    if (!media.initial) media.response.destroy();
+  } catch (error) {
+    transport.close();
+    throw error;
   }
+  media.transport = transport;
   // An MP4 without its index at hand. Only for these is any of it looked at.
   media.regular = type === 'video/mp4' && !media.index;
+  media.frontIndex = type === 'video/mp4' && !!media.index;
+  media.closed = false;
+  media.readGen = 0;
+  media.activeMedia = new Set();
+  media.priority = new Set();
+  media.indexBridge = null;
+  media.bridgeClosing = null;
+  media.activeBridge = null;
+  media.noWiden = false;
+  media.pendingReset = null;
+  // Taking turns at the origin (see there).
+  media.holders = new Set();
+  media.lane = new Set();
+  media.retired = new Set();
+  media.laneWake = [];
   media.tagKind = tagKind(media.response.headers.etag);
   if (media.index) media.index.answer = media.index.hit || media.index.partialHit ? null : media.answer;
   media.sole = {lost:openSole(media, type), through:0};
@@ -1121,8 +1964,9 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   media.onStartup = probe.onStartup;
   media.onDelivery = probe.onDelivery;
   media.reported = {};
-  // Tests shorten the refill window; the service never sets it.
+  // Tests shorten the refill window and the bridge's idle limit; the service never sets them.
   media.refillWindow = probe.refillWindowMs > 0 ? probe.refillWindowMs : REFILL_WINDOW;
+  media.indexBridgeIdle = probe.indexBridgeIdleMs > 0 ? probe.indexBridgeIdleMs : INDEX_BRIDGE_IDLE;
   if (type === 'video/mp4' && media.index) {
     media.indexDelivery = meter({reads:0, browserReads:0, open:0, fullHit:0, firstAt:null, lastEnd:null,
       cacheBytes:0, upstreamBytes:0, gapMs:0, maxGapMs:0, spans:[], over:false});
@@ -1133,6 +1977,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   function prime() {
     if (!canPrepare || probe.closed || !media.index || media.index.next !== media.index.bytes.length) return;
     canPrepare = false;
+    discardBridge(media, true);
     if (type === 'video/x-matroska') {
       if (probe.warmSeconds > 30) {
         prepareMatroska(origin, media, userAgent, probe.warmSeconds).catch(() => cancelAhead(media));
@@ -1146,7 +1991,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   // The current pass over the index, shared by requests that overlap. It
   // ends with the last of them, and a later request starts a new one.
   let times = null;
-  function sendTimes(res) {
+  function sendTimes(req, res) {
     const state = {closed:false};
     let job = times;
     function end() { if (times === job) times = null; }
@@ -1156,7 +2001,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     }
     job.readers++;
     clients.set(res, state);
-    res.on('close', () => {
+    whenOver(req, res, () => {
       state.closed = true;
       clients.delete(res);
       if (!--job.readers) end();
@@ -1172,7 +2017,7 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
   }
   const server = http.createServer((req, res) => {
     // Never falls through to the media: no range and no origin request.
-    if (req.url === route + '/subtitle-times' && req.method === 'GET') { sendTimes(res); return; }
+    if (req.url === route + '/subtitle-times' && req.method === 'GET') { sendTimes(req, res); return; }
     if (req.url !== route || !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       res.writeHead(404).end();
       return;
@@ -1198,7 +2043,34 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     if (req.headers.range) headers['Content-Range'] = 'bytes ' + range.start + '-' + range.end + '/' + media.total;
     res.writeHead(req.headers.range ? 206 : 200, headers);
     if (req.method === 'HEAD') { res.end(); return; }
-    const state = {closed: false, userAgent, native:req.headers.origin === undefined};
+    // request and response: of the origin, while this read uses them. The
+    // index bridge and taking turns (see there) add the rest. socket: the
+    // connection to the player, which answers pipelined reads in order.
+    const state = {closed: false, userAgent, native:req.headers.origin === undefined, readGen:++media.readGen,
+      socket:req.socket, request:null, response:null, bridge:null, parked:null, retired:false, yielding:false, queued:false,
+      cut:false, holding:false, releasing:null, turns:0, drains:0, draining:0, seenDrain:0, seenAt:0, waitClose:null, closing:null,
+      priority:false, appSince:null, wake:null};
+    // Over once this read holds no origin connection any more and will not
+    // open one, after wait (its sockets closing).
+    let over = false;
+    const end = wait => {
+      release(media, state, wait);
+      const done = () => {
+        if (over) return;
+        over = true;
+        leaveLane(media, state);
+        wakeLane(media);
+      };
+      if (wait) wait.then(done); else done();
+    };
+    state.bridge = takeBridge(media, state, range);
+    if (state.bridge) media.activeBridge = state;
+    if (state.native && media.pendingReset) {
+      const affected = media.pendingReset;
+      media.pendingReset = null;
+      if (media.watcher === affected && !affected.sole && !affected.over) interrupted(media);
+    }
+    media.activeMedia.add(state);
     clients.set(res, state);
     beginDelivery(media, state, range);
     // A response cut off by the TV can still emit finish, with its socket
@@ -1217,6 +2089,9 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       if (settled) return;
       settled = true;
       socket.removeListener('error', broken);
+      media.activeMedia.delete(state);
+      wakeLane(media);                  // a read behind it on its connection may ask now
+      settleParked(media, state, finished);
       // Cut short, nobody knows what of it the player got.
       const final = state.final;
       state.final = null;
@@ -1226,12 +2101,20 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     }
     res.on('finish', () => settle(socket.errored === undefined ?
       socket.writable === true || socket.writableEnded === true : !socket.errored));
-    res.on('close', () => {
+    whenOver(req, res, () => {
       state.closed = true;
-      letGo(media, state.request);
-      if (state.request) state.request.destroy();
+      releasePriority(media, state);
+      if (media.activeBridge === state) media.activeBridge = null;
+      const request = state.request, response = state.response;
+      state.request = state.response = null;
+      const closing = joined(dropBridge(media, state, true), destroyStream(request, response, media, true));
       clients.delete(res);
       settle(false);
+      end(closing);
+      // What waits for the response, which may never close by itself.
+      const wake = state.wake;
+      state.wake = null;
+      if (wake) wake.forEach(fn => fn());
     });
     const index = media.index;
     if (index && !media.filling && range.start <= index.next && index.next < index.bytes.length &&
@@ -1243,13 +2126,17 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
       broken();                         // before the response closes
       res.destroy();
     }).finally(() => {
+      if (media.activeBridge === state) media.activeBridge = null;
       if (media.filling === state) media.filling = null;
+      releasePriority(media, state);
+      end(joined(dropBridge(media, state), state.closing));
     });
   });
   // A short lifetime for unused keep-alive sockets makes closing a film cheap.
   server.keepAliveTimeout = 1000;
   server.listen(0, LOOPBACK);
-  try { await once(server, 'listening'); } catch (error) { discardInitial(media); throw error; }
+  try { await once(server, 'listening'); } catch (error) { discardInitial(media); transport.close(); throw error; }
+  if (probe.closed) { discardInitial(media); transport.close(); server.close(); throw new Error('Relay closed during setup'); }
   if (probe.warmSeconds > 30) media.resumeEarly = prime;
   const mp4Index = type === 'video/mp4' && media.index;
   const indexInitialBytes = mp4Index ? mp4Index.next : 0;
@@ -1300,19 +2187,27 @@ async function openRelay(value, type, onResume, userAgent = 'Velvo', probe = {})
     forgetIndex() { forgetLate(media); },
     close() {
       probe.closed = true;
+      media.closed = true;
+      media.pendingReset = null;
+      media.activeBridge = null;
+      media.retired.clear();
+      media.lane.clear();
       if (media.watcher) unwatch(media, media.watcher);
       forgetLate(media);
       discardInitial(media);
+      discardBridge(media, true);
       cancelAhead(media);
-      if (media.tail) {
-        media.tail.closed = true;
-        if (media.tail.request) media.tail.request.destroy();
-      }
+      cancelTail(media);
       clients.forEach((state, res) => {
         state.closed = true;
-        if (state.request) state.request.destroy();
+        dropBridge(media, state, true);
+        destroyStream(state.request, state.response, media, true);
+        state.request = state.response = null;
         res.destroy();
       });
+      media.activeMedia.clear();
+      wakeLane(media);
+      transport.close();
       server.close();
     }
   };

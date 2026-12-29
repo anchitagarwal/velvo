@@ -152,11 +152,23 @@ test('index delivery separates one native read, paced short reads and upstream r
   assert.ok(split.gapMs >= 7 * 35, 'gaps between native reads were not counted: ' + split.gapMs);
   assert.ok(split.maxGapMs >= 35);
   assert.ok(split.durationMs >= split.gapMs);
-  // Each short read that needed missing bytes asked the origin again.
-  assert.equal(split.requests, o.reads.length - 1);
-  assert.ok(split.requests >= 1);
+  // Sequential short reads reuse the opening response without extra origin requests.
+  assert.equal(o.reads.length, 1);
+  assert.equal(split.requests, 0);
+  assert.equal(split.responseWaitMs, 0);
+  assert.equal(split.cacheBytes + split.upstreamBytes, INDEX_END);
   assert.ok(split.responseWaitMs <= split.waitMs);
   ['waitMs', 'maxWaitMs', 'drainMs'].forEach(name => assert.ok(Number.isSafeInteger(split[name]), name));
+
+  // When reads are not contiguous, each missing range opens a new origin request
+  // and attributes header delay to responseWaitMs.
+  const delayed = await origin(t, data, {delay:(start, n) => n > 1 ? 40 : 0}), jumped = await delayed.open();
+  await read(jumped, '200000-299999');
+  await read(jumped, '0-' + (INDEX_END - 1));
+  await until(() => jumped.delivery.index);
+  assert.equal(jumped.delivery.index.requests, delayed.reads.length - 1);
+  assert.ok(jumped.delivery.index.requests >= 2);
+  assert.ok(jumped.delivery.index.responseWaitMs >= 70 && jumped.delivery.index.responseWaitMs <= jumped.delivery.index.waitMs);
 });
 
 test('a full index hit reports cached delivery with no upstream requests', async t => {
@@ -363,6 +375,11 @@ function outcome(refill) {
 
 test('a native response crossing the prepared end reports the refill in the same response', async t => {
   const p = await prepared(t, {delay:start => start === REFILL_AT ? 60 : 0});
+  // Force a tick between clock reads. Crossing in one response is one
+  // event, so a clock tick cannot manufacture a gap between requests.
+  const wall = Date.now;
+  let tick = wall();
+  t.mock.method(Date, 'now', () => (tick = Math.max(tick + 1, wall())));
   const last = p.end + 99999;
   assert.ok((await read(p.relay, (p.end - 1000) + '-' + last)).equals(p.data.subarray(p.end - 1000, last + 1)));
   await until(() => p.relay.delivery.refill);
